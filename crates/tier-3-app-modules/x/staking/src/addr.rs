@@ -8,9 +8,9 @@ use sdk::Result;
 use sdk::error::sdk as errs;
 
 /// Validator operator address prefix.
-pub const VALOPER_PREFIX: &str = "celestiavaloper";
+pub const VALOPER_PREFIX: &str = sdk::address::VALOPER_PREFIX;
 /// Validator consensus address prefix.
-pub const VALCONS_PREFIX: &str = "celestiavalcons";
+pub const VALCONS_PREFIX: &str = sdk::address::VALCONS_PREFIX;
 
 fn encode(prefix: &str, addr: &[u8]) -> Result<String> {
     encoding::bech32::encode(prefix, addr).map_err(|e| errs::invalid_address(e.to_string()))

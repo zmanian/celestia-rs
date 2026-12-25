@@ -9,6 +9,11 @@ authors.workspace = true
 description = "Cosmos SDK runtime for celestia-rs: layered multistore, context, gas, events, errors, collections codecs."
 publish = false
 
+[features]
+# Cosmos Hub address prefixes (`cosmos`) instead of Celestia's. For binaries
+# of other chains only: it changes every address the state machine handles.
+cosmos-addresses = []
+
 [lints]
 workspace = true
 

@@ -22,7 +22,7 @@ pub const MODULE_NAME: &str = "auth";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
 /// Bech32 account prefix.
-pub const BECH32_PREFIX: &str = "celestia";
+pub const BECH32_PREFIX: &str = sdk::address::ACC_PREFIX;
 
 const PARAMS_KEY: &[u8] = &[0x00];
 const ACCOUNTS_PREFIX: u8 = 0x01;

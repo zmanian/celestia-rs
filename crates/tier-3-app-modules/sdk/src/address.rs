@@ -8,11 +8,23 @@
 use crate::error::{SdkError, sdk};
 
 /// Account address prefix.
+#[cfg(not(feature = "cosmos-addresses"))]
 pub const ACC_PREFIX: &str = "celestia";
+/// Account address prefix.
+#[cfg(feature = "cosmos-addresses")]
+pub const ACC_PREFIX: &str = "cosmos";
 /// Validator operator address prefix.
+#[cfg(not(feature = "cosmos-addresses"))]
 pub const VALOPER_PREFIX: &str = "celestiavaloper";
+/// Validator operator address prefix.
+#[cfg(feature = "cosmos-addresses")]
+pub const VALOPER_PREFIX: &str = "cosmosvaloper";
 /// Validator consensus address prefix.
+#[cfg(not(feature = "cosmos-addresses"))]
 pub const VALCONS_PREFIX: &str = "celestiavalcons";
+/// Validator consensus address prefix.
+#[cfg(feature = "cosmos-addresses")]
+pub const VALCONS_PREFIX: &str = "cosmosvalcons";
 
 /// An error from a Go `error` that has no registered ABCI code
 /// (`errorsmod.ABCIInfo` maps it to codespace `undefined`, code 1).
