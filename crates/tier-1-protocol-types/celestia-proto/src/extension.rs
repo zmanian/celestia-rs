@@ -56,6 +56,44 @@ pub fn register(descriptors: &'static [u8]) -> Result<(), String> {
     }
 }
 
+/// A type URL to register, and one that Celestia registers for the same
+/// interfaces.
+pub type KnownType = (&'static str, &'static str);
+
+static KNOWN: OnceLock<&'static [KnownType]> = OnceLock::new();
+
+/// Registers types that Celestia has the messages of, but that none of its
+/// releases registers, such as the light clients of `08-wasm`. Transactions can
+/// then have them in an `Any` that must implement such an interface. Call it at
+/// startup.
+///
+/// # Errors
+///
+/// Fails if a type is not one of Celestia's, or if other types are already
+/// registered or the registry is already in use without these.
+pub fn register_known(types: &'static [KnownType]) -> Result<(), String> {
+    for type_url in types.iter().flat_map(|(new, like)| [new, like]) {
+        let name = type_url.strip_prefix('/').unwrap_or_default();
+        if wire_table::builtin(name).is_none() {
+            return Err(format!("{type_url}: not one of Celestia's types"));
+        }
+    }
+    if *KNOWN.get_or_init(|| types) == types {
+        Ok(())
+    } else {
+        Err("other types are already registered or in use".into())
+    }
+}
+
+/// The message with this type URL and the type that it was registered like, if
+/// [`register_known`] was given it.
+#[must_use]
+pub fn known(type_url: &str) -> Option<(&'static MessageInfo, &'static str)> {
+    let known = KNOWN.get_or_init(|| &[]);
+    let (_, like) = known.iter().find(|(new, _)| *new == type_url)?;
+    Some((wire_table::builtin(type_url.strip_prefix('/')?)?, like))
+}
+
 /// The registered messages.
 #[must_use]
 pub fn extension() -> Option<&'static Extension> {

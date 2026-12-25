@@ -95,10 +95,14 @@ pub fn added_in_v10(type_url: &str) -> bool {
         || type_url.starts_with("/hyperlane.warp.v1.MsgCreateNativeSyntheticToken")
 }
 
-/// A message that the program registered, which no Celestia release has.
+/// A message that the program registered, which no Celestia release does.
 fn extension_message(type_url: &[u8]) -> Option<(&'static MessageInfo, u32)> {
-    let extension = celestia_proto::extension::extension()?;
     let type_url = std::str::from_utf8(type_url).ok()?;
+    if let Some((message, like)) = celestia_proto::extension::known(type_url) {
+        let (_, _, interfaces) = lookup(like.as_bytes())?;
+        return Some((message, *interfaces));
+    }
+    let extension = celestia_proto::extension::extension()?;
     let message = extension.message(type_url.strip_prefix('/')?)?;
     let interfaces = if extension.is_msg(type_url) {
         iface::MSG

@@ -26,6 +26,9 @@
   which CosmWasm messages use. Nothing changes if no messages are
   registered.
 
+- `celestia_proto::extension::register_known` registers types that Celestia
+  has the messages of but does not register, such as those of `08-wasm`.
+
 ### Changed
 
 - The p2p secret connection computes its X25519 secret and Merlin
