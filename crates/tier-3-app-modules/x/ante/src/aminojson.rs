@@ -128,27 +128,35 @@ pub fn sign_bytes(sd: &SignerData, tx: &Tx) -> Res<Vec<u8>> {
     if body.timeout_height != 0 {
         w.push_str(&format!(",\"timeout_height\":\"{}\"", body.timeout_height));
     }
-    if crate::is_sdk_v053()
-        && let Some(timeout) = timeout_timestamp(tx)?
-    {
-        let time = format_rfc3339(timeout.seconds, i64::from(timeout.nanos));
-        w.push_str(&format!(",\"timeout_timestamp\":\"{time}\""));
+    if crate::is_sdk_v053() {
+        let new = NewFields::of(tx)?;
+        if let Some(timeout) = new.timeout_timestamp {
+            let time = format_rfc3339(timeout.seconds, i64::from(timeout.nanos));
+            w.push_str(&format!(",\"timeout_timestamp\":\"{time}\""));
+        }
+        if new.unordered {
+            w.push_str(",\"unordered\":true");
+        }
     }
     w.push('}');
     Ok(gostr::to_go_bytes(&w).into_owned())
 }
 
-/// `TxBody.timeout_timestamp` of cosmos-sdk v0.53, as gogoproto reads it: the
-/// last one counts.
-fn timeout_timestamp(tx: &Tx) -> Res<Option<protobuf_wkt::Timestamp>> {
-    #[derive(Clone, PartialEq, prost::Message)]
-    struct Body {
-        #[prost(message, optional, tag = "5")]
-        timeout_timestamp: Option<protobuf_wkt::Timestamp>,
+/// What a body has from cosmos-sdk v0.53 on.
+#[derive(Clone, PartialEq, prost::Message)]
+struct NewFields {
+    #[prost(bool, tag = "4")]
+    unordered: bool,
+    #[prost(message, optional, tag = "5")]
+    timeout_timestamp: Option<protobuf_wkt::Timestamp>,
+}
+
+impl NewFields {
+    /// As gogoproto reads them: the last timeout counts.
+    fn of(tx: &Tx) -> Res<Self> {
+        let body = txdecode::gogo_unmarshal("cosmos.tx.v1beta1.TxBody", &tx.body_bytes)?;
+        <Self as prost::Message>::decode(&*body).map_err(|e| e.to_string())
     }
-    let body = txdecode::gogo_unmarshal("cosmos.tx.v1beta1.TxBody", &tx.body_bytes)?;
-    let body = <Body as prost::Message>::decode(&*body).map_err(|e| e.to_string())?;
-    Ok(body.timeout_timestamp)
 }
 
 struct Exts {
@@ -437,6 +445,10 @@ const PLACEHOLDER_FIELDS: &[(&str, &str)] = &[
     ),
 ];
 
+fn placeholder_fields() -> &'static [(&'static str, &'static str)] {
+    crate::signing::own_descriptors().map_or(PLACEHOLDER_FIELDS, |own| own.placeholders)
+}
+
 /// Fields the executing release's descriptors do not have
 /// ([`sdk::version::Release::amino_vesting_start_time`]).
 fn absent_from_release(message: &str, num: u64) -> bool {
@@ -531,25 +543,13 @@ fn reject_unknown_in(
         } else {
             u32::try_from(num).ok().and_then(|n| desc.get_field(n))
         };
-        let sub = match (desc.full_name(), num) {
-            // The body's fields that only cosmos-sdk v0.53 has: whether the
-            // transaction is unordered, and the time of its timeout.
-            ("cosmos.tx.v1beta1.TxBody", 4) if crate::is_sdk_v053() => Some(None),
-            ("cosmos.tx.v1beta1.TxBody", 5) if crate::is_sdk_v053() => {
-                Some(Some(message("google.protobuf.Timestamp")?))
-            }
-            _ => field.as_ref().map(|field| match field.kind() {
-                prost_reflect::Kind::Message(sub) => Some(sub),
-                _ => None,
-            }),
-        };
-        let Some(sub) = sub else {
+        if field.is_none() {
             return Err(format!(
                 "{}: {{TagNum: {num}, WireType:\"{}\"}}: unknown protobuf field",
                 desc.full_name(),
                 wire_type_name(wt)
             ));
-        };
+        }
         bz = &bz[m..];
         let n = match wt {
             0 => read_varint(bz).map(|(_, n)| n),
@@ -569,7 +569,10 @@ fn reject_unknown_in(
         };
         let value = &bz[..n];
         bz = &bz[n..];
-        let Some(sub) = sub else { continue };
+        let Some(field) = field else { continue };
+        let prost_reflect::Kind::Message(sub) = field.kind() else {
+            continue;
+        };
         let Some((_, o)) = read_varint(value) else {
             return Err("could not consume length prefix".into());
         };
@@ -590,12 +593,10 @@ fn reject_unknown_in(
             reject_unknown_in(&any.value, &d, false, limit - 1)?;
             continue;
         }
-        let ph = field.as_ref().is_some_and(|field| {
-            PLACEHOLDER_FIELDS
-                .iter()
-                .any(|(m, f)| *m == desc.full_name() && *f == field.name())
-                || release_placeholder(desc.full_name(), field.name())
-        });
+        let ph = placeholder_fields()
+            .iter()
+            .any(|(m, f)| *m == desc.full_name() && *f == field.name())
+            || release_placeholder(desc.full_name(), field.name());
         reject_unknown_in(inner, &sub, ph, limit - 1)?;
     }
     Ok(())

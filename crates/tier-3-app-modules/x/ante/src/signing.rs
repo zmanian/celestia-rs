@@ -30,11 +30,46 @@ pub const SIGN_MODE_LEGACY_AMINO_JSON: i32 = 127;
 
 static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.bin"));
 
+/// The descriptors of another chain, for its amino JSON signatures.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Descriptors {
+    /// An encoded `FileDescriptorSet` with all of its messages.
+    pub files: &'static [u8],
+    /// The fields (message, field) whose messages the chain resolves to
+    /// placeholders, which have no fields.
+    pub placeholders: &'static [(&'static str, &'static str)],
+}
+
+static OWN: OnceLock<Option<&'static Descriptors>> = OnceLock::new();
+
+/// Uses the descriptors of another chain instead of Celestia's. For programs
+/// that run it with this crate; call it at startup.
+///
+/// # Errors
+///
+/// Fails if the descriptors are not usable, or if others are already in use.
+pub fn set_descriptors(new: &'static Descriptors) -> Result<(), String> {
+    DescriptorPool::decode(new.files).map_err(|e| e.to_string())?;
+    if *OWN.get_or_init(|| Some(new)) == Some(new) {
+        Ok(())
+    } else {
+        Err("other descriptors are already in use".into())
+    }
+}
+
+pub(crate) fn own_descriptors() -> Option<&'static Descriptors> {
+    *OWN.get_or_init(|| None)
+}
+
 /// The descriptor pool of every vendored proto (built by `build.rs`), with
-/// the files that the program registered ([`celestia_proto::extension`]).
+/// the files that the program registered ([`celestia_proto::extension`]); or
+/// only what [`set_descriptors`] was given.
 pub fn pool() -> &'static DescriptorPool {
     static POOL: OnceLock<DescriptorPool> = OnceLock::new();
     POOL.get_or_init(|| {
+        if let Some(own) = own_descriptors() {
+            return DescriptorPool::decode(own.files).unwrap_or_default();
+        }
         let mut pool = DescriptorPool::decode(DESCRIPTORS).unwrap_or_default();
         if let Some(extension) = celestia_proto::extension::extension() {
             add_files(&mut pool, extension.pool());
