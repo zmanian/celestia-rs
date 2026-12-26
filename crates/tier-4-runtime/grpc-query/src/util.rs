@@ -7,12 +7,23 @@ use sdk::error::sdk as errs;
 
 use crate::error::{QResult, QueryError, invalid_arg};
 
-/// Account address prefix.
-pub const ACC: &str = "celestia";
+/// Account address prefix of the chain ([`sdk::address::prefixes`]).
+#[must_use]
+pub fn acc() -> &'static str {
+    sdk::address::prefixes().acc
+}
+
 /// Validator operator prefix.
-pub const VALOPER: &str = "celestiavaloper";
+#[must_use]
+pub fn valoper() -> &'static str {
+    sdk::address::prefixes().valoper
+}
+
 /// Consensus address prefix.
-pub const VALCONS: &str = "celestiavalcons";
+#[must_use]
+pub fn valcons() -> &'static str {
+    sdk::address::prefixes().valcons
+}
 
 /// `bech32.DecodeAndConvert` (cosmos btcutil v1.0.5, limit 1023) with Go's
 /// error strings.

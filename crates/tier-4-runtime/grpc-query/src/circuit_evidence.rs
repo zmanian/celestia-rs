@@ -9,7 +9,7 @@ use sdk::Context;
 use crate::Router;
 use crate::error::{QResult, QueryError, invalid_arg, not_found};
 use crate::pagination::{Collection, collection_paginate};
-use crate::util::{ACC, bech32, codec_to_bytes, decode, get, go_hex_decode, page};
+use crate::util::{acc, bech32, codec_to_bytes, decode, get, go_hex_decode, page};
 
 pub(crate) fn register(r: &mut Router) {
     r.add("/cosmos.circuit.v1.Query/Account", circuit_account);
@@ -25,7 +25,7 @@ fn circuit_account(
     ctx: &mut Context<'_>,
     req: cpb::QueryAccountRequest,
 ) -> QResult<cpb::AccountResponse> {
-    let addr = codec_to_bytes(&req.address, ACC)?;
+    let addr = codec_to_bytes(&req.address, acc())?;
     let key = [&[x_circuit::ACCOUNT_PERMISSION_PREFIX][..], &addr].concat();
     let Some(p) = get::<cpb::Permissions>(ctx, CIRCUIT, &key)? else {
         let hex: String = addr.iter().fold(String::new(), |mut s, b| {
@@ -56,7 +56,7 @@ fn circuit_accounts(
         None,
         |_, k, v| {
             Ok(cpb::GenesisAccountPermissions {
-                address: bech32(ACC, k),
+                address: bech32(acc(), k),
                 permissions: Some(decode(v)?),
             })
         },

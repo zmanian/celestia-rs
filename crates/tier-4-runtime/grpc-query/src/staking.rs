@@ -10,7 +10,7 @@ use x_staking::types::{Repr, Validator};
 use crate::Router;
 use crate::error::{QResult, QueryError, internal, invalid_arg, not_found};
 use crate::pagination::{generic_filtered_paginate, paginate};
-use crate::util::{ACC, VALOPER, codec_to_bytes, decode, get, page};
+use crate::util::{acc, codec_to_bytes, decode, get, page, valoper};
 
 const STORE: &str = "staking";
 
@@ -56,11 +56,11 @@ pub(crate) fn register(r: &mut Router) {
 }
 
 fn val_addr(s: &str) -> QResult<Vec<u8>> {
-    codec_to_bytes(s, VALOPER)
+    codec_to_bytes(s, valoper())
 }
 
 fn acc_addr(s: &str) -> QResult<Vec<u8>> {
-    codec_to_bytes(s, ACC)
+    codec_to_bytes(s, acc())
 }
 
 fn internal_err(e: &QueryError) -> QueryError {

@@ -260,7 +260,7 @@ fn sdk_block(b: &tpb::Block) -> cmt::Block {
             last_results_hash: h.last_results_hash,
             evidence_hash: h.evidence_hash,
             proposer_address: grpc_query::util::bech32(
-                grpc_query::util::VALCONS,
+                grpc_query::util::valcons(),
                 &h.proposer_address,
             ),
         }),
@@ -454,7 +454,7 @@ fn validators_output(
         .map(|v| {
             Ok(cmt::Validator {
                 address: grpc_query::util::bech32(
-                    grpc_query::util::VALCONS,
+                    grpc_query::util::valcons(),
                     &conv(comet::hex_bytes(&v["address"]))?,
                 ),
                 pub_key: Some(pub_key_any(&v["pub_key"])?),

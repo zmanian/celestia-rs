@@ -15,7 +15,7 @@ use sdk::Context;
 use crate::Router;
 use crate::error::{QResult, QueryError, invalid_arg, not_found};
 use crate::pagination::{Collection, collection_paginate};
-use crate::util::{ACC, bech32, codec_to_bytes, decode};
+use crate::util::{acc, bech32, codec_to_bytes, decode};
 
 const STORE: &str = "acc";
 const ACCOUNTS: &[u8] = &[0x01];
@@ -73,7 +73,7 @@ fn account_address_by_id(
         )));
     };
     Ok(QueryAccountAddressByIdResponse {
-        account_address: bech32(ACC, &addr),
+        account_address: bech32(acc(), &addr),
     })
 }
 
@@ -98,7 +98,7 @@ fn account(ctx: &mut Context<'_>, req: QueryAccountRequest) -> QResult<QueryAcco
     if req.address.is_empty() {
         return Err(invalid_arg("Address cannot be empty"));
     }
-    let addr = codec_to_bytes(&req.address, ACC)?;
+    let addr = codec_to_bytes(&req.address, acc())?;
     let Some(account) = stored_account(ctx, &addr)? else {
         return Err(not_found(format!("account {} not found", req.address)));
     };
@@ -147,7 +147,7 @@ fn module_account_by_name(
 
 fn bech32_prefix(_: &mut Context<'_>, _: Bech32PrefixRequest) -> QResult<Bech32PrefixResponse> {
     Ok(Bech32PrefixResponse {
-        bech32_prefix: ACC.into(),
+        bech32_prefix: acc().into(),
     })
 }
 
@@ -167,7 +167,7 @@ fn address_bytes_to_string(
         ))));
     }
     Ok(AddressBytesToStringResponse {
-        address_string: bech32(ACC, &req.address_bytes),
+        address_string: bech32(acc(), &req.address_bytes),
     })
 }
 
@@ -181,7 +181,7 @@ fn address_string_to_bytes(
         ));
     }
     Ok(AddressStringToBytesResponse {
-        address_bytes: codec_to_bytes(&req.address_string, ACC)?,
+        address_bytes: codec_to_bytes(&req.address_string, acc())?,
     })
 }
 
@@ -192,7 +192,7 @@ fn account_info(
     if req.address.is_empty() {
         return Err(invalid_arg("address cannot be empty"));
     }
-    let addr = codec_to_bytes(&req.address, ACC)?;
+    let addr = codec_to_bytes(&req.address, acc())?;
     let Some(any) = stored_account(ctx, &addr)? else {
         return Err(not_found(format!("account {} not found", req.address)));
     };

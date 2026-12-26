@@ -6,7 +6,7 @@ use sdk::Context;
 use crate::Router;
 use crate::error::{QResult, invalid_arg, not_found};
 use crate::pagination::paginate;
-use crate::util::{VALCONS, codec_to_bytes, decode, get, page};
+use crate::util::{codec_to_bytes, decode, get, page, valcons};
 
 const STORE: &str = "slashing";
 
@@ -29,7 +29,7 @@ fn signing_info(
     if req.cons_address.is_empty() {
         return Err(invalid_arg("invalid request"));
     }
-    let cons = codec_to_bytes(&req.cons_address, VALCONS)?;
+    let cons = codec_to_bytes(&req.cons_address, valcons())?;
     let Some(info) = get(ctx, STORE, &x_slashing::signing_info_key(&cons))? else {
         return Err(not_found(format!(
             "SigningInfo not found for validator {}",

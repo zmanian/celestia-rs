@@ -7,6 +7,10 @@
 //! a committed height, see `app::query`) and returns the protobuf response
 //! bytes or a [`QueryError`] that keeps the Go error's shape, so both the
 //! ABCI query path and the gRPC server can render it exactly like Go.
+//!
+//! The feature `celestia`, on by default, has the services that only
+//! Celestia's app registers. Another chain can do without them and their
+//! modules.
 
 #![expect(
     clippy::similar_names,
@@ -19,11 +23,14 @@ pub mod pagination;
 mod auth;
 mod authz;
 mod bank;
+#[cfg(feature = "celestia")]
 mod celestia;
+#[cfg(feature = "celestia")]
 mod circuit_evidence;
 mod distribution;
 mod feegrant;
 mod gov;
+#[cfg(feature = "celestia")]
 mod hyperlane;
 mod ibc;
 mod reflection;
@@ -115,20 +122,17 @@ pub fn decode_error(e: &prost::DecodeError) -> QueryError {
     QueryError::Decode(s)
 }
 
-/// A request's `Unmarshal`. When prost rejects the bytes, the error is the
-/// one gogoproto's generated `Unmarshal` returns for them (txdecode's port,
-/// with Go's texts): a gov proposal's ICA `MsgModuleQuerySafe` stores it as
-/// `failed_reason` (#902). Prost's description remains only for a type the
-/// port does not know or bytes it accepts.
+/// A request's `Unmarshal`: what gogoproto's generated one makes of the bytes,
+/// or the error that it returns (txdecode's port, with Go's texts): a gov
+/// proposal's ICA `MsgModuleQuerySafe` stores it as `failed_reason` (#902).
+/// Prost decodes on its own only for a type that the port does not know.
 pub fn decode_request<Req: Message + Name + Default>(data: &[u8]) -> Result<Req, QueryError> {
-    Req::decode(data).map_err(
-        |e| match txdecode::gogo_unmarshal(&Req::full_name(), data) {
-            Err(go) if !go.starts_with("failed to retrieve the message of type") => {
-                QueryError::Decode(go)
-            }
-            _ => decode_error(&e),
-        },
-    )
+    match txdecode::gogo_unmarshal(&Req::full_name(), data) {
+        Ok(held) => Req::decode(held.as_slice()),
+        Err(go) if go.starts_with("failed to retrieve the message of type") => Req::decode(data),
+        Err(go) => return Err(QueryError::Decode(go)),
+    }
+    .map_err(|e| decode_error(&e))
 }
 
 /// The module query router (every service `RegisterServices` registers).
@@ -139,11 +143,14 @@ pub fn router() -> &'static Router {
         auth::register(&mut r);
         authz::register(&mut r);
         bank::register(&mut r);
+        #[cfg(feature = "celestia")]
         celestia::register(&mut r);
+        #[cfg(feature = "celestia")]
         circuit_evidence::register(&mut r);
         distribution::register(&mut r);
         feegrant::register(&mut r);
         gov::register(&mut r);
+        #[cfg(feature = "celestia")]
         hyperlane::register(&mut r);
         ibc::register(&mut r);
         reflection::register(&mut r);

@@ -9,6 +9,24 @@ authors.workspace = true
 description = "celestia-app v10 gRPC query services (GRPCQueryRouter handlers) with Go-exact pagination and errors."
 publish = false
 
+[features]
+default = ["celestia"]
+# The services of Celestia's own modules, and of the others that only it has.
+celestia = [
+    "dep:kvstore",
+    "dep:x-blob",
+    "dep:x-circuit",
+    "dep:x-fibre",
+    "dep:x-forwarding",
+    "dep:x-hyperlane",
+    "dep:x-minfee",
+    "dep:x-mint",
+    "dep:x-signal",
+    "dep:x-valaddr",
+    "dep:x-warp",
+    "dep:x-zkism",
+]
+
 [lints]
 workspace = true
 
@@ -23,26 +41,26 @@ txdecode = { path = "../../tier-3-app-modules/txdecode" }
 x-auth = { path = "../../tier-3-app-modules/x/auth" }
 x-authz = { path = "../../tier-3-app-modules/x/authz" }
 x-bank = { path = "../../tier-3-app-modules/x/bank" }
-x-blob = { path = "../../tier-3-app-modules/x/blob" }
-x-circuit = { path = "../../tier-3-app-modules/x/circuit" }
+x-blob = { path = "../../tier-3-app-modules/x/blob", optional = true }
+x-circuit = { path = "../../tier-3-app-modules/x/circuit", optional = true }
 x-consensus = { path = "../../tier-3-app-modules/x/consensus" }
 x-feegrant = { path = "../../tier-3-app-modules/x/feegrant" }
-x-fibre = { path = "../../tier-3-app-modules/x/fibre" }
-x-minfee = { path = "../../tier-3-app-modules/x/minfee" }
-x-mint = { path = "../../tier-3-app-modules/x/mint" }
-x-signal = { path = "../../tier-3-app-modules/x/signal" }
+x-fibre = { path = "../../tier-3-app-modules/x/fibre", optional = true }
+x-minfee = { path = "../../tier-3-app-modules/x/minfee", optional = true }
+x-mint = { path = "../../tier-3-app-modules/x/mint", optional = true }
+x-signal = { path = "../../tier-3-app-modules/x/signal", optional = true }
 x-upgrade = { path = "../../tier-3-app-modules/x/upgrade" }
-x-valaddr = { path = "../../tier-3-app-modules/x/valaddr" }
+x-valaddr = { path = "../../tier-3-app-modules/x/valaddr", optional = true }
 x-distribution = { path = "../../tier-3-app-modules/x/distribution" }
 x-gov = { path = "../../tier-3-app-modules/x/gov" }
-x-forwarding = { path = "../../tier-3-app-modules/x/forwarding" }
-x-hyperlane = { path = "../../tier-3-app-modules/x/hyperlane" }
+x-forwarding = { path = "../../tier-3-app-modules/x/forwarding", optional = true }
+x-hyperlane = { path = "../../tier-3-app-modules/x/hyperlane", optional = true }
 x-ibc = { path = "../../tier-3-app-modules/x/ibc" }
 x-icahost = { path = "../../tier-3-app-modules/x/icahost" }
 x-transfer = { path = "../../tier-3-app-modules/x/transfer" }
-x-warp = { path = "../../tier-3-app-modules/x/warp" }
-x-zkism = { path = "../../tier-3-app-modules/x/zkism" }
-kvstore = { path = "../../tier-2-state-and-store/kvstore" }
+x-warp = { path = "../../tier-3-app-modules/x/warp", optional = true }
+x-zkism = { path = "../../tier-3-app-modules/x/zkism", optional = true }
+kvstore = { path = "../../tier-2-state-and-store/kvstore", optional = true }
 x-slashing = { path = "../../tier-3-app-modules/x/slashing" }
 x-staking = { path = "../../tier-3-app-modules/x/staking" }
 protobuf-wkt = { path = "../../tier-0-primitives/protobuf-wkt" }

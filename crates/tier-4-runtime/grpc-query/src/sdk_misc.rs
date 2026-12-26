@@ -11,7 +11,7 @@ use sdk::error::SdkError;
 use crate::Router;
 use crate::error::{QResult, QueryError, internal, invalid_arg};
 use crate::pagination::range;
-use crate::util::{ACC, bech32, get};
+use crate::util::{acc, bech32, get};
 
 pub(crate) fn register(r: &mut Router) {
     r.add("/cosmos.upgrade.v1beta1.Query/CurrentPlan", current_plan);
@@ -119,7 +119,7 @@ fn authority(
     _: upb::QueryAuthorityRequest,
 ) -> QResult<upb::QueryAuthorityResponse> {
     Ok(upb::QueryAuthorityResponse {
-        address: bech32(ACC, &sdk::address::module_address("gov")),
+        address: bech32(acc(), &sdk::address::module_address("gov")),
     })
 }
 

@@ -18,7 +18,7 @@ use sdk::coins::Amount;
 use crate::Router;
 use crate::error::{QResult, QueryError, internal, invalid_arg, not_found};
 use crate::pagination::{Collection, collection_paginate, paginate};
-use crate::util::{ACC, bech32, codec_to_bytes, decode, get, page, validate_denom};
+use crate::util::{acc, bech32, codec_to_bytes, decode, get, page, validate_denom};
 
 const STORE: &str = "bank";
 const SUPPLY: &[u8] = &[0x00];
@@ -68,7 +68,7 @@ fn parse_amount(b: &[u8]) -> QResult<Amount> {
 }
 
 fn address(s: &str) -> QResult<Vec<u8>> {
-    codec_to_bytes(s, ACC)
+    codec_to_bytes(s, acc())
         .map_err(|e| invalid_arg(format!("invalid address: {}", e.go_error_string())))
 }
 
@@ -80,7 +80,7 @@ fn balance_amount(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> QResult<Am
     ]
     .concat();
     ctx.get(STORE, &key)?
-        .map_or_else(|| Ok(Amount::zero()), |b| parse_amount(&b))
+        .map_or_else(|| Ok(Amount::zero()), |b| Ok(x_bank::parse_balance(&b)?))
 }
 
 fn get_metadata(ctx: &mut Context<'_>, denom: &str) -> QResult<Option<Metadata>> {
@@ -116,7 +116,7 @@ fn all_balances(
         Some(&prefix),
         |ctx, k, v| {
             let denom = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
-            let amount = parse_amount(v)?;
+            let amount = x_bank::parse_balance(v)?;
             if req.resolve_denom
                 && let Some(m) = get_metadata(ctx, &denom)?
             {
@@ -287,7 +287,7 @@ fn denom_owners(
             let addr = rest.get(1..).unwrap_or_default();
             let amount = balance_amount(ctx, addr, &req.denom)?;
             Ok(DenomOwner {
-                address: bech32(ACC, addr),
+                address: bech32(acc(), addr),
                 balance: Some(coin(&req.denom, &amount)),
             })
         },

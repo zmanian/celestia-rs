@@ -17,7 +17,7 @@ use x_ibc::{errors as ibcerr, host};
 use crate::Router;
 use crate::error::{Code, QResult, QueryError, invalid_arg, not_found};
 use crate::pagination::{filtered_paginate, paginate};
-use crate::util::{ACC, bech32, go_hex_decode, page, validate_denom};
+use crate::util::{acc, bech32, go_hex_decode, page, validate_denom};
 
 const IBC: &str = x_ibc::STORE_KEY;
 
@@ -1235,7 +1235,7 @@ fn escrow_address(
 ) -> QResult<trpb::QueryEscrowAddressResponse> {
     Ok(trpb::QueryEscrowAddressResponse {
         escrow_address: bech32(
-            ACC,
+            acc(),
             &x_transfer::escrow_address(&req.port_id, &req.channel_id),
         ),
     })

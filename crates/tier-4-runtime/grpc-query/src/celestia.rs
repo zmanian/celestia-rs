@@ -11,7 +11,7 @@ use sdk::SdkError;
 use crate::Router;
 use crate::error::{QResult, QueryError, invalid_arg};
 use crate::pagination::range;
-use crate::util::{VALCONS, bech32, decode, from_bech32_legacy, get};
+use crate::util::{bech32, decode, from_bech32_legacy, get, valcons};
 
 pub(crate) fn register(r: &mut Router) {
     r.add("/celestia.mint.v1.Query/InflationRate", inflation_rate);
@@ -178,7 +178,7 @@ fn get_missing_validators(
         false,
     )? {
         let val: spb::Validator = decode(&v)?;
-        let Ok(op) = crate::util::from_bech32_legacy(&val.operator_address, crate::util::VALOPER)
+        let Ok(op) = crate::util::from_bech32_legacy(&val.operator_address, crate::util::valoper())
         else {
             continue;
         };
@@ -321,7 +321,7 @@ fn fibre_provider_info(
     ctx: &mut Context<'_>,
     req: valaddr::v1::QueryFibreProviderInfoRequest,
 ) -> QResult<valaddr::v1::QueryFibreProviderInfoResponse> {
-    let cons = from_bech32_legacy(&req.validator_consensus_address, VALCONS).map_err(|e| {
+    let cons = from_bech32_legacy(&req.validator_consensus_address, valcons()).map_err(|e| {
         invalid_validator(format!(
             "invalid consensus address: {}",
             e.go_error_string()
@@ -356,7 +356,7 @@ fn all_bonded_fibre_providers(
             _ => continue,
         }
         providers.push(valaddr::v1::FibreProvider {
-            validator_consensus_address: bech32(VALCONS, &cons),
+            validator_consensus_address: bech32(valcons(), &cons),
             info: Some(info),
         });
     }

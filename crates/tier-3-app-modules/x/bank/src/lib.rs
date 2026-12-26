@@ -62,7 +62,11 @@ fn parse_int(b: &[u8]) -> Result<Amount> {
 
 /// `BalanceValueCodec`: a balance is its amount, or a whole `Coin` if it was
 /// last written before cosmos-sdk v0.46.
-fn parse_balance(b: &[u8]) -> Result<Amount> {
+///
+/// # Errors
+///
+/// Fails if it is neither.
+pub fn parse_balance(b: &[u8]) -> Result<Amount> {
     use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
     parse_int(b).or_else(|_| {
         let coin = PbCoin::decode(b).map_err(|e| errs::logic(e.to_string()))?;

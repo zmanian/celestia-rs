@@ -12,7 +12,7 @@ use sdk::error::sdk as errs;
 use crate::Router;
 use crate::error::{QResult, QueryError, internal, invalid_arg, not_found};
 use crate::pagination::{Collection, collection_filtered_paginate, collection_paginate};
-use crate::util::{ACC, codec_to_bytes, decode, get, page};
+use crate::util::{acc, codec_to_bytes, decode, get, page};
 
 const STORE: &str = "gov";
 const PROPOSALS: &[u8] = &[x_gov::PROPOSALS_PREFIX];
@@ -95,11 +95,11 @@ fn proposals(
             matches &= p.status == req.proposal_status;
         }
         if !req.voter.is_empty() {
-            let voter = codec_to_bytes(&req.voter, ACC)?;
+            let voter = codec_to_bytes(&req.voter, acc())?;
             matches &= ctx.has(STORE, &pair_key(VOTES, p.id, &voter))?;
         }
         if !req.depositor.is_empty() {
-            let depositor = codec_to_bytes(&req.depositor, ACC)?;
+            let depositor = codec_to_bytes(&req.depositor, acc())?;
             matches &= ctx.has(STORE, &pair_key(DEPOSITS, p.id, &depositor))?;
         }
         Ok(matches)
@@ -129,7 +129,7 @@ fn vote(ctx: &mut Context<'_>, req: v1::QueryVoteRequest) -> QResult<v1::QueryVo
     if req.voter.is_empty() {
         return Err(invalid_arg("empty voter address"));
     }
-    let voter = codec_to_bytes(&req.voter, ACC)?;
+    let voter = codec_to_bytes(&req.voter, acc())?;
     let Some(v) = get(ctx, STORE, &pair_key(VOTES, req.proposal_id, &voter))? else {
         return Err(invalid_arg(format!(
             "voter: {} not found for proposal: {}",
@@ -210,12 +210,12 @@ fn deposit(
     if req.depositor.is_empty() {
         return Err(invalid_arg("empty depositor address"));
     }
-    let depositor = codec_to_bytes(&req.depositor, ACC)?;
+    let depositor = codec_to_bytes(&req.depositor, acc())?;
     let Some(d) = get(ctx, STORE, &pair_key(DEPOSITS, req.proposal_id, &depositor))? else {
         return Err(not_found(format!(
             "collections: not found: key '(\"{}\", \"{}\")' of type github.com/cosmos/gogoproto/cosmos.gov.v1.Deposit",
             req.proposal_id,
-            crate::util::bech32(ACC, &depositor)
+            crate::util::bech32(acc(), &depositor)
         )));
     };
     Ok(v1::QueryDepositResponse { deposit: Some(d) })

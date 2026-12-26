@@ -9,7 +9,7 @@ use x_distribution::store as dstore;
 use crate::Router;
 use crate::error::{QResult, QueryError, invalid_arg};
 use crate::pagination::generic_filtered_paginate;
-use crate::util::{ACC, VALOPER, bech32, codec_to_bytes, decode, get, page};
+use crate::util::{acc, bech32, codec_to_bytes, decode, get, page, valoper};
 
 const STORE: &str = "distribution";
 
@@ -65,7 +65,7 @@ fn validator(ctx: &mut Context<'_>, val: &[u8]) -> QResult<x_staking::types::Val
 }
 
 fn val_addr(s: &str) -> QResult<Vec<u8>> {
-    codec_to_bytes(s, VALOPER)
+    codec_to_bytes(s, valoper())
 }
 
 fn validator_distribution_info(
@@ -84,7 +84,7 @@ fn validator_distribution_info(
     let rewards = x_distribution::keeper::calculate_delegation_rewards(ctx, &v, &del, ending)?;
     let commission = dstore::get_commission(ctx, &val)?;
     Ok(pb::QueryValidatorDistributionInfoResponse {
-        operator_address: bech32(ACC, &val),
+        operator_address: bech32(acc(), &val),
         self_bond_rewards: rewards.to_proto(),
         commission: commission.to_proto(),
     })
@@ -170,7 +170,7 @@ fn delegation_rewards(
     }
     let val = val_addr(&req.validator_address)?;
     let v = validator(ctx, &val)?;
-    let del = codec_to_bytes(&req.delegator_address, ACC)?;
+    let del = codec_to_bytes(&req.delegator_address, acc())?;
     let d = x_staking::store::get_delegation(ctx, &del, &val)?;
     let outstanding = dstore::get_user_outstanding(ctx, &del, &val)?;
     let Some(d) = d else {
@@ -203,7 +203,7 @@ fn delegation_total_rewards(
     if req.delegator_address.is_empty() {
         return Err(invalid_arg("empty delegator address"));
     }
-    let del = codec_to_bytes(&req.delegator_address, ACC)?;
+    let del = codec_to_bytes(&req.delegator_address, acc())?;
     let mut total = DecCoins::new();
     // (validator, reward) in iteration order; Go returns map values in
     // random order.
@@ -225,7 +225,7 @@ fn delegation_total_rewards(
     let items = crate::pagination::range(ctx, STORE, &prefix, None, None, false)?;
     let mut outstanding: Vec<(String, sdk::coins::Coins)> = Vec::new();
     for (k, v) in items {
-        let key = bech32(VALOPER, &k);
+        let key = bech32(valoper(), &k);
         let o: pb::UserOutstandingRewards = decode(&v)?;
         let coins = sdk::coins::Coins::from_proto(&o.rewards)?;
         match outstanding.iter_mut().find(|(k, _)| *k == key) {
@@ -260,7 +260,7 @@ fn delegator_validators(
     if req.delegator_address.is_empty() {
         return Err(invalid_arg("empty delegator address"));
     }
-    let del = codec_to_bytes(&req.delegator_address, ACC)?;
+    let del = codec_to_bytes(&req.delegator_address, acc())?;
     let prefix = x_staking::keys::delegations(&del);
     let items = crate::pagination::range(ctx, "staking", &prefix, None, None, false)?;
     let mut validators = Vec::new();
@@ -278,10 +278,10 @@ fn delegator_withdraw_address(
     if req.delegator_address.is_empty() {
         return Err(invalid_arg("empty delegator address"));
     }
-    let del = codec_to_bytes(&req.delegator_address, ACC)?;
+    let del = codec_to_bytes(&req.delegator_address, acc())?;
     let addr = dstore::get_withdraw_addr(ctx, &del)?;
     Ok(pb::QueryDelegatorWithdrawAddressResponse {
-        withdraw_address: bech32(ACC, &addr),
+        withdraw_address: bech32(acc(), &addr),
     })
 }
 

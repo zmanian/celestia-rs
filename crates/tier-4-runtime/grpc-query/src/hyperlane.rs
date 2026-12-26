@@ -999,7 +999,7 @@ fn derive_forwarding_address(
     )
     .map_err(|e| invalid_arg(format!("failed to derive address: {e}")))?;
     Ok(fwpb::QueryDeriveForwardingAddressResponse {
-        address: bech32(crate::util::ACC, &addr),
+        address: bech32(crate::util::acc(), &addr),
     })
 }
 

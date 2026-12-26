@@ -6,7 +6,7 @@ use sdk::Context;
 use crate::Router;
 use crate::error::{QResult, QueryError};
 use crate::pagination::generic_filtered_paginate;
-use crate::util::{ACC, bech32, codec_to_bytes, decode, get, page};
+use crate::util::{acc, bech32, codec_to_bytes, decode, get, page};
 
 const STORE: &str = "authz";
 const GRANT: &[u8] = &[x_authz::GRANT_PREFIX];
@@ -27,8 +27,8 @@ fn lp(b: &[u8]) -> Vec<u8> {
 }
 
 fn grants(ctx: &mut Context<'_>, req: pb::QueryGrantsRequest) -> QResult<pb::QueryGrantsResponse> {
-    let granter = codec_to_bytes(&req.granter, ACC)?;
-    let grantee = codec_to_bytes(&req.grantee, ACC)?;
+    let granter = codec_to_bytes(&req.granter, acc())?;
+    let grantee = codec_to_bytes(&req.grantee, acc())?;
     if !req.msg_type_url.is_empty() {
         let key = x_authz::grant_key(&grantee, &granter, &req.msg_type_url);
         let Some(g) = get::<pb::Grant>(ctx, STORE, &key)? else {
@@ -63,7 +63,7 @@ fn granter_grants(
     ctx: &mut Context<'_>,
     req: pb::QueryGranterGrantsRequest,
 ) -> QResult<pb::QueryGranterGrantsResponse> {
-    let granter = codec_to_bytes(&req.granter, ACC)?;
+    let granter = codec_to_bytes(&req.granter, acc())?;
     let prefix = [GRANT, &lp(&granter)].concat();
     let (grants, pr) =
         generic_filtered_paginate(ctx, STORE, &prefix, req.pagination.as_ref(), |_, k, v| {
@@ -72,7 +72,7 @@ fn granter_grants(
             let grantee = k.get(1..=n).unwrap_or_default();
             Ok(Some(pb::GrantAuthorization {
                 granter: req.granter.clone(),
-                grantee: bech32(ACC, grantee),
+                grantee: bech32(acc(), grantee),
                 authorization: g.authorization,
                 expiration: g.expiration,
             }))
@@ -87,7 +87,7 @@ fn grantee_grants(
     ctx: &mut Context<'_>,
     req: pb::QueryGranteeGrantsRequest,
 ) -> QResult<pb::QueryGranteeGrantsResponse> {
-    let grantee = codec_to_bytes(&req.grantee, ACC)?;
+    let grantee = codec_to_bytes(&req.grantee, acc())?;
     let (grants, pr) =
         generic_filtered_paginate(ctx, STORE, GRANT, req.pagination.as_ref(), |_, k, v| {
             let g: pb::Grant = decode(v)?;
@@ -96,7 +96,7 @@ fn grantee_grants(
                 return Ok(None);
             }
             Ok(Some(pb::GrantAuthorization {
-                granter: bech32(ACC, &granter),
+                granter: bech32(acc(), &granter),
                 grantee: req.grantee.clone(),
                 authorization: g.authorization,
                 expiration: g.expiration,
