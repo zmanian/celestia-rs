@@ -954,7 +954,15 @@ fn keeps_raw_anys(name: &str) -> bool {
 
 /// Replaces the value of each unpacked `Any` in `message` by the encoding of
 /// what it was unpacked to.
+///
+/// The handler of an old proposal validates what was unpacked and encodes it
+/// again itself.
 pub(crate) fn encode_unpacked(message: &mut Dyn) {
+    let mode = if message.info.name == "cosmos.gov.v1beta1.MsgSubmitProposal" {
+        Mode::Struct
+    } else {
+        Mode::Unpacked
+    };
     for value in message.fields.values_mut() {
         let items = match value {
             Val::List(items) => items.as_mut_slice(),
@@ -963,7 +971,7 @@ pub(crate) fn encode_unpacked(message: &mut Dyn) {
         for item in items {
             let Val::Msg(nested) = item else { continue };
             if let Some(cached) = nested.cached.take() {
-                let value = Val::Bytes(marshal(&cached, Mode::Unpacked));
+                let value = Val::Bytes(marshal(&cached, mode));
                 nested.fields.insert(2, value);
             } else {
                 encode_unpacked(nested);
