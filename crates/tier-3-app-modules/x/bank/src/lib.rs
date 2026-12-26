@@ -392,9 +392,12 @@ const V046_MODULE_ACCOUNTS: [&str; 8] = [
 /// `BlockedAddr`: all module accounts except gov. Under cosmos-sdk
 /// v0.46 (app versions 1 to 3) the bank keeper's blocked set is
 /// `app.ModuleAccountAddrs()`: every v3.13.0 module account, gov
-/// included.
+/// included. Another chain sets its own (`x_auth::set_module_accounts`).
 #[must_use]
 pub fn is_blocked(addr: &[u8]) -> bool {
+    if let Some(accounts) = x_auth::other_module_accounts() {
+        return accounts.blocks(addr);
+    }
     if sdk::version::is_sdk_v046(0) {
         return V046_MODULE_ACCOUNTS
             .iter()

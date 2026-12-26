@@ -6,6 +6,8 @@
 //! - `0x02` global account number (`Sequence`, big-endian u64),
 //! - `"accountNumber" || u64` unique index → raw address.
 
+use std::sync::OnceLock;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::auth::v1beta1::{BaseAccount, GenesisState, ModuleAccount, Params};
 use celestia_proto::cosmos::vesting::v1beta1 as vpb;
@@ -54,6 +56,59 @@ pub const MODULE_ACCOUNT_PERMS: &[(&str, &[&str])] = &[
     ("fibre", &[]),
 ];
 
+/// A chain's module accounts (`maccPerms`) and which of them may not receive
+/// tokens from users.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleAccounts {
+    /// Every module account's name and permissions.
+    pub permissions: &'static [(&'static str, &'static [&'static str])],
+    /// The accounts above that may receive tokens all the same.
+    pub receivers: &'static [&'static str],
+    /// Names of accounts that are blocked although no module has them, such as
+    /// that of a module which was removed.
+    pub also_blocked: &'static [&'static str],
+}
+
+impl ModuleAccounts {
+    /// Celestia's module accounts, the default.
+    pub const CELESTIA: Self = Self {
+        permissions: MODULE_ACCOUNT_PERMS,
+        receivers: &["gov"],
+        also_blocked: &[],
+    };
+
+    /// `BlockedAddr`.
+    #[must_use]
+    pub fn blocks(&self, address: &[u8]) -> bool {
+        let names = self.permissions.iter().map(|(name, _)| name);
+        names
+            .filter(|name| !self.receivers.contains(name))
+            .chain(self.also_blocked)
+            .any(|name| module_address(name) == address)
+    }
+}
+
+static MODULE_ACCOUNTS: OnceLock<ModuleAccounts> = OnceLock::new();
+
+/// Sets the module accounts of this process. For programs that run another
+/// chain with these crates; call it at startup.
+///
+/// # Errors
+///
+/// Returns the accounts in force if they are already set, or already used, and
+/// different.
+pub fn set_module_accounts(new: ModuleAccounts) -> std::result::Result<(), ModuleAccounts> {
+    let current = *MODULE_ACCOUNTS.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+/// The module accounts of another chain, if this process runs one.
+#[must_use]
+pub fn other_module_accounts() -> Option<&'static ModuleAccounts> {
+    let current = MODULE_ACCOUNTS.get_or_init(|| ModuleAccounts::CELESTIA);
+    (*current != ModuleAccounts::CELESTIA).then_some(current)
+}
+
 /// The module accounts (`maccPerms`) of the current app version:
 /// celestia-app v9.0.8 (app version 9) has no `fibre` account (ADR 0004),
 /// so its address is neither a module account nor blocked there; v4.1.0 to
@@ -61,9 +116,11 @@ pub const MODULE_ACCOUNT_PERMS: &[(&str, &[&str])] = &[
 pub fn module_account_perms()
 -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
     let release = sdk::version::release(0);
-    let no_fibre = !release.has_fibre();
-    let no_forwarding = !release.has_forwarding();
-    MODULE_ACCOUNT_PERMS.iter().filter(move |(n, _)| match *n {
+    let other = other_module_accounts();
+    let no_fibre = other.is_none() && !release.has_fibre();
+    let no_forwarding = other.is_none() && !release.has_forwarding();
+    let accounts = other.map_or(MODULE_ACCOUNT_PERMS, |other| other.permissions);
+    accounts.iter().filter(move |(n, _)| match *n {
         "fibre" => !no_fibre,
         "forwarding" => !no_forwarding,
         _ => true,
