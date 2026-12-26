@@ -104,11 +104,13 @@ fn extension_message(type_url: &[u8]) -> Option<(&'static MessageInfo, u32)> {
     }
     let extension = celestia_proto::extension::extension()?;
     let message = extension.message(type_url.strip_prefix('/')?)?;
-    let interfaces = if extension.is_msg(type_url) {
-        iface::MSG
-    } else {
-        0
-    };
+    let mut interfaces = 0;
+    if extension.is_msg(type_url) {
+        interfaces |= iface::MSG;
+    }
+    if extension.is_tx_extension_option(type_url) {
+        interfaces |= iface::TX_EXTENSION_OPTION;
+    }
     Some((message, interfaces))
 }
 
@@ -135,10 +137,13 @@ pub(crate) fn resolve_impl(type_url: &[u8], iface: u32) -> Option<&'static Messa
 }
 
 /// Whether `iface` has any registered implementation (`interfaceImpls`
-/// entry). `TxExtensionOptionI` has none.
+/// entry). `TxExtensionOptionI` has none, but a program may register some.
 pub(crate) fn has_impls(iface: u32) -> bool {
     if crate::v1() {
         return crate::v1::has_impls(iface);
+    }
+    if iface == iface::TX_EXTENSION_OPTION {
+        return celestia_proto::extension::extension().is_some();
     }
     TYPE_URLS.iter().any(|(_, _, bits)| bits & iface != 0)
 }

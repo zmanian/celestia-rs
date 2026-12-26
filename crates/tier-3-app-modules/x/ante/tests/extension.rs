@@ -19,6 +19,7 @@ package other.v1;
 import "amino/amino.proto";
 import "cosmos/base/v1beta1/coin.proto";
 import "cosmos/msg/v1/msg.proto";
+import "cosmos_proto/cosmos.proto";
 import "gogoproto/gogo.proto";
 
 message MsgCall {
@@ -34,6 +35,11 @@ message MsgCall {
 }
 
 message NotSent { string sender = 1; }
+
+message Data {
+  option (cosmos_proto.implements_interface) = "cosmos.tx.v1beta1.TxExtensionOptionI";
+  bytes data = 1;
+}
 "#;
 
 /// The encoded descriptors of [`PROTO`] with `extra` at its end.
@@ -76,13 +82,16 @@ fn call(json: &str) -> Vec<u8> {
 }
 
 fn tx(type_url: &str, value: Vec<u8>) -> Vec<u8> {
-    let body = TxBody {
+    raw_tx(&TxBody {
         messages: vec![Any {
             type_url: type_url.into(),
             value,
         }],
         ..TxBody::default()
-    };
+    })
+}
+
+fn raw_tx(body: &TxBody) -> Vec<u8> {
     let auth_info = AuthInfo {
         fee: Some(Fee::default()),
         ..AuthInfo::default()
@@ -93,6 +102,33 @@ fn tx(type_url: &str, value: Vec<u8>) -> Vec<u8> {
         signatures: vec![],
     }
     .encode_to_vec()
+}
+
+/// Only what implements the interface can be an extension option.
+#[test]
+fn registered_extension_options_are_decoded() {
+    register("").unwrap();
+    let decode = |type_url: &str| {
+        let option = Any {
+            type_url: type_url.into(),
+            value: vec![0x0a, 1, 7],
+        };
+        txdecode::default_tx_decode(&raw_tx(&TxBody {
+            non_critical_extension_options: vec![option],
+            ..TxBody::default()
+        }))
+    };
+    let decoded = decode("/other.v1.Data").unwrap_or_else(|e| panic!("{}", e.log));
+    assert_eq!(decoded.body.non_critical_extension_options.len(), 1);
+    for other in [
+        "/other.v1.NotSent",
+        "/other.v1.MsgCall",
+        "/other.v1.Missing",
+    ] {
+        assert!(decode(other).is_err(), "{other}");
+    }
+    // It cannot be sent as a message.
+    assert!(txdecode::default_tx_decode(&tx("/other.v1.Data", vec![])).is_err());
 }
 
 /// A registered message goes through the decoder, the signer lookup and the

@@ -23,8 +23,8 @@
   from its compiled `.proto` files. Transactions with them are decoded,
   their signers found and their amino JSON sign bytes made as for
   Celestia's messages. The amino JSON encoder also supports `inline_json`,
-  which CosmWasm messages use. Nothing changes if no messages are
-  registered.
+  which CosmWasm messages use. Messages that declare it can be extension
+  options of transactions. Nothing changes if no messages are registered.
 
 - `celestia_proto::extension::register_known` registers types that Celestia
   has the messages of but does not register, such as those of `08-wasm`.

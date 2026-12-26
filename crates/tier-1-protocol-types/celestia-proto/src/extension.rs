@@ -23,6 +23,9 @@ use crate::wire_table::{self, FieldInfo, MessageInfo};
 /// Nested messages that a signer option may lead through.
 const SIGNER_DEPTH_MAX: usize = 8;
 
+/// The interface of what a transaction can have as an extension option.
+const TX_EXTENSION_OPTION: &str = "cosmos.tx.v1beta1.TxExtensionOptionI";
+
 /// A registered set of messages.
 #[derive(Debug)]
 pub struct Extension {
@@ -40,6 +43,8 @@ static EXTENSION: OnceLock<Option<Extension>> = OnceLock::new();
 /// or `protoc --include_imports` writes it. Call it at startup.
 ///
 /// Messages with a `cosmos.msg.v1.signer` option can be sent in transactions.
+/// Those whose `cosmos_proto.implements_interface` option has
+/// `cosmos.tx.v1beta1.TxExtensionOptionI` can be extension options of one.
 /// A message that Celestia has too stays Celestia's.
 ///
 /// # Errors
@@ -120,7 +125,8 @@ impl Extension {
         for message in &extension.messages {
             if let Some(descriptor) = extension.pool.get_message_by_name(message.name) {
                 check_signers(&descriptor, &extension.signer, SIGNER_DEPTH_MAX)?;
-                if !signer_fields(&descriptor, &extension.signer).is_empty() {
+                let type_url = format!("/{}", message.name);
+                if extension.is_msg(&type_url) || extension.is_tx_extension_option(&type_url) {
                     check_no_any(descriptor)?;
                 }
             }
@@ -153,6 +159,21 @@ impl Extension {
     pub fn is_msg(&self, type_url: &str) -> bool {
         self.descriptor(type_url)
             .is_some_and(|message| !signer_fields(&message, &self.signer).is_empty())
+    }
+
+    /// Whether a transaction can have the message as an extension option.
+    #[must_use]
+    pub fn is_tx_extension_option(&self, type_url: &str) -> bool {
+        let Some(option) = self
+            .pool
+            .get_extension_by_name("cosmos_proto.implements_interface")
+        else {
+            return false;
+        };
+        self.descriptor(type_url).is_some_and(|message| {
+            matches!(message.options().get_extension(&option).as_ref(), Value::List(names)
+                if names.iter().any(|name| name.as_str() == Some(TX_EXTENSION_OPTION)))
+        })
     }
 
     /// What `dynamicpb` rejects in bytes that gogoproto accepted. `None` for a
