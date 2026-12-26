@@ -319,67 +319,77 @@ pub fn dispatch_actions(
     grantee: &[u8],
     msgs: &[Any],
 ) -> Result<Vec<Vec<u8>>> {
-    let now = ctx.header.time;
-    let mut results = Vec::with_capacity(msgs.len());
-    for (i, msg) in msgs.iter().enumerate() {
-        let s = signers(msg)?;
-        if s.len() != 1 {
-            return Err(errors::authorization_num_of_signers());
-        }
-        let granter = &s[0];
-        // `GetMsgV1Signers` marshaled the message: its nil customtypes are
-        // zero from here on (authorization and handler alike).
-        let marshaled = txdecode::gogo_marshaled(msg);
-        // The handler runs on the prost-compatible form; a failure prints
-        // Go's struct, whose nested `Any`s keep their value bytes.
-        let raw = msg;
-        let msg = &marshaled;
-        if granter.as_slice() != grantee {
-            let key = grant_key(grantee, granter, &msg.type_url);
-            let Some(grant) = get_grant(ctx, &key)? else {
-                return Err(errors::no_authorization_found().wrap(format!(
-                    "failed to get grant with given granter: {}, grantee: {} & msgType: {} ",
-                    bech32(granter),
-                    bech32(grantee),
-                    msg.type_url
-                )));
-            };
-            if grant
-                .expiration
-                .as_ref()
-                .is_some_and(|e| sdk::time::before(e, &now))
-            {
-                return Err(errors::authorization_expired());
-            }
-            let auth = Authorization::from_grant(&grant)?;
-            let resp = auth.accept(ctx, msg)?;
-            if resp.delete {
-                delete_grant(ctx, grantee, granter, &msg.type_url)?;
-            } else if let Some(u) = &resp.updated {
-                update(ctx, grantee, granter, u)?;
-            }
-            if !resp.accept {
-                return Err(sdkerr::unauthorized(""));
-            }
-        }
-        if !router.has_handler(&msg.type_url) {
-            return Err(sdkerr::unknown_request(format!(
-                "unrecognized message route: {}",
+    msgs.iter()
+        .enumerate()
+        .map(|(i, msg)| dispatch_action(ctx, router, grantee, i, msg))
+        .collect()
+}
+
+/// `DispatchActions` for the message at position `i`, for an app that handles
+/// others itself.
+pub fn dispatch_action(
+    ctx: &mut Context<'_>,
+    router: &dyn MsgRouter,
+    grantee: &[u8],
+    i: usize,
+    msg: &Any,
+) -> Result<Vec<u8>> {
+    let s = signers(msg)?;
+    if s.len() != 1 {
+        return Err(errors::authorization_num_of_signers());
+    }
+    let granter = &s[0];
+    // `GetMsgV1Signers` marshaled the message: its nil customtypes are
+    // zero from here on (authorization and handler alike).
+    let marshaled = txdecode::gogo_marshaled(msg);
+    // The handler runs on the prost-compatible form; a failure prints
+    // Go's struct, whose nested `Any`s keep their value bytes.
+    let raw = msg;
+    let msg = &marshaled;
+    if granter.as_slice() != grantee {
+        let key = grant_key(grantee, granter, &msg.type_url);
+        let Some(grant) = get_grant(ctx, &key)? else {
+            return Err(errors::no_authorization_found().wrap(format!(
+                "failed to get grant with given granter: {}, grantee: {} & msgType: {} ",
+                bech32(granter),
+                bech32(grantee),
                 msg.type_url
             )));
+        };
+        if grant
+            .expiration
+            .as_ref()
+            .is_some_and(|e| sdk::time::before(e, &ctx.header.time))
+        {
+            return Err(errors::authorization_expired());
         }
-        let before = ctx.events.len();
-        let resp = router.handle(ctx, msg).map_err(|e| {
-            e.wrap(format!(
-                "failed to execute message; message {}",
-                router.msg_text(&txdecode::gogo_marshaled_wire(raw))
-            ))
-        })?;
-        ctx.events
-            .append_attribute_since(before, "authz_msg_index", &i.to_string());
-        results.push(resp.value);
+        let auth = Authorization::from_grant(&grant)?;
+        let resp = auth.accept(ctx, msg)?;
+        if resp.delete {
+            delete_grant(ctx, grantee, granter, &msg.type_url)?;
+        } else if let Some(u) = &resp.updated {
+            update(ctx, grantee, granter, u)?;
+        }
+        if !resp.accept {
+            return Err(sdkerr::unauthorized(""));
+        }
     }
-    Ok(results)
+    if !router.has_handler(&msg.type_url) {
+        return Err(sdkerr::unknown_request(format!(
+            "unrecognized message route: {}",
+            msg.type_url
+        )));
+    }
+    let before = ctx.events.len();
+    let resp = router.handle(ctx, msg).map_err(|e| {
+        e.wrap(format!(
+            "failed to execute message; message {}",
+            router.msg_text(&txdecode::gogo_marshaled_wire(raw))
+        ))
+    })?;
+    ctx.events
+        .append_attribute_since(before, "authz_msg_index", &i.to_string());
+    Ok(resp.value)
 }
 
 fn invalid_address(what: &str, e: &SdkError) -> SdkError {
