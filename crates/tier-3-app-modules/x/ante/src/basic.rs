@@ -71,7 +71,10 @@ pub fn validate_basic(ctx: &Context<'_>, tx: &Tx) -> R<()> {
         return Err(errs::insufficient_fee("invalid fee provided: null").into());
     }
     if amounts.iter().flatten().any(math::Int::is_negative) {
-        return Err(errs::insufficient_fee("invalid fee provided").into());
+        let coins = fee.amount.iter().zip(amounts.iter().flatten());
+        let coins: Vec<_> = coins.map(|(c, a)| format!("{a}{}", c.denom)).collect();
+        let log = format!("invalid fee provided: {}", coins.join(","));
+        return Err(errs::insufficient_fee(log).into());
     }
     if !fee.payer.is_empty()
         && let Err(e) = txview::acc_address_from_bech32(&fee.payer)

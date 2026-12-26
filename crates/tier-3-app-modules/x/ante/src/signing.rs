@@ -129,7 +129,8 @@ pub struct SignerData {
 /// public key or multi mode infos without a bit array. cosmos-sdk v0.46
 /// (`sdk_v046`, app versions 1 to 3) has neither check: a signer info may
 /// omit the key, and signature verification takes it from the account
-/// (mainnet block 713,480); a nil bit array fails verification.
+/// (mainnet block 713,480); a nil bit array fails verification. Neither has
+/// upstream's v0.53.
 pub fn check_signing_tx_data(tx: &Tx, sdk_v046: bool) -> R<()> {
     fn adapt(mi: &celestia_proto::cosmos::tx::v1beta1::ModeInfo, sdk_v046: bool) -> R<()> {
         use celestia_proto::cosmos::tx::v1beta1::mode_info::Sum;
@@ -144,6 +145,9 @@ pub fn check_signing_tx_data(tx: &Tx, sdk_v046: bool) -> R<()> {
             }
         }
         Ok(())
+    }
+    if crate::is_sdk_v053() {
+        return Ok(());
     }
     for si in &tx.auth_info.signer_infos {
         if let Some(mi) = &si.mode_info {
@@ -309,7 +313,8 @@ pub fn verify_multisig_with(
         )));
     }
     // cosmos-sdk #335 (app version 12): the threshold is 1 to the key count.
-    if sdk::version::is_v12(sdk::version::app_version())
+    if !crate::is_sdk_v053()
+        && sdk::version::is_v12(sdk::version::app_version())
         && (*threshold == 0 || i64::from(*threshold) > key_count)
     {
         return Ok(Err(format!(

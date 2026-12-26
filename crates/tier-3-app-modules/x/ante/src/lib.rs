@@ -73,6 +73,27 @@ use sdk::{Context, ExecMode, SdkError};
 
 pub use deps::{AnteDeps, IbcHooks, IbcPacketMsg, StoreDeps};
 
+static SDK_V053: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// Sets whether signatures are checked as in the upstream cosmos-sdk v0.53,
+/// which differs from Celestia's fork: ed25519 keys may sign, a multisig's
+/// threshold may be anything, signer infos need no public key, signature
+/// events have other limits, and amino JSON has the timeout's time. For
+/// programs that run another chain with this crate; call it at startup.
+///
+/// # Errors
+///
+/// Returns the setting in force if it is already set, or already used, and
+/// different.
+pub fn set_sdk_v053(new: bool) -> Result<(), bool> {
+    let current = *SDK_V053.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+fn is_sdk_v053() -> bool {
+    *SDK_V053.get_or_init(|| false)
+}
+
 /// `sdkerrors.ErrPanic` (`undefined` codespace, code 111222).
 pub const PANIC_CODE: u32 = 111_222;
 /// Codespace of errors not registered with `cosmossdk.io/errors`.

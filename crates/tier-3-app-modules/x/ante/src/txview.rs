@@ -359,6 +359,14 @@ pub fn mode_info_to_sig_data(mi: &ModeInfo, sig: &[u8]) -> R<SigData> {
         }),
         Some(mode_info::Sum::Multi(m)) => {
             let sigs = decode_multisignatures(sig)?;
+            if crate::is_sdk_v053() && m.mode_infos.len() != sigs.len() {
+                return Err(internal(format!(
+                    "expected {} multisig signatures, got {}",
+                    m.mode_infos.len(),
+                    sigs.len()
+                ))
+                .into());
+            }
             // `make([]signing.SignatureData, len(sigs))`, filled for the
             // mode infos (more mode infos than signatures: index panic).
             let mut out = vec![None; sigs.len()];

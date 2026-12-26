@@ -128,8 +128,27 @@ pub fn sign_bytes(sd: &SignerData, tx: &Tx) -> Res<Vec<u8>> {
     if body.timeout_height != 0 {
         w.push_str(&format!(",\"timeout_height\":\"{}\"", body.timeout_height));
     }
+    if crate::is_sdk_v053()
+        && let Some(timeout) = timeout_timestamp(tx)?
+    {
+        let time = format_rfc3339(timeout.seconds, i64::from(timeout.nanos));
+        w.push_str(&format!(",\"timeout_timestamp\":\"{time}\""));
+    }
     w.push('}');
     Ok(gostr::to_go_bytes(&w).into_owned())
+}
+
+/// `TxBody.timeout_timestamp` of cosmos-sdk v0.53, as gogoproto reads it: the
+/// last one counts.
+fn timeout_timestamp(tx: &Tx) -> Res<Option<protobuf_wkt::Timestamp>> {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Body {
+        #[prost(message, optional, tag = "5")]
+        timeout_timestamp: Option<protobuf_wkt::Timestamp>,
+    }
+    let body = txdecode::gogo_unmarshal("cosmos.tx.v1beta1.TxBody", &tx.body_bytes)?;
+    let body = <Body as prost::Message>::decode(&*body).map_err(|e| e.to_string())?;
+    Ok(body.timeout_timestamp)
 }
 
 struct Exts {

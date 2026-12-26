@@ -50,11 +50,43 @@ const MAX_SIGNATURE_EVENT_DEPTH: usize = 4;
 /// nothing, so the output stays linear in the size of the tx. Errors do not
 /// depend on the depth.
 fn signature_data_to_bz(data: Option<&SigData>) -> R<Vec<Vec<u8>>> {
+    if crate::is_sdk_v053() {
+        return flatten_signatures(data, 0)
+            .map_err(|log| Fail::Err(errs::too_many_signatures(log)));
+    }
     let depth = signature_data_depth(data)?;
     if depth > MAX_SIGNATURE_EVENT_DEPTH {
         return Ok(Vec::new());
     }
     signature_data_to_bz_checked(data)
+}
+
+/// `flattenSignatures` of upstream's cosmos-sdk v0.53, whose aggregates hold
+/// all signatures below them.
+fn flatten_signatures(data: Option<&SigData>, depth: usize) -> Result<Vec<Vec<u8>>, String> {
+    const MAX_DEPTH: usize = 2;
+    const MAX_BREADTH: usize = 32;
+    let data = data.ok_or("SignatureData is required")?;
+    if depth > MAX_DEPTH {
+        return Err(format!("max depth of {MAX_DEPTH} reached"));
+    }
+    match data {
+        SigData::Single { signature, .. } => Ok(vec![signature.clone()]),
+        SigData::Multi { signatures, .. } => {
+            if signatures.len() > MAX_BREADTH {
+                return Err(format!("max breadth of {MAX_BREADTH} reached"));
+            }
+            let mut sigs = Vec::with_capacity(signatures.len() + 1);
+            for signature in signatures {
+                sigs.append(&mut flatten_signatures(signature.as_ref(), depth + 1)?);
+            }
+            let aggregate = celestia_proto::cosmos::crypto::multisig::v1beta1::MultiSignature {
+                signatures: sigs.clone(),
+            };
+            sigs.push(aggregate.encode_to_vec());
+            Ok(sigs)
+        }
+    }
 }
 
 /// `signatureDataDepth`: the multisig nesting depth of `data`, or the error
@@ -205,6 +237,9 @@ fn consume_sig_gas(
     match pk {
         Some(PubKey::Ed25519(_)) => {
             consume_gas(ctx, params.sig_verify_cost_ed25519, "ante verify: ed25519")?;
+            if crate::is_sdk_v053() {
+                return Ok(());
+            }
             Err(errs::invalid_pub_key("ED25519 public keys are unsupported").into())
         }
         Some(PubKey::Secp256k1(_)) => consume_gas(
@@ -235,10 +270,19 @@ fn consume_sig_gas(
             // ConsumeMultisignatureVerificationGas
             let ba = bitarray.as_ref();
             let size = txview::bit_count(ba);
+            let is_v053 = crate::is_sdk_v053();
+            if is_v053 && usize::try_from(size) != Ok(keys.len()) {
+                let log = format!("bit array size is incorrect, expecting: {}", keys.len());
+                return Err(internal(log).into());
+            }
             let mut sig_index = 0usize;
             for i in 0..size {
                 if !txview::bit_get(ba, i)? {
                     continue;
+                }
+                if is_v053 && sig_index >= signatures.len() {
+                    let log = format!("signature size is incorrect {}", signatures.len());
+                    return Err(internal(log).into());
                 }
                 let sub_pk = idx(keys, usize::try_from(i).unwrap_or(usize::MAX))?.clone();
                 let sub_sig = idx(signatures, sig_index)?.clone();
