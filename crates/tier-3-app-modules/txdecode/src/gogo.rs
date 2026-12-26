@@ -1214,7 +1214,12 @@ fn marshal_value(f: &FieldInfo, v: &Val, mode: Mode, oneof: bool, out: &mut Enc)
             }
         }
         Val::Bytes(b) => {
-            if oneof || !b.is_empty() || f.repeated {
+            // Go tells empty bytes from none (`nil`), and other chains' messages
+            // may be checked for that.
+            let is_empty_slice = mode == Mode::Struct
+                && f.ty == ty::BYTES
+                && celestia_proto::extension::has_registry();
+            if oneof || !b.is_empty() || f.repeated || is_empty_slice {
                 protowire::append_bytes_field(out, f.number, b);
             }
         }
