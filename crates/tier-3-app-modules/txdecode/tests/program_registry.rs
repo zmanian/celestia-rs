@@ -6,10 +6,11 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::authz::v1beta1::MsgExec;
 use celestia_proto::cosmos::bank::v1beta1::MsgSend;
+use celestia_proto::cosmos::gov::v1::MsgSubmitProposal;
 use celestia_proto::cosmos::tx::v1beta1::{AuthInfo, Fee, TxBody, TxRaw};
 use celestia_proto::extension::{RegisteredType, replace_registry};
 use celestia_proto::ibc::core::connection::v1::MsgConnectionOpenAck;
-use prost::Message;
+use prost::{Message, Name};
 
 const MSG: &str = "cosmos.base.v1beta1.Msg";
 /// Celestia has it too, but it is no stub there.
@@ -55,6 +56,7 @@ fn a_program_can_replace_the_registry() {
         registered("/cosmos.bank.v1beta1.MsgSend", &[MSG]),
         registered("/cosmos.authz.v1beta1.MsgExec", &[MSG]),
         registered("/ibc.core.connection.v1.MsgConnectionOpenAck", &[MSG]),
+        registered("/cosmos.gov.v1.MsgSubmitProposal", &[MSG]),
         registered(STUB, &[MSG]),
         registered("/cosmos.crypto.secp256k1.PubKey", &["cosmos.crypto.PubKey"]),
     ];
@@ -109,4 +111,21 @@ fn a_program_can_replace_the_registry() {
     };
     txdecode::unpack_cosmos_tx_msgs(&[exec(stub.clone())]).unwrap();
     txdecode::unpack_cosmos_tx_msgs(&[stub]).unwrap();
+
+    // Go tells empty bytes from none. Handlers see that, but nothing stores it.
+    const EMPTY_PROOF: &[u8] = &[0x32, 0x00];
+    let has_empty_proof = |any: &Any| any.value.windows(2).any(|part| part == EMPTY_PROOF);
+    let ack = Any {
+        type_url: MsgConnectionOpenAck::type_url(),
+        value: EMPTY_PROOF.to_vec(),
+    };
+    let proposal = Any::pack(&MsgSubmitProposal {
+        messages: vec![ack.clone()],
+        ..MsgSubmitProposal::default()
+    });
+    for message in [&ack, &proposal] {
+        let held = txdecode::prost_compatible_repacked(message).unwrap();
+        assert!(has_empty_proof(&held));
+    }
+    assert!(!has_empty_proof(&txdecode::gogo_repack(&ack)));
 }

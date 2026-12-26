@@ -765,6 +765,9 @@ pub(crate) enum Mode {
     /// [`Mode::Marshal`], after each unpacked `Any` value was replaced by
     /// the encoding of what it was unpacked to.
     Unpacked,
+    /// [`Mode::Unpacked`], but the empty bytes in the outermost message stay,
+    /// as in the struct that a handler gets.
+    Held,
     /// Bytes that prost decodes into the Rust equivalent of the Go struct:
     /// strings keep their bytes (the protobuf crates decode any bytes, see
     /// `gostr`), nil customtype values are
@@ -881,6 +884,10 @@ fn marshal_into(d: &Dyn, mode: Mode, out: &mut Enc) {
             protowire::append_bytes_field(out, 1, type_url);
         }
         let value = out.open(2);
+        let mode = match mode {
+            Mode::Held => Mode::Unpacked,
+            mode => mode,
+        };
         marshal_into(cached, mode, out);
         if out.close(&value) == 0 {
             out.discard(value);
@@ -955,13 +962,12 @@ fn keeps_raw_anys(name: &str) -> bool {
 /// Replaces the value of each unpacked `Any` in `message` by the encoding of
 /// what it was unpacked to.
 ///
-/// The handler of an old proposal validates what was unpacked and encodes it
-/// again itself.
+/// The handlers of proposals validate what was unpacked, and encode it again
+/// themselves.
 pub(crate) fn encode_unpacked(message: &mut Dyn) {
-    let mode = if message.info.name == "cosmos.gov.v1beta1.MsgSubmitProposal" {
-        Mode::Struct
-    } else {
-        Mode::Unpacked
+    let mode = match message.info.name {
+        "cosmos.gov.v1.MsgSubmitProposal" | "cosmos.gov.v1beta1.MsgSubmitProposal" => Mode::Held,
+        _ => Mode::Unpacked,
     };
     for value in message.fields.values_mut() {
         let items = match value {
@@ -1224,7 +1230,7 @@ fn marshal_value(f: &FieldInfo, v: &Val, mode: Mode, oneof: bool, out: &mut Enc)
         Val::Bytes(b) => {
             // Go tells empty bytes from none (`nil`), and other chains' messages
             // may be checked for that.
-            let is_empty_slice = mode == Mode::Struct
+            let is_empty_slice = matches!(mode, Mode::Struct | Mode::Held)
                 && f.ty == ty::BYTES
                 && celestia_proto::extension::has_registry();
             if oneof || !b.is_empty() || f.repeated || is_empty_slice {
@@ -1238,7 +1244,7 @@ fn marshal_value(f: &FieldInfo, v: &Val, mode: Mode, oneof: bool, out: &mut Enc)
         }
         Val::Custom(c) => match (c, mode) {
             (Some(b), _) => protowire::append_bytes_field(out, f.number, b),
-            (None, Mode::Marshal | Mode::Unpacked) => {
+            (None, Mode::Marshal | Mode::Unpacked | Mode::Held) => {
                 protowire::append_bytes_field(out, f.number, &custom::nil_marshal(f.custom));
             }
             (None, Mode::Struct) => {
