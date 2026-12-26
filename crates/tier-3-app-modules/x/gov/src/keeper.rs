@@ -1,5 +1,7 @@
 //! Gov keeper: proposals, deposits, votes (`x/gov/keeper`).
 
+use std::sync::OnceLock;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::gov::v1::{
     Deposit, Params, Proposal, ProposalStatus, TallyResult, Vote, WeightedVoteOption,
@@ -22,6 +24,24 @@ use crate::{
 
 /// `types.DefaultConfig().MaxMetadataLen`.
 pub const MAX_METADATA_LEN: usize = 255;
+
+static METADATA_LIMIT: OnceLock<usize> = OnceLock::new();
+
+/// Sets `Config.MaxMetadataLen` of this process, in bytes. For programs that
+/// run another chain with this crate; call it at startup.
+///
+/// # Errors
+///
+/// Returns the limit in force if it is already set, or already used, and
+/// different.
+pub fn set_max_metadata_len(new: usize) -> std::result::Result<(), usize> {
+    let current = *METADATA_LIMIT.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+fn max_metadata_len() -> usize {
+    *METADATA_LIMIT.get_or_init(|| MAX_METADATA_LEN)
+}
 
 pub use sdk::router::MsgRouter;
 
@@ -66,7 +86,7 @@ pub fn module_address() -> Vec<u8> {
 
 fn assert_metadata_length(metadata: &str) -> Result<()> {
     let len = gostr::go_len(metadata);
-    if !metadata.is_empty() && len > MAX_METADATA_LEN {
+    if !metadata.is_empty() && len > max_metadata_len() {
         return Err(errors::metadata_too_long().wrap(format!("got metadata with length {len}")));
     }
     Ok(())
@@ -74,7 +94,7 @@ fn assert_metadata_length(metadata: &str) -> Result<()> {
 
 fn assert_summary_length(summary: &str) -> Result<()> {
     let len = gostr::go_len(summary);
-    if !summary.is_empty() && len > 40 * MAX_METADATA_LEN {
+    if !summary.is_empty() && len > 40 * max_metadata_len() {
         return Err(errors::summary_too_long().wrap(format!("got summary with length {len}")));
     }
     Ok(())

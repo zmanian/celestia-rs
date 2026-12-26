@@ -4,6 +4,8 @@
 //! `Marshal()` text. Use [`json_msg_to_wire`] before decoding a message from
 //! proto3 JSON (e.g. genesis transactions).
 
+use std::sync::OnceLock;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
@@ -31,6 +33,27 @@ pub fn max_commission_rate() -> LegacyDec {
 #[must_use]
 pub fn max_commission_rate_for(release: &sdk::version::Release) -> LegacyDec {
     LegacyDec::new_with_prec(i64::from(release.max_commission_rate_pct()), 2).unwrap_or_default()
+}
+
+static UNLIMITED_COMMISSION: OnceLock<bool> = OnceLock::new();
+
+/// Sets whether validators of this process may have any commission up to 100%,
+/// as in the upstream cosmos-sdk. For programs that run another chain with this
+/// crate; call it at startup.
+///
+/// # Errors
+///
+/// Returns the setting in force if it is already set, or already used, and
+/// different.
+pub fn set_unlimited_commission(new: bool) -> std::result::Result<(), bool> {
+    let current = *UNLIMITED_COMMISSION.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+/// The highest commission rate, if there is a limit below 100%.
+fn commission_limit(ctx: &Context<'_>) -> Option<LegacyDec> {
+    let is_unlimited = *UNLIMITED_COMMISSION.get_or_init(|| false);
+    (!is_unlimited).then(|| max_commission_rate_for(ctx.release()))
 }
 
 fn invalid_addr(what: &str, e: &sdk::SdkError) -> sdk::SdkError {
@@ -177,8 +200,9 @@ pub fn handle_create_validator(
             "cannot set validator commission to less than minimum rate of {min_rate}"
         )));
     }
-    let max_rate = max_commission_rate_for(ctx.release());
-    if commission.rate > max_rate {
+    if let Some(max_rate) = commission_limit(ctx)
+        && commission.rate > max_rate
+    {
         return Err(errors::commission_gt_max_rate().wrap(format!(
             "cannot set validator commission rate to greater than maximum rate of {max_rate}, proposed {}",
             commission.max_rate
@@ -353,8 +377,9 @@ fn edit_validator(
                 "commission rate cannot be less than the min commission rate {min}"
             )));
         }
-        let max = max_commission_rate_for(ctx.release());
-        if *r > max {
+        if let Some(max) = commission_limit(ctx)
+            && *r > max
+        {
             return Err(errs::invalid_request(format!(
                 "commission rate cannot be greater than the max commission rate {max}, proposed: {r}"
             )));
