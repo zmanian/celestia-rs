@@ -305,8 +305,8 @@ fn signers(msg: &Any) -> Result<Vec<Vec<u8>>> {
     let msg = &txdecode::gogo_repack(msg);
     let Some(s) = celestia_proto::signers::get_signers_go(&msg.type_url, &msg.value) else {
         return Err(undefined(format!(
-            "no cosmos.msg.v1.signer option found for message {}",
-            msg.type_url
+            "no cosmos.msg.v1.signer option found for message {}; use DefineCustomGetSigners to specify a custom getter",
+            msg.type_url.trim_start_matches('/')
         )));
     };
     x_ante::txview::signer_bytes(&msg.type_url, s.map_err(undefined)?)
