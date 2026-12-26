@@ -8,7 +8,11 @@
 //! empty-type-URL early returns, so the exact sequence of `UnpackAny` calls
 //! decides whether a deeply nested tx fails.
 
-use crate::gogo::{self, Dyn, GoError};
+use celestia_proto::extension::Extension;
+use celestia_proto::wire_table::MessageInfo;
+use celestia_proto::wire_table::ty::MESSAGE;
+
+use crate::gogo::{self, Dyn, GoError, Val};
 use crate::registry::{self, iface};
 
 /// Why unpacking failed.
@@ -42,6 +46,29 @@ struct Unpacker<'a> {
 impl Unpacker<'_> {
     /// `statefulUnpacker.UnpackAny`. `any` is `None` for a nil `*Any`.
     fn unpack_any(&mut self, any: Option<&mut Dyn>, iface: u32) -> UResult<()> {
+        self.unpack_any_as(any, |type_url| {
+            if !registry::has_impls(iface) {
+                return Err(GoError::new(format!(
+                    "no registered implementations of type {}",
+                    registry::iface_go_type(iface)
+                )));
+            }
+            registry::resolve_impl(type_url, iface).ok_or_else(|| {
+                GoError::new(format!(
+                    "no concrete type registered for type URL {} against interface *{}",
+                    gostr::from_go_bytes(type_url),
+                    registry::iface_go_type(iface)
+                ))
+            })
+        })
+    }
+
+    /// [`Self::unpack_any`] with another way to find the message of a type URL.
+    fn unpack_any_as(
+        &mut self,
+        any: Option<&mut Dyn>,
+        resolve: impl FnOnce(&[u8]) -> Result<&'static MessageInfo, GoError>,
+    ) -> UResult<()> {
         // cosmos-sdk v0.46 (app version 1) unpacks without depth or call
         // limits (no `statefulUnpacker`).
         let limited = !crate::v1();
@@ -59,21 +86,7 @@ impl Unpacker<'_> {
         if limited {
             *self.calls -= 1;
         }
-        if !registry::has_impls(iface) {
-            return Err(GoError::new(format!(
-                "no registered implementations of type {}",
-                registry::iface_go_type(iface)
-            ))
-            .into());
-        }
-        let Some(info) = registry::resolve_impl(&type_url, iface) else {
-            return Err(GoError::new(format!(
-                "no concrete type registered for type URL {} against interface *{}",
-                gostr::from_go_bytes(&type_url),
-                registry::iface_go_type(iface)
-            ))
-            .into());
-        };
+        let info = resolve(&type_url)?;
         let mut msg = Dyn::new(info);
         gogo::unmarshal_into(&mut msg, any.bytes(2))?;
         let mut child = Unpacker {
@@ -257,6 +270,45 @@ fn unpack_interfaces(m: &mut Dyn, u: &mut Unpacker<'_>) -> UResult<()> {
             u.unpack_any(m.msg_mut(1), iface::PUB_KEY)
         }
         "ibc.lightclients.solomachine.v3.Header" => u.unpack_any(m.msg_mut(3), iface::PUB_KEY),
-        _ => Ok(()),
+        _ => match celestia_proto::extension::extension() {
+            Some(extension) if extension.message(m.info.name).is_some() => {
+                unpack_extension(extension, m, u)
+            }
+            _ => Ok(()),
+        },
     }
+}
+
+/// `UnpackInterfaces` of a registered message, as far as the options of its
+/// fields say. Go code may unpack them in another order, which shows only in
+/// the text of an error.
+fn unpack_extension(extension: &Extension, m: &mut Dyn, u: &mut Unpacker<'_>) -> UResult<()> {
+    for field in m.info.fields.iter().filter(|field| field.ty == MESSAGE) {
+        let interface = extension.accepted_interface(m.info.name, field.number);
+        let values = match m.fields.get_mut(&field.number) {
+            Some(Val::List(values)) => values.as_mut_slice(),
+            Some(value) => std::slice::from_mut(value),
+            None => continue,
+        };
+        for value in values {
+            let Val::Msg(value) = value else { continue };
+            if !field.is_any() {
+                if extension.message(value.info.name).is_some() {
+                    unpack_extension(extension, value, u)?;
+                }
+                continue;
+            }
+            let interface = interface.as_deref().unwrap_or_default();
+            u.unpack_any_as(Some(value), |type_url| {
+                registry::resolve_extension_impl(type_url, interface).ok_or_else(|| {
+                    GoError::new(format!(
+                        "no concrete type registered for type URL {} against interface *types.{}",
+                        gostr::from_go_bytes(type_url),
+                        interface.rsplit('.').next().unwrap_or_default()
+                    ))
+                })
+            })?;
+        }
+    }
+    Ok(())
 }

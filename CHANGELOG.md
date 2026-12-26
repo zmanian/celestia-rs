@@ -34,6 +34,9 @@
   for programs that run another chain; Celestia's decoding is the same as
   before.
 
+- Messages that another chain registers can be the authorization of an x/authz
+  grant.
+
 ### Changed
 
 - The p2p secret connection computes its X25519 secret and Merlin

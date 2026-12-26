@@ -26,6 +26,9 @@ const SIGNER_DEPTH_MAX: usize = 8;
 /// The interface of what a transaction can have as an extension option.
 const TX_EXTENSION_OPTION: &str = "cosmos.tx.v1beta1.TxExtensionOptionI";
 
+/// The interface of what an x/authz grant can have.
+const AUTHORIZATION: &str = "cosmos.authz.v1beta1.Authorization";
+
 /// A registered set of messages.
 #[derive(Debug)]
 pub struct Extension {
@@ -44,7 +47,10 @@ static EXTENSION: OnceLock<Option<Extension>> = OnceLock::new();
 ///
 /// Messages with a `cosmos.msg.v1.signer` option can be sent in transactions.
 /// Those whose `cosmos_proto.implements_interface` option has
-/// `cosmos.tx.v1beta1.TxExtensionOptionI` can be extension options of one.
+/// `cosmos.tx.v1beta1.TxExtensionOptionI` can be extension options of one, and
+/// those with `cosmos.authz.v1beta1.Authorization` can be in a grant. An `Any`
+/// in an authorization needs a `cosmos_proto.accepts_interface` option, and can
+/// have the registered messages that implement that interface.
 /// A message that Celestia has too stays Celestia's.
 ///
 /// # Errors
@@ -127,7 +133,9 @@ impl Extension {
                 check_signers(&descriptor, &extension.signer, SIGNER_DEPTH_MAX)?;
                 let type_url = format!("/{}", message.name);
                 if extension.is_msg(&type_url) || extension.is_tx_extension_option(&type_url) {
-                    check_no_any(descriptor)?;
+                    check_anys(descriptor, None)?;
+                } else if extension.is_authorization(&type_url) {
+                    check_anys(descriptor, Some(&extension))?;
                 }
             }
         }
@@ -164,16 +172,39 @@ impl Extension {
     /// Whether a transaction can have the message as an extension option.
     #[must_use]
     pub fn is_tx_extension_option(&self, type_url: &str) -> bool {
-        let Some(option) = self
-            .pool
-            .get_extension_by_name("cosmos_proto.implements_interface")
-        else {
+        self.implements(type_url, TX_EXTENSION_OPTION)
+    }
+
+    /// Whether an x/authz grant can have the message.
+    #[must_use]
+    pub fn is_authorization(&self, type_url: &str) -> bool {
+        self.implements(type_url, AUTHORIZATION)
+    }
+
+    /// Whether the message's `cosmos_proto.implements_interface` option has
+    /// this interface.
+    #[must_use]
+    pub fn implements(&self, type_url: &str, interface: &str) -> bool {
+        let option = (self.pool).get_extension_by_name("cosmos_proto.implements_interface");
+        let (Some(option), Some(message)) = (option, self.descriptor(type_url)) else {
             return false;
         };
-        self.descriptor(type_url).is_some_and(|message| {
-            matches!(message.options().get_extension(&option).as_ref(), Value::List(names)
-                if names.iter().any(|name| name.as_str() == Some(TX_EXTENSION_OPTION)))
-        })
+        matches!(message.options().get_extension(&option).as_ref(), Value::List(names)
+            if names.iter().any(|name| name.as_str() == Some(interface)))
+    }
+
+    /// The `cosmos_proto.accepts_interface` option of a field of the message.
+    #[must_use]
+    pub fn accepted_interface(&self, message: &str, field: u32) -> Option<String> {
+        let message = self.pool.get_message_by_name(message)?;
+        self.accepts(&message.get_field(field)?)
+    }
+
+    fn accepts(&self, field: &FieldDescriptor) -> Option<String> {
+        let option = (self.pool).get_extension_by_name("cosmos_proto.accepts_interface")?;
+        let options = field.options();
+        let interface = options.get_extension(&option).as_str()?.to_owned();
+        (!interface.is_empty()).then_some(interface)
     }
 
     /// What `dynamicpb` rejects in bytes that gogoproto accepted. `None` for a
@@ -241,9 +272,9 @@ fn check_signers(
     Ok(())
 }
 
-/// The decoder knows which interface an `Any` must implement only for
-/// Celestia's messages.
-fn check_no_any(message: MessageDescriptor) -> Result<(), String> {
+/// Checks that the decoder knows which interface each `Any` in the message
+/// must implement. It does not without the `extension` that has the message.
+fn check_anys(message: MessageDescriptor, extension: Option<&Extension>) -> Result<(), String> {
     let name = message.full_name().to_owned();
     let mut seen = BTreeSet::from([name.clone()]);
     let mut waiting = vec![message];
@@ -253,6 +284,12 @@ fn check_no_any(message: MessageDescriptor) -> Result<(), String> {
                 continue;
             };
             if inner.full_name() == "google.protobuf.Any" {
+                if extension.is_some_and(|extension| {
+                    extension.message(message.full_name()).is_some()
+                        && extension.accepts(&field).is_some()
+                }) {
+                    continue;
+                }
                 return Err(format!("{name}: an Any is not supported in it"));
             }
             if seen.insert(inner.full_name().to_owned()) {

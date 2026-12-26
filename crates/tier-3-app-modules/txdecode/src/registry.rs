@@ -111,6 +111,9 @@ fn extension_message(type_url: &[u8]) -> Option<(&'static MessageInfo, u32)> {
     if extension.is_tx_extension_option(type_url) {
         interfaces |= iface::TX_EXTENSION_OPTION;
     }
+    if extension.is_authorization(type_url) {
+        interfaces |= iface::AUTHORIZATION;
+    }
     Some((message, interfaces))
 }
 
@@ -134,6 +137,20 @@ pub(crate) fn resolve_impl(type_url: &[u8], iface: u32) -> Option<&'static Messa
             .filter(|(_, bits)| bits & iface != 0)
             .map(|(message, _)| message),
     }
+}
+
+/// The registered message under `type_url`, if it implements `interface`, which
+/// is not one of Celestia's.
+pub(crate) fn resolve_extension_impl(
+    type_url: &[u8],
+    interface: &str,
+) -> Option<&'static MessageInfo> {
+    let type_url = std::str::from_utf8(type_url).ok()?;
+    let extension = celestia_proto::extension::extension()?;
+    if !extension.implements(type_url, interface) {
+        return None;
+    }
+    extension.message(type_url.strip_prefix('/')?)
 }
 
 /// Whether `iface` has any registered implementation (`interfaceImpls`

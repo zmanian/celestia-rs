@@ -4,6 +4,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use celestia_proto::cosmos::authz::v1beta1::{Grant, MsgGrant};
 use celestia_proto::cosmos::tx::v1beta1::{AuthInfo, Fee, TxBody, TxRaw};
 use celestia_proto::wire_table::{self, FieldInfo};
 use celestia_proto::{Any, extension};
@@ -21,6 +22,7 @@ import "cosmos/base/v1beta1/coin.proto";
 import "cosmos/msg/v1/msg.proto";
 import "cosmos_proto/cosmos.proto";
 import "gogoproto/gogo.proto";
+import "google/protobuf/any.proto";
 
 message MsgCall {
   option (cosmos.msg.v1.signer) = "sender";
@@ -39,6 +41,22 @@ message NotSent { string sender = 1; }
 message Data {
   option (cosmos_proto.implements_interface) = "cosmos.tx.v1beta1.TxExtensionOptionI";
   bytes data = 1;
+}
+
+message CallAuthorization {
+  option (cosmos_proto.implements_interface) = "cosmos.authz.v1beta1.Authorization";
+  option (amino.name) = "other/CallAuthorization";
+  repeated Grant grants = 1 [ (gogoproto.nullable) = false ];
+  message Grant {
+    google.protobuf.Any limit = 1 [ (cosmos_proto.accepts_interface) = "other.v1.LimitI" ];
+  }
+}
+
+message CallLimit {
+  option (cosmos_proto.implements_interface) = "other.v1.LimitI";
+  option (amino.name) = "other/CallLimit";
+  uint64 calls = 1;
+  uint64 left = 2;
 }
 "#;
 
@@ -131,6 +149,76 @@ fn registered_extension_options_are_decoded() {
     assert!(txdecode::default_tx_decode(&tx("/other.v1.Data", vec![])).is_err());
 }
 
+/// A grant can have a registered authorization, and that what implements the
+/// interface that it names.
+#[test]
+fn registered_authorizations_are_decoded() {
+    register("").unwrap();
+    let any = |type_url: &str, value: Vec<u8>| Any {
+        type_url: type_url.into(),
+        value,
+    };
+    // Field 1 with a message in it.
+    let within = |bytes: &[u8]| {
+        let length = u8::try_from(bytes.len()).unwrap();
+        assert!(length < 0x80);
+        [&[0x0a, length], bytes].concat()
+    };
+    let grant = |authorization: Any| {
+        MsgGrant {
+            granter: x_auth::bech32(&[7; 20]).unwrap(),
+            grantee: x_auth::bech32(&[8; 20]).unwrap(),
+            grant: Some(Grant {
+                authorization: Some(authorization),
+                expiration: None,
+            }),
+        }
+        .encode_to_vec()
+    };
+    let limited = |limit: Any| {
+        let grants = within(&within(&limit.encode_to_vec()));
+        grant(any("/other.v1.CallAuthorization", grants))
+    };
+    let decode =
+        |value: Vec<u8>| txdecode::default_tx_decode(&tx("/cosmos.authz.v1beta1.MsgGrant", value));
+
+    let decoded = decode(limited(any("/other.v1.CallLimit", vec![8, 3, 16, 2])));
+    let decoded = decoded.unwrap_or_else(|e| panic!("{}", e.log));
+    let data = SignerData {
+        address: x_auth::bech32(&[7; 20]).unwrap(),
+        chain_id: "other-1".into(),
+        account_number: 1,
+        sequence: 2,
+        pub_key: Any::default(),
+    };
+    let doc = String::from_utf8(aminojson::sign_bytes(&data, &decoded).unwrap()).unwrap();
+    let authorization = concat!(
+        r#"{"type":"other/CallAuthorization","value":{"grants":[{"limit":"#,
+        r#"{"type":"other/CallLimit","value":{"calls":"3","left":"2"}}}]}}"#
+    );
+    assert!(doc.contains(authorization), "{doc}");
+
+    for other in [
+        grant(any("/other.v1.CallLimit", vec![])),
+        grant(any("/other.v1.Data", vec![])),
+        limited(any("/other.v1.Data", vec![])),
+        limited(any("/other.v1.CallAuthorization", vec![])),
+        limited(any("/cosmos.authz.v1beta1.GenericAuthorization", vec![])),
+        limited(any("/other.v1.CallLimit", vec![8])),
+        // An unknown field.
+        limited(any("/other.v1.CallLimit", vec![24, 1])),
+    ] {
+        assert!(decode(other).is_err());
+    }
+
+    // The limit's fields in another order are stored in the usual one.
+    let sent = limited(any("/other.v1.CallLimit", vec![16, 2, 8, 3]));
+    let repacked =
+        txdecode::prost_compatible_repacked(&any("/cosmos.authz.v1beta1.MsgGrant", sent));
+    let expected = limited(any("/other.v1.CallLimit", vec![8, 3, 16, 2]));
+    assert_eq!(repacked.unwrap().value, expected);
+}
+
 /// A registered message goes through the decoder, the signer lookup and the
 /// amino JSON encoder, each of which reads other tables.
 #[test]
@@ -183,9 +271,15 @@ fn unsupported_messages_are_refused() {
                 string sender = 1;
                 Inner inner = 2;
                 message Inner { google.protobuf.Any any = 1; }
-            }
-            import "google/protobuf/any.proto";"#,
+            }"#,
             "other.v1.MsgAny: an Any is not supported in it",
+        ),
+        (
+            r#"message AnyAuthorization {
+                option (cosmos_proto.implements_interface) = "cosmos.authz.v1beta1.Authorization";
+                google.protobuf.Any any = 1;
+            }"#,
+            "other.v1.AnyAuthorization: an Any is not supported in it",
         ),
         (
             r#"message MsgNumber {
