@@ -200,6 +200,10 @@ fn unpack_interfaces(m: &mut Dyn, u: &mut Unpacker<'_>) -> UResult<()> {
     {
         return r;
     }
+    let registered = celestia_proto::extension::registered_message(m.info.name);
+    if registered.is_some_and(|registered| !registered.unpacks_interfaces) {
+        return Ok(());
+    }
     match m.info.name {
         // authz MsgExec: msgs as sdk.Msg.
         "cosmos.authz.v1beta1.MsgExec" => {

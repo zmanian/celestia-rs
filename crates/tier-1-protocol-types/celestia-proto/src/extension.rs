@@ -33,6 +33,8 @@ const AUTHORIZATION: &str = "cosmos.authz.v1beta1.Authorization";
 #[derive(Debug)]
 pub struct Extension {
     descriptors: &'static [u8],
+    /// Those of Celestia's messages that `messages` has too.
+    replaced: &'static [&'static str],
     pool: DescriptorPool,
     /// Sorted by name.
     messages: Vec<MessageInfo>,
@@ -58,10 +60,30 @@ static EXTENSION: OnceLock<Option<Extension>> = OnceLock::new();
 /// Fails if the descriptors are not usable, or if other messages are already
 /// registered or the tables are already in use without these.
 pub fn register(descriptors: &'static [u8]) -> Result<(), String> {
-    let new = Extension::new(descriptors)?;
+    register_with(descriptors, &[])
+}
+
+/// [`register`] for a chain that has other fields than Celestia in some of its
+/// messages. Those in `replaced` are decoded with the fields in `descriptors`.
+/// The generated Rust types stay as they are, so the program has to look for
+/// fields that these do not have.
+///
+/// # Errors
+///
+/// Like [`register`], and if a message in `replaced` is not in `descriptors`.
+pub fn register_with(
+    descriptors: &'static [u8],
+    replaced: &'static [&'static str],
+) -> Result<(), String> {
+    let new = Extension::new(descriptors, replaced)?;
+    if let Some(name) = replaced.iter().find(|name| new.message(name).is_none()) {
+        return Err(format!("{name}: there is no such message"));
+    }
     let current = EXTENSION.get_or_init(|| Some(new));
     match current {
-        Some(current) if current.descriptors == descriptors => Ok(()),
+        Some(current) if (current.descriptors, current.replaced) == (descriptors, replaced) => {
+            Ok(())
+        }
         Some(_) => Err("other messages are already registered".into()),
         None => Err("messages must be registered before any is decoded".into()),
     }
@@ -105,6 +127,75 @@ pub fn known(type_url: &str) -> Option<(&'static MessageInfo, &'static str)> {
     Some((wire_table::builtin(type_url.strip_prefix('/')?)?, like))
 }
 
+/// A type in the interface registry of another chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredType {
+    /// With the message's name after a `/`.
+    pub type_url: String,
+    /// The full names of the interfaces that it is registered for, such as
+    /// `cosmos.base.v1beta1.Msg`.
+    pub interfaces: Vec<String>,
+    /// Whether the Go type's `Unmarshal` ignores the bytes, as that of a stub
+    /// for a removed message does.
+    pub ignores_bytes: bool,
+    /// Whether the Go type has an `UnpackInterfaces` method. Without it, any
+    /// `Any` in the message can have every registered type.
+    pub unpacks_interfaces: bool,
+}
+
+static TYPES: OnceLock<Option<Vec<RegisteredType>>> = OnceLock::new();
+
+/// Replaces Celestia's interface registry by all types of another chain's. A
+/// type that is not in it is unknown then, also if Celestia has it. The types'
+/// messages are Celestia's or [`register`]ed before. Call it at startup.
+///
+/// # Errors
+///
+/// Fails if there is no message for a type, or if the registry is already in
+/// use or replaced by another one.
+pub fn replace_registry(mut types: Vec<RegisteredType>) -> Result<(), String> {
+    types.sort_by(|a, b| a.type_url.cmp(&b.type_url));
+    for registered in &types {
+        let name = registered.type_url.strip_prefix('/').unwrap_or_default();
+        if wire_table::message(name).is_none() {
+            return Err(format!("{}: there is no such message", registered.type_url));
+        }
+    }
+    match TYPES.get_or_init(|| Some(types.clone())) {
+        Some(current) if *current == types => Ok(()),
+        _ => Err("another registry is already in use".into()),
+    }
+}
+
+/// Whether [`replace_registry`] was called.
+#[must_use]
+pub fn has_registry() -> bool {
+    TYPES.get_or_init(|| None).is_some()
+}
+
+/// The type in the registry that replaced Celestia's.
+#[must_use]
+pub fn registered_type(type_url: &str) -> Option<&'static RegisteredType> {
+    let types = TYPES.get_or_init(|| None).as_ref()?;
+    let at = types.binary_search_by(|registered| registered.type_url.as_str().cmp(type_url));
+    Some(&types[at.ok()?])
+}
+
+/// The types in the registry that replaced Celestia's.
+#[must_use]
+pub fn registered_types() -> &'static [RegisteredType] {
+    TYPES.get_or_init(|| None).as_deref().unwrap_or_default()
+}
+
+/// The message with this name in the registry that replaced Celestia's.
+#[must_use]
+pub fn registered_message(name: &str) -> Option<&'static RegisteredType> {
+    let types = registered_types();
+    let name_of = |registered: &'static RegisteredType| registered.type_url.strip_prefix('/');
+    let at = types.binary_search_by(|registered| name_of(registered).unwrap_or_default().cmp(name));
+    Some(&types[at.ok()?])
+}
+
 /// The registered messages.
 #[must_use]
 pub fn extension() -> Option<&'static Extension> {
@@ -112,11 +203,13 @@ pub fn extension() -> Option<&'static Extension> {
 }
 
 impl Extension {
-    fn new(descriptors: &'static [u8]) -> Result<Self, String> {
+    fn new(descriptors: &'static [u8], replaced: &'static [&'static str]) -> Result<Self, String> {
         let pool = DescriptorPool::decode(descriptors).map_err(|e| e.to_string())?;
         let signer = option(&pool, "cosmos.msg.v1.signer")?;
         let mut messages = message_infos(&pool)?;
-        messages.retain(|message| wire_table::builtin(message.name).is_none());
+        messages.retain(|message| {
+            replaced.contains(&message.name) || wire_table::builtin(message.name).is_none()
+        });
         for message in &messages {
             if message.map_entry {
                 return Err(format!("{}: map fields are not supported", message.name));
@@ -124,11 +217,16 @@ impl Extension {
         }
         let extension = Self {
             descriptors,
+            replaced,
             pool,
             messages,
             signer,
         };
         for message in &extension.messages {
+            // Celestia's code knows these.
+            if replaced.contains(&message.name) {
+                continue;
+            }
             if let Some(descriptor) = extension.pool.get_message_by_name(message.name) {
                 check_signers(&descriptor, &extension.signer, SIGNER_DEPTH_MAX)?;
                 let type_url = format!("/{}", message.name);
@@ -148,13 +246,22 @@ impl Extension {
         &self.pool
     }
 
-    /// The message with this full name, unless Celestia has it.
+    /// The message with this full name, unless Celestia has the same.
     #[must_use]
     pub fn message(&self, name: &str) -> Option<&MessageInfo> {
         self.messages
             .binary_search_by(|message| message.name.cmp(name))
             .ok()
             .map(|i| &self.messages[i])
+    }
+
+    /// The message, if it has other fields than Celestia's.
+    pub(crate) fn replacement(&self, name: &str) -> Option<&MessageInfo> {
+        if self.replaced.contains(&name) {
+            self.message(name)
+        } else {
+            None
+        }
     }
 
     fn descriptor(&self, type_url: &str) -> Option<MessageDescriptor> {

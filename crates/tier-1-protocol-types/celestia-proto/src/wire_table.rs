@@ -121,7 +121,11 @@ include!("gen/wire_table.rs");
 /// [`crate::extension`].
 #[must_use]
 pub fn message(name: &str) -> Option<&'static MessageInfo> {
-    builtin(name).or_else(|| crate::extension::extension()?.message(name))
+    let extension = crate::extension::extension();
+    extension
+        .and_then(|extension| extension.replacement(name))
+        .or_else(|| builtin(name))
+        .or_else(|| extension?.message(name))
 }
 
 /// Looks up one of Celestia's messages.

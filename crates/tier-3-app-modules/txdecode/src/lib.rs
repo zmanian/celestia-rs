@@ -614,7 +614,8 @@ fn decode_sdk_tx(tx_bytes: &[u8], strict: bool) -> sdk::Result<Tx> {
     unpack::unpack_auth_info(&mut auth).map_err(unpack_err)?;
 
     let auth_info = convert::auth_info(&auth);
-    if !v9() && sdk::version::is_v12(sdk::version::app_version()) {
+    let is_celestia = !celestia_proto::extension::has_registry();
+    if is_celestia && !v9() && sdk::version::is_v12(sdk::version::app_version()) {
         for signer in &auth_info.signer_infos {
             check_multisig_depth(signer.mode_info.as_ref()).map_err(|e| tx_decode_err(&e))?;
         }

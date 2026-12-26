@@ -8,6 +8,7 @@
 //! `UnpackAny` accepts for a given interface). The conformance test checks it
 //! against `conformance/fixtures/txdecode/registry.json`.
 
+use celestia_proto::extension::{has_registry, registered_types};
 use celestia_proto::wire_table::MessageInfo;
 
 /// Interface bits.
@@ -95,6 +96,42 @@ pub fn added_in_v10(type_url: &str) -> bool {
         || type_url.starts_with("/hyperlane.warp.v1.MsgCreateNativeSyntheticToken")
 }
 
+/// The full names of the interfaces, as a program's registry has them.
+const INTERFACES: [(&str, u32); 10] = [
+    ("cosmos.base.v1beta1.Msg", iface::MSG),
+    ("cosmos.crypto.PubKey", iface::PUB_KEY),
+    ("cosmos.authz.v1beta1.Authorization", iface::AUTHORIZATION),
+    (
+        "cosmos.feegrant.v1beta1.FeeAllowanceI",
+        iface::FEE_ALLOWANCE,
+    ),
+    ("cosmos.gov.v1beta1.Content", iface::CONTENT),
+    ("cosmos.evidence.v1beta1.Evidence", iface::EVIDENCE),
+    ("ibc.core.client.v1.ClientState", iface::CLIENT_STATE),
+    ("ibc.core.client.v1.ConsensusState", iface::CONSENSUS_STATE),
+    ("ibc.core.client.v1.Header", iface::CLIENT_MESSAGE),
+    (
+        "cosmos.tx.v1beta1.TxExtensionOptionI",
+        iface::TX_EXTENSION_OPTION,
+    ),
+];
+
+fn interface_bits(names: &[String]) -> u32 {
+    let bits = |name: &String| INTERFACES.iter().find(|(known, _)| known == name);
+    names
+        .iter()
+        .filter_map(bits)
+        .fold(0, |all, (_, bit)| all | bit)
+}
+
+/// The type in the registry that a program has in place of Celestia's.
+fn program_type(type_url: &[u8]) -> Option<(&'static MessageInfo, u32)> {
+    let type_url = std::str::from_utf8(type_url).ok()?;
+    let registered = celestia_proto::extension::registered_type(type_url)?;
+    let message = celestia_proto::wire_table::message(type_url.strip_prefix('/')?)?;
+    Some((message, interface_bits(&registered.interfaces)))
+}
+
 /// A message that the program registered, which no Celestia release does.
 fn extension_message(type_url: &[u8]) -> Option<(&'static MessageInfo, u32)> {
     let type_url = std::str::from_utf8(type_url).ok()?;
@@ -122,6 +159,9 @@ pub(crate) fn resolve(type_url: &[u8]) -> Option<&'static MessageInfo> {
     if crate::v1() {
         return lookup(type_url).and_then(|(_, name, _)| crate::v1::message(name));
     }
+    if has_registry() {
+        return program_type(type_url).map(|(message, _)| message);
+    }
     match lookup(type_url) {
         Some((_, name, _)) => celestia_proto::wire_table::message(name),
         None => extension_message(type_url).map(|(message, _)| message),
@@ -130,6 +170,11 @@ pub(crate) fn resolve(type_url: &[u8]) -> Option<&'static MessageInfo> {
 
 /// The implementation of `iface` registered under `type_url`, if any.
 pub(crate) fn resolve_impl(type_url: &[u8], iface: u32) -> Option<&'static MessageInfo> {
+    if !crate::v1() && has_registry() {
+        return program_type(type_url)
+            .filter(|(_, bits)| bits & iface != 0)
+            .map(|(message, _)| message);
+    }
     match lookup(type_url) {
         Some((_, name, bits)) if bits & iface != 0 => crate::gogo::info(name).ok(),
         Some(_) => None,
@@ -158,6 +203,10 @@ pub(crate) fn resolve_extension_impl(
 pub(crate) fn has_impls(iface: u32) -> bool {
     if crate::v1() {
         return crate::v1::has_impls(iface);
+    }
+    if has_registry() {
+        let mut types = registered_types().iter();
+        return types.any(|registered| interface_bits(&registered.interfaces) & iface != 0);
     }
     if iface == iface::TX_EXTENSION_OPTION {
         return celestia_proto::extension::extension().is_some();

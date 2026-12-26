@@ -507,6 +507,10 @@ fn go_struct_name(full_name: &str) -> String {
     reason = "a slice length fits in i64, Go's int32(wire >> 3) truncates the same way, and field_num, pre and pre + n are not negative after their guards"
 )]
 pub(crate) fn unmarshal_into(d: &mut Dyn, data: &[u8]) -> GoResult<()> {
+    let registered = celestia_proto::extension::registered_message(d.info.name);
+    if registered.is_some_and(|registered| registered.ignores_bytes) {
+        return Ok(());
+    }
     let l = data.len() as i64;
     let mut i: i64 = 0;
     let retains = RETAINS_UNKNOWN.contains(&d.info.name);
