@@ -531,13 +531,25 @@ fn reject_unknown_in(
         } else {
             u32::try_from(num).ok().and_then(|n| desc.get_field(n))
         };
-        if field.is_none() {
+        let sub = match (desc.full_name(), num) {
+            // The body's fields that only cosmos-sdk v0.53 has: whether the
+            // transaction is unordered, and the time of its timeout.
+            ("cosmos.tx.v1beta1.TxBody", 4) if crate::is_sdk_v053() => Some(None),
+            ("cosmos.tx.v1beta1.TxBody", 5) if crate::is_sdk_v053() => {
+                Some(Some(message("google.protobuf.Timestamp")?))
+            }
+            _ => field.as_ref().map(|field| match field.kind() {
+                prost_reflect::Kind::Message(sub) => Some(sub),
+                _ => None,
+            }),
+        };
+        let Some(sub) = sub else {
             return Err(format!(
                 "{}: {{TagNum: {num}, WireType:\"{}\"}}: unknown protobuf field",
                 desc.full_name(),
                 wire_type_name(wt)
             ));
-        }
+        };
         bz = &bz[m..];
         let n = match wt {
             0 => read_varint(bz).map(|(_, n)| n),
@@ -557,10 +569,7 @@ fn reject_unknown_in(
         };
         let value = &bz[..n];
         bz = &bz[n..];
-        let Some(field) = field else { continue };
-        let prost_reflect::Kind::Message(sub) = field.kind() else {
-            continue;
-        };
+        let Some(sub) = sub else { continue };
         let Some((_, o)) = read_varint(value) else {
             return Err("could not consume length prefix".into());
         };
@@ -581,10 +590,12 @@ fn reject_unknown_in(
             reject_unknown_in(&any.value, &d, false, limit - 1)?;
             continue;
         }
-        let ph = PLACEHOLDER_FIELDS
-            .iter()
-            .any(|(m, f)| *m == desc.full_name() && *f == field.name())
-            || release_placeholder(desc.full_name(), field.name());
+        let ph = field.as_ref().is_some_and(|field| {
+            PLACEHOLDER_FIELDS
+                .iter()
+                .any(|(m, f)| *m == desc.full_name() && *f == field.name())
+                || release_placeholder(desc.full_name(), field.name())
+        });
         reject_unknown_in(inner, &sub, ph, limit - 1)?;
     }
     Ok(())
