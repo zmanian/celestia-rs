@@ -1,6 +1,8 @@
 //! `SIGN_MODE_LEGACY_AMINO_JSON` (x/tx v0.13.9 `signing/aminojson`): the
 //! amino-JSON encoder driven by proto options, over `prost-reflect`.
 
+use std::borrow::Cow;
+
 use base64::Engine as _;
 use prost_reflect::{
     DynamicMessage, ExtensionDescriptor, FieldDescriptor, MessageDescriptor, ReflectMessage, Value,
@@ -666,6 +668,19 @@ impl Encoder {
         })?;
         let name = type_url.rsplit('/').next().unwrap_or(type_url);
         let desc = message(name)?;
+        let value = &*if crate::signing::own_descriptors().is_some() {
+            let value = without_placeholders(&desc, value, 0).unwrap_or_else(|| value.to_vec());
+            // `dynamicpb` checks the strings of the types it decodes.
+            if celestia_proto::getsigners_schema::PROTOV2_TYPES
+                .binary_search(&type_url)
+                .is_err()
+            {
+                DynamicMessage::decode(desc.clone(), &*value).map_err(|e| e.to_string())?;
+            }
+            Cow::Owned(value)
+        } else {
+            Cow::Borrowed(value)
+        };
         let value = go_form_strings(&desc, value, 0).unwrap_or_else(|| value.to_vec());
         let value = if celestia_proto::getsigners_schema::PROTOV2_TYPES
             .binary_search(&type_url)
@@ -1264,6 +1279,48 @@ fn go_form_strings(desc: &MessageDescriptor, mut b: &[u8], depth: usize) -> Opti
                 }
             }
             // Groups and invalid wire types: left to the decoder.
+            _ => return None,
+        }
+        out.extend_from_slice(&start[..start.len() - b.len()]);
+    }
+    Some(out)
+}
+
+/// The message bytes with nothing in the fields that [`is_encoded_empty`],
+/// which Go does not decode. `None` when the bytes are not well-formed.
+fn without_placeholders(desc: &MessageDescriptor, mut b: &[u8], depth: usize) -> Option<Vec<u8>> {
+    if depth > 100 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(b.len());
+    while !b.is_empty() {
+        let start = b;
+        let tag = wire_varint(&mut b)?;
+        match tag & 7 {
+            0 => {
+                wire_varint(&mut b)?;
+            }
+            1 => b = b.get(8..)?,
+            5 => b = b.get(4..)?,
+            2 => {
+                let len = usize::try_from(wire_varint(&mut b)?).ok()?;
+                let payload = b.get(..len)?;
+                b = &b[len..];
+                let field = desc.get_field(u32::try_from(tag >> 3).ok()?);
+                if let Some(field) = field
+                    && let prost_reflect::Kind::Message(inner) = field.kind()
+                {
+                    let payload = if is_encoded_empty(desc.full_name(), field.name()) {
+                        vec![]
+                    } else {
+                        without_placeholders(&inner, payload, depth + 1)?
+                    };
+                    put_varint(&mut out, tag);
+                    put_varint(&mut out, payload.len() as u64);
+                    out.extend_from_slice(&payload);
+                    continue;
+                }
+            }
             _ => return None,
         }
         out.extend_from_slice(&start[..start.len() - b.len()]);

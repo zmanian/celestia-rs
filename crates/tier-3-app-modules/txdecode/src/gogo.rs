@@ -1239,6 +1239,10 @@ fn marshal_value(f: &FieldInfo, v: &Val, mode: Mode, oneof: bool, out: &mut Enc)
         }
         Val::Msg(m) => {
             let frame = out.open(f.number);
+            let mode = match mode {
+                Mode::Held => Mode::Unpacked,
+                mode => mode,
+            };
             marshal_into(m, mode, out);
             out.close(&frame);
         }
