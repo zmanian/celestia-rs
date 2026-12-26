@@ -112,7 +112,8 @@ pub fn sign_bytes(sd: &SignerData, tx: &Tx) -> Res<Vec<u8>> {
         w.push_str("null");
     } else {
         w.push('[');
-        for (i, m) in body.messages.iter().enumerate() {
+        for i in 0..body.messages.len() {
+            let m = crate::txview::body_message(tx, i);
             if i > 0 {
                 w.push(',');
             }
@@ -445,8 +446,16 @@ const PLACEHOLDER_FIELDS: &[(&str, &str)] = &[
     ),
 ];
 
-fn placeholder_fields() -> &'static [(&'static str, &'static str)] {
-    crate::signing::own_descriptors().map_or(PLACEHOLDER_FIELDS, |own| own.placeholders)
+fn is_placeholder(message: &str, field: &str) -> bool {
+    // x/tx v0.14 resolves placeholders in this check, but not when it encodes.
+    crate::signing::own_descriptors().is_none()
+        && (PLACEHOLDER_FIELDS.contains(&(message, field)) || release_placeholder(message, field))
+}
+
+/// Whether the encoder sees no fields in this message.
+fn is_encoded_empty(message: &str, field: &str) -> bool {
+    crate::signing::own_descriptors()
+        .is_some_and(|own| own.placeholders.contains(&(message, field)))
 }
 
 /// Fields the executing release's descriptors do not have
@@ -593,10 +602,7 @@ fn reject_unknown_in(
             reject_unknown_in(&any.value, &d, false, limit - 1)?;
             continue;
         }
-        let ph = placeholder_fields()
-            .iter()
-            .any(|(m, f)| *m == desc.full_name() && *f == field.name())
-            || release_placeholder(desc.full_name(), field.name());
+        let ph = is_placeholder(desc.full_name(), field.name());
         reject_unknown_in(inner, &sub, ph, limit - 1)?;
     }
     Ok(())
@@ -904,6 +910,8 @@ impl Encoder {
                 || (fd.is_list() && value.as_list().is_some_and(<[Value]>::is_empty))
             {
                 w.push_str("null");
+            } else if is_encoded_empty(desc.full_name(), fd.name()) {
+                w.push_str("{}");
             } else {
                 self.marshal_value(&value, w)?;
             }

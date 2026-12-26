@@ -140,6 +140,17 @@ pub fn signer_bytes(type_url: &str, signers: Vec<Signer>) -> Result<Vec<Vec<u8>>
         .collect()
 }
 
+/// The tx's `i`-th message as Go's `Tx.Body` has it once it is decoded: as
+/// received, or packed again from upstream's cosmos-sdk v0.53 on
+/// (`UnpackAny`).
+#[must_use]
+pub fn body_message(tx: &Tx, i: usize) -> Any {
+    match tx.normalized_msgs.get(i) {
+        Some(message) if crate::is_sdk_v053() => txdecode::gogo_marshaled_wire(message),
+        _ => tx.body.messages[i].clone(),
+    }
+}
+
 /// Signers of the tx's `i`-th message as `Tx.GetSigners` computes them
 /// (cosmos-proto `anyutil.Unpack`, then the signing context). A type with
 /// a registered protobuf-go (pulsar) Go type is decoded with its generated
@@ -150,7 +161,7 @@ pub fn signer_bytes(type_url: &str, signers: Vec<Signer>) -> Result<Vec<Vec<u8>>
 /// normalized message (the decoded gogoproto struct; strings in Go form,
 /// `gostr`) after `dynamicpb`'s check on the bytes as received.
 pub fn tx_msg_signers(tx: &Tx, i: usize) -> Result<Vec<Vec<u8>>, SdkError> {
-    let raw = &tx.body.messages[i];
+    let raw = &body_message(tx, i);
     // cosmos-sdk v0.46 (app versions 1 to 3) calls the gogoproto
     // `GetSigners` of the message the tx decoder unpacked: no protobuf-go
     // (UTF-8, varint) checks.

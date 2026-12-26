@@ -35,8 +35,8 @@ static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptor
 pub struct Descriptors {
     /// An encoded `FileDescriptorSet` with all of its messages.
     pub files: &'static [u8],
-    /// The fields (message, field) whose messages the chain resolves to
-    /// placeholders, which have no fields.
+    /// The fields (message, field) whose messages were registered later, so
+    /// that they are encoded as `{}`.
     pub placeholders: &'static [(&'static str, &'static str)],
 }
 
