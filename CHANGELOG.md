@@ -29,6 +29,11 @@
 - `celestia_proto::extension::register_known` registers types that Celestia
   has the messages of but does not register, such as those of `08-wasm`.
 
+- `txdecode::prost_compatible_repacked` decodes a message as upstream
+  cosmos-sdk v0.53 does, which encodes the messages inside it again. It is
+  for programs that run another chain; Celestia's decoding is the same as
+  before.
+
 ### Changed
 
 - The p2p secret connection computes its X25519 secret and Merlin

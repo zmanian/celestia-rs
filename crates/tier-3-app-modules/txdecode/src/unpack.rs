@@ -96,6 +96,16 @@ pub(crate) fn registry_unpack_any(any: Option<&mut Dyn>, iface: u32) -> UResult<
     u.unpack_any(any, iface)
 }
 
+/// `codectypes.UnpackInterfaces` with the registry as unpacker.
+pub(crate) fn unpack_message(msg: &mut Dyn) -> UResult<()> {
+    let mut calls = MAX_CALLS;
+    let mut u = Unpacker {
+        max_depth: MAX_DEPTH,
+        calls: &mut calls,
+    };
+    unpack_interfaces(msg, &mut u)
+}
+
 /// `TxBody.UnpackInterfaces` with the registry as unpacker.
 pub(crate) fn unpack_tx_body(body: &mut Dyn) -> UResult<()> {
     for any in body.msg_list_mut(1) {

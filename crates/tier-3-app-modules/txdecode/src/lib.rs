@@ -425,6 +425,30 @@ pub fn gogo_repack(any: &celestia_proto::Any) -> celestia_proto::Any {
     }
 }
 
+/// [`prost_compatible`] with upstream cosmos-sdk v0.53, for programs that run
+/// another chain. Since that version `UnpackAny` replaces an `Any` by one with
+/// the encoding of the message that it decoded. Earlier versions keep it as
+/// received. That is visible where Go stores an `Any` that is inside another,
+/// for example a fee allowance in an `AllowedMsgAllowance`.
+///
+/// The messages in a `MsgExec` stay as received, since its handler runs what
+/// was decoded from them.
+/// `None` when Go cannot unpack the message.
+#[must_use]
+pub fn prost_compatible_repacked(any: &celestia_proto::Any) -> Option<celestia_proto::Any> {
+    let name = any.type_url.rsplit('/').next().unwrap_or_default();
+    if name == "cosmos.authz.v1beta1.MsgExec" {
+        return prost_compatible(any);
+    }
+    let mut message = gogo::unmarshal(name, &any.value).ok()?;
+    unpack::unpack_message(&mut message).ok()?;
+    gogo::encode_unpacked(&mut message);
+    Some(celestia_proto::Any {
+        type_url: any.type_url.clone(),
+        value: gogo::marshal(&message, Mode::Struct),
+    })
+}
+
 /// The message `any` as Go's handlers see it, re-encoded so prost decodes
 /// the same struct: gogoproto's decoding ([`gogo_unmarshal`], with the
 /// executing app version's schema; nested `Any` values too, see

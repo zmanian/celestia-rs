@@ -757,6 +757,9 @@ pub(crate) fn zero_nil_ints(d: &mut Dyn) {
 pub(crate) enum Mode {
     /// Exactly gogoproto's `Marshal` output.
     Marshal,
+    /// [`Mode::Marshal`], after each unpacked `Any` value was replaced by
+    /// the encoding of what it was unpacked to.
+    Unpacked,
     /// Bytes that prost decodes into the Rust equivalent of the Go struct:
     /// strings keep their bytes (the protobuf crates decode any bytes, see
     /// `gostr`), nil customtype values are
@@ -864,7 +867,7 @@ impl Enc {
 }
 
 fn marshal_into(d: &Dyn, mode: Mode, out: &mut Enc) {
-    if mode == Mode::Struct
+    if mode != Mode::Marshal
         && d.info.name == "google.protobuf.Any"
         && let Some(cached) = &d.cached
     {
@@ -938,6 +941,26 @@ fn keeps_raw_anys(name: &str) -> bool {
             | "ibc.lightclients.solomachine.v3.ConsensusState"
             | "ibc.lightclients.solomachine.v3.Header"
     )
+}
+
+/// Replaces the value of each unpacked `Any` in `message` by the encoding of
+/// what it was unpacked to.
+pub(crate) fn encode_unpacked(message: &mut Dyn) {
+    for value in message.fields.values_mut() {
+        let items = match value {
+            Val::List(items) => items.as_mut_slice(),
+            value => std::slice::from_mut(value),
+        };
+        for item in items {
+            let Val::Msg(nested) = item else { continue };
+            if let Some(cached) = nested.cached.take() {
+                let value = Val::Bytes(marshal(&cached, Mode::Unpacked));
+                nested.fields.insert(2, value);
+            } else {
+                encode_unpacked(nested);
+            }
+        }
+    }
 }
 
 /// How many `Any` values deep [`normalize_anys`] follows nested messages.
@@ -1016,7 +1039,7 @@ fn normalize_anys(v: &Val) -> Option<Val> {
 /// tags without matching their numbers) and 10-byte varints whose last
 /// byte is above 1.
 fn unknown_for(d: &Dyn, mode: Mode) -> std::borrow::Cow<'_, [u8]> {
-    if mode == Mode::Marshal {
+    if mode != Mode::Struct {
         return std::borrow::Cow::Borrowed(&d.unknown);
     }
     std::borrow::Cow::Owned(strip_prost_incompatible(&d.unknown))
@@ -1193,7 +1216,7 @@ fn marshal_value(f: &FieldInfo, v: &Val, mode: Mode, oneof: bool, out: &mut Enc)
         }
         Val::Custom(c) => match (c, mode) {
             (Some(b), _) => protowire::append_bytes_field(out, f.number, b),
-            (None, Mode::Marshal) => {
+            (None, Mode::Marshal | Mode::Unpacked) => {
                 protowire::append_bytes_field(out, f.number, &custom::nil_marshal(f.custom));
             }
             (None, Mode::Struct) => {

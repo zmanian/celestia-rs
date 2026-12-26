@@ -40,6 +40,88 @@ fn repack_writes_gogoproto_canonical_bytes() {
 }
 
 #[test]
+fn unpacked_values_are_encoded_again() {
+    use celestia_proto::Any;
+    use celestia_proto::cosmos::authz::v1beta1::MsgExec;
+    use celestia_proto::cosmos::feegrant::v1beta1::{
+        AllowedMsgAllowance, BasicAllowance, MsgGrantAllowance, PeriodicAllowance,
+    };
+    use celestia_proto::cosmos::gov::v1::MsgSubmitProposal;
+    let allowance = |inner: &PeriodicAllowance| {
+        Any::pack(&AllowedMsgAllowance {
+            allowance: Some(Any::pack(inner)),
+            allowed_messages: vec!["/cosmwasm.wasm.v1.MsgExecuteContract".into()],
+        })
+    };
+    // What a contract sent in block 34434229 of the Cosmos Hub, and what the
+    // chain stored for it: `period_reset` is a non-nullable stdtime.
+    let mut inner = PeriodicAllowance {
+        basic: Some(BasicAllowance::default()),
+        ..PeriodicAllowance::default()
+    };
+    inner.period.get_or_insert_default().seconds = 604_800;
+    let sent = allowance(&inner);
+    inner.period_reset.get_or_insert_default().seconds = -62_135_596_800;
+    let stored = allowance(&inner);
+    assert_eq!(stored.value.len(), sent.value.len() + 13);
+
+    let grant = |allowance: &Any| {
+        Any::pack(&MsgGrantAllowance {
+            granter: "a".into(),
+            grantee: "b".into(),
+            allowance: Some(allowance.clone()),
+        })
+    };
+    let repacked = |any: &Any| txdecode::prost_compatible_repacked(any).unwrap();
+    assert_eq!(repacked(&grant(&sent)), grant(&stored));
+    assert_eq!(repacked(&grant(&stored)), grant(&stored));
+    // Earlier versions keep it.
+    assert_eq!(
+        txdecode::prost_compatible(&grant(&sent)).unwrap(),
+        grant(&sent)
+    );
+
+    // In a proposal the whole message is stored, in a `MsgExec` it is not.
+    let proposal = |message: &Any| {
+        Any::pack(&MsgSubmitProposal {
+            messages: vec![message.clone()],
+            ..MsgSubmitProposal::default()
+        })
+    };
+    let exec = |message: &Any| {
+        Any::pack(&MsgExec {
+            grantee: "c".into(),
+            msgs: vec![message.clone()],
+        })
+    };
+    assert_eq!(
+        repacked(&proposal(&grant(&sent))),
+        proposal(&grant(&stored))
+    );
+    assert_eq!(repacked(&exec(&grant(&sent))), exec(&grant(&sent)));
+    let nested = proposal(&exec(&grant(&sent)));
+    assert_eq!(repacked(&nested), proposal(&exec(&grant(&stored))));
+
+    let mut unknown = sent;
+    unknown.type_url = "/a.b".into();
+    assert!(txdecode::prost_compatible_repacked(&grant(&unknown)).is_none());
+}
+
+#[test]
+fn absent_decimals_stay_absent() {
+    // The handler has to tell them from zero.
+    use celestia_proto::cosmos::staking::v1beta1::MsgEditValidator;
+    let any = celestia_proto::Any::pack(&MsgEditValidator {
+        validator_address: "a".into(),
+        ..MsgEditValidator::default()
+    });
+    assert_eq!(
+        txdecode::prost_compatible_repacked(&any),
+        txdecode::prost_compatible(&any)
+    );
+}
+
+#[test]
 fn repack_follows_the_executing_app_version() {
     // hyperlane-cosmos v1.1.0 (v9.0.8): `RemoteRouter.receiver_contract` is
     // a string (empty: omitted); the v10 fork's is a non-nullable
