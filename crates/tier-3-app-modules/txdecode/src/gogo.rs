@@ -553,10 +553,11 @@ pub(crate) fn unmarshal_into(d: &mut Dyn, data: &[u8]) -> GoResult<()> {
 }
 
 fn wrong_wire(f: &FieldInfo, wt: u8) -> GoError {
-    GoError::new(format!(
-        "proto: wrong wireType = {wt} for field {}",
-        f.number
-    ))
+    let name = match f.go_name {
+        "" => f.number.to_string(),
+        name => name.to_owned(),
+    };
+    GoError::new(format!("proto: wrong wireType = {wt} for field {name}"))
 }
 
 #[expect(

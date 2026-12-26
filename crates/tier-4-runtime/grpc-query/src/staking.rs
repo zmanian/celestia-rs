@@ -349,7 +349,7 @@ fn historical_info(
     if req.height < 0 {
         return Err(invalid_arg("height cannot be negative"));
     }
-    if ctx.has(STORE, keys::NEXT_MIGRATE_HISTORICAL_INFO)? {
+    if !crate::is_sdk_v053() && ctx.has(STORE, keys::NEXT_MIGRATE_HISTORICAL_INFO)? {
         return Err(internal(
             "store migration has not finished, try again later",
         ));

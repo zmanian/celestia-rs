@@ -53,6 +53,8 @@ pub struct FieldInfo {
     pub nullable: bool,
     /// Index of the (non-synthetic) oneof this field belongs to, or -1.
     pub oneof: i32,
+    /// The field's name in Go, which gogoproto's errors have.
+    pub go_name: &'static str,
 }
 
 impl FieldInfo {
@@ -96,6 +98,7 @@ const fn f(
     oneof: i32,
     type_name: &'static str,
     custom: &'static str,
+    go_name: &'static str,
 ) -> FieldInfo {
     FieldInfo {
         number,
@@ -108,6 +111,7 @@ const fn f(
         std_duration: flags & 8 != 0,
         nullable: flags & 16 != 0,
         oneof,
+        go_name,
     }
 }
 
@@ -144,6 +148,8 @@ mod tests {
         let amount = coin.field(2).unwrap();
         assert_eq!(amount.custom, "cosmossdk.io/math.Int");
         assert!(!amount.nullable);
+        assert_eq!(amount.go_name, "Amount");
+        assert_eq!(body.field(3).unwrap().go_name, "TimeoutHeight");
         assert!(MESSAGES.windows(2).all(|w| w[0].name < w[1].name));
     }
 }

@@ -331,6 +331,42 @@ fn read_signers(
     }
 }
 
+/// gogoproto's name of a field, which its errors have: `(gogoproto.customname)`,
+/// the type's name if the field is embedded, or `CamelCase` of the field's name.
+fn go_name(
+    field: &FieldDescriptor,
+    custom_name: &ExtensionDescriptor,
+    embed: &ExtensionDescriptor,
+) -> String {
+    let options = field.options();
+    if let Some(name) = options.get_extension(custom_name).as_str()
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    if options.get_extension(embed).as_bool() == Some(true)
+        && let Kind::Message(message) = field.kind()
+    {
+        return message.name().to_owned();
+    }
+    let mut name = String::new();
+    let mut is_start = true;
+    let mut chars = field.name().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' && !name.is_empty() && chars.peek().is_some_and(char::is_ascii_lowercase) {
+            is_start = true;
+            continue;
+        }
+        if c == '_' && name.is_empty() {
+            name.push('X');
+            continue;
+        }
+        name.push(if is_start { c.to_ascii_uppercase() } else { c });
+        is_start = !c.is_ascii_lowercase();
+    }
+    name
+}
+
 /// What [`wire_table`] has for every message of `pool`, sorted by name.
 ///
 /// # Errors
@@ -341,6 +377,8 @@ pub fn message_infos(pool: &DescriptorPool) -> Result<Vec<MessageInfo>, String> 
     let custom_type = option(pool, "gogoproto.customtype")?;
     let std_time = option(pool, "gogoproto.stdtime")?;
     let std_duration = option(pool, "gogoproto.stdduration")?;
+    let custom_name = option(pool, "gogoproto.customname")?;
+    let embed = option(pool, "gogoproto.embed")?;
     let field_info = |field: &FieldDescriptor| {
         let proto = field.field_descriptor_proto();
         let options = field.options();
@@ -369,6 +407,7 @@ pub fn message_infos(pool: &DescriptorPool) -> Result<Vec<MessageInfo>, String> 
                 Some(index) if !proto.proto3_optional() => index,
                 _ => -1,
             },
+            go_name: leak(&go_name(field, &custom_name, &embed)),
         }
     };
     let mut messages: Vec<_> = pool

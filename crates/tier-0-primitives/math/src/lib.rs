@@ -46,8 +46,8 @@ pub enum MathError {
     /// type's range.
     #[error("integer overflow")]
     IntOverflow,
-    /// Go `ErrDivideByZero` / big.Int division-by-zero panic.
-    #[error("divide by zero")]
+    /// Go's `big.Int` panic, and that of `Int` and `Uint`.
+    #[error("division by zero")]
     DivideByZero,
     /// The string is not a valid Go integer literal (`SetString(s, 0)` failed).
     #[error("cannot convert {0:?} to big.Int")]

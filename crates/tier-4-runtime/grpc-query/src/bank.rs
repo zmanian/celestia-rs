@@ -76,7 +76,7 @@ fn balance_amount(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> QResult<Am
     let key = [
         BALANCES,
         &sdk::codec::length_prefixed(addr),
-        denom.as_bytes(),
+        &gostr::to_go_bytes(denom),
     ]
     .concat();
     ctx.get(STORE, &key)?
@@ -84,7 +84,11 @@ fn balance_amount(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> QResult<Am
 }
 
 fn get_metadata(ctx: &mut Context<'_>, denom: &str) -> QResult<Option<Metadata>> {
-    get(ctx, STORE, &[DENOM_METADATA, denom.as_bytes()].concat())
+    get(
+        ctx,
+        STORE,
+        &[DENOM_METADATA, &gostr::to_go_bytes(denom)].concat(),
+    )
 }
 
 fn balance(ctx: &mut Context<'_>, req: QueryBalanceRequest) -> QResult<QueryBalanceResponse> {
@@ -171,7 +175,7 @@ fn spendable_balance_by_denom(
         .checked_sub(&locked)
         .ok()
         .filter(|a| !a.is_negative())
-        .unwrap_or_else(Amount::zero);
+        .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
     Ok(QuerySpendableBalanceByDenomResponse {
         balance: Some(coin(&req.denom, &amount)),
     })
@@ -207,7 +211,7 @@ fn total_supply(
 fn supply_of(ctx: &mut Context<'_>, req: QuerySupplyOfRequest) -> QResult<QuerySupplyOfResponse> {
     validate_denom(&req.denom)?;
     let amount = ctx
-        .get(STORE, &[SUPPLY, req.denom.as_bytes()].concat())?
+        .get(STORE, &[SUPPLY, &gostr::to_go_bytes(&req.denom)].concat())?
         .map_or_else(|| Ok(Amount::zero()), |b| parse_amount(&b))?;
     Ok(QuerySupplyOfResponse {
         amount: Some(coin(&req.denom, &amount)),
@@ -327,7 +331,11 @@ fn send_enabled(
     if !req.denoms.is_empty() {
         let mut send_enabled = Vec::new();
         for denom in &req.denoms {
-            if let Some(v) = ctx.get(STORE, &[SEND_ENABLED, denom.as_bytes()].concat())? {
+            let key = [SEND_ENABLED, &gostr::to_go_bytes(denom)].concat();
+            // `getSendEnabled` looks for it first.
+            if ctx.has(STORE, &key)?
+                && let Some(v) = ctx.get(STORE, &key)?
+            {
                 send_enabled.push(SendEnabled {
                     denom: denom.clone(),
                     enabled: bool_value(&v),

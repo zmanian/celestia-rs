@@ -135,6 +135,25 @@ pub fn decode_request<Req: Message + Name + Default>(data: &[u8]) -> Result<Req,
     .map_err(|e| decode_error(&e))
 }
 
+static SDK_V053: OnceLock<bool> = OnceLock::new();
+
+/// Sets whether the queries are those of the upstream cosmos-sdk v0.53, which
+/// use other amounts of gas than Celestia's v0.52. For programs that run
+/// another chain with this crate; call it at startup.
+///
+/// # Errors
+///
+/// Returns the setting in force if it is already set, or already used, and
+/// different.
+pub fn set_sdk_v053(new: bool) -> Result<(), bool> {
+    let current = *SDK_V053.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+fn is_sdk_v053() -> bool {
+    *SDK_V053.get_or_init(|| false)
+}
+
 /// The module query router (every service `RegisterServices` registers).
 pub fn router() -> &'static Router {
     static ROUTER: OnceLock<Router> = OnceLock::new();

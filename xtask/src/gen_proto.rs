@@ -459,6 +459,42 @@ fn write_signers(
     Ok(())
 }
 
+/// gogoproto's name of a field, which its errors have: `(gogoproto.customname)`,
+/// the type's name if the field is embedded, or `CamelCase` of the field's name.
+fn go_name(
+    field: &prost_reflect::FieldDescriptor,
+    custom_name: &prost_reflect::ExtensionDescriptor,
+    embed: &prost_reflect::ExtensionDescriptor,
+) -> String {
+    let options = field.options();
+    if let Some(name) = options.get_extension(custom_name).as_str()
+        && !name.is_empty()
+    {
+        return name.to_owned();
+    }
+    if options.get_extension(embed).as_bool() == Some(true)
+        && let prost_reflect::Kind::Message(message) = field.kind()
+    {
+        return message.name().to_owned();
+    }
+    let mut name = String::new();
+    let mut is_start = true;
+    let mut chars = field.name().chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' && !name.is_empty() && chars.peek().is_some_and(char::is_ascii_lowercase) {
+            is_start = true;
+            continue;
+        }
+        if c == '_' && name.is_empty() {
+            name.push('X');
+            continue;
+        }
+        name.push(if is_start { c.to_ascii_uppercase() } else { c });
+        is_start = !c.is_ascii_lowercase();
+    }
+    name
+}
+
 /// Writes `wire_table.rs`: a compact schema of every message in the pool
 /// (field numbers, descriptor types, nested message names and the gogoproto
 /// options that change Go decoding), for wire-level validation that mirrors
@@ -474,6 +510,8 @@ fn write_wire_table(out: &Path, pool: &prost_reflect::DescriptorPool) -> Result<
     let customtype = ext("gogoproto.customtype")?;
     let stdtime = ext("gogoproto.stdtime")?;
     let stdduration = ext("gogoproto.stdduration")?;
+    let customname = ext("gogoproto.customname")?;
+    let embed = ext("gogoproto.embed")?;
     let mut messages: Vec<prost_reflect::MessageDescriptor> = pool.all_messages().collect();
     messages.sort_by(|a, b| a.full_name().cmp(b.full_name()));
     let mut body = String::new();
@@ -513,8 +551,9 @@ fn write_wire_table(out: &Path, pool: &prost_reflect::DescriptorPool) -> Result<
                 | u8::from(is_nullable) << 4;
             write!(
                 fs,
-                "f({},{ty},{flags},{oneof},{type_name:?},{custom:?}),",
+                "f({},{ty},{flags},{oneof},{type_name:?},{custom:?},{:?}),",
                 f.number(),
+                go_name(f, &customname, &embed),
             )?;
         }
         writeln!(

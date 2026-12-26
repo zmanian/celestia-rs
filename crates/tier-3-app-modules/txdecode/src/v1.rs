@@ -35,6 +35,8 @@ const fn f(
         std_duration: flags & 8 != 0,
         nullable: flags & 16 != 0,
         oneof,
+        // Not in this table.
+        go_name: "",
     }
 }
 

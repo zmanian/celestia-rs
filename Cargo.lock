@@ -2908,6 +2908,7 @@ dependencies = [
  "celestia-proto 0.0.1",
  "encoding",
  "flate2",
+ "gostr",
  "kvstore",
  "math",
  "prost 0.13.5",

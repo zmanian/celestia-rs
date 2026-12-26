@@ -99,9 +99,14 @@ pub fn go_hex_decode(s: &str) -> Result<Vec<u8>, String> {
     }
     let invalid = |c: u8| {
         let ch = char::from(c);
-        format!("encoding/hex: invalid byte: U+{:04X} '{ch}'", u32::from(ch))
+        let printed = if gostr::is_print(ch) {
+            format!(" '{ch}'")
+        } else {
+            String::new()
+        };
+        format!("encoding/hex: invalid byte: U+{c:04X}{printed}")
     };
-    let b = s.as_bytes();
+    let b = &gostr::to_go_bytes(s);
     let mut out = Vec::with_capacity(b.len() / 2);
     let mut j = 1;
     while j < b.len() {
