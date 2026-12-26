@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use prost_reflect::{
     Cardinality, DescriptorPool, DynamicMessage, ExtensionDescriptor, FieldDescriptor, Kind,
-    MessageDescriptor, Value,
+    MessageDescriptor, Syntax, Value,
 };
 
 use crate::signers::Signer;
@@ -474,6 +474,19 @@ fn go_name(
     name
 }
 
+/// `FieldDescriptor::is_packed` of prost-reflect 0.14 is wrong for a proto3
+/// field that has any other option.
+fn is_packed(field: &FieldDescriptor) -> bool {
+    let is_scalar = !matches!(field.kind(), Kind::Message(_) | Kind::String | Kind::Bytes);
+    let options = field.field_descriptor_proto().options.as_ref();
+    let is_proto3 = field.parent_message().parent_file().syntax() == Syntax::Proto3;
+    is_scalar
+        && field.cardinality() == Cardinality::Repeated
+        && options
+            .and_then(|options| options.packed)
+            .unwrap_or(is_proto3)
+}
+
 /// What [`wire_table`] has for every message of `pool`, sorted by name.
 ///
 /// # Errors
@@ -500,7 +513,7 @@ pub fn message_infos(pool: &DescriptorPool) -> Result<Vec<MessageInfo>, String> 
             number: field.number(),
             ty: u8::try_from(proto.r#type.unwrap_or_default()).unwrap_or_default(),
             repeated: field.cardinality() == Cardinality::Repeated,
-            packed: field.is_packed(),
+            packed: is_packed(field),
             type_name: match field.kind() {
                 Kind::Message(message) => leak(message.full_name()),
                 Kind::Enum(kind) => leak(kind.full_name()),
