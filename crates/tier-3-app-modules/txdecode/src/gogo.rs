@@ -933,6 +933,10 @@ fn marshal_into(d: &Dyn, mode: Mode, out: &mut Enc) {
 /// machine's public key, which `Initialize` also compares with
 /// `reflect.DeepEqual`).
 fn keeps_raw_anys(name: &str) -> bool {
+    let registered = celestia_proto::extension::registered_message(name);
+    if registered.is_some_and(|registered| !registered.unpacks_interfaces) {
+        return true;
+    }
     matches!(
         name,
         "cosmos.crypto.multisig.LegacyAminoPubKey"
