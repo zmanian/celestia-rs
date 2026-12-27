@@ -353,7 +353,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
 
     /// `NewBankKeeperCoinMetadataQueryFn`.
     fn metadata(&mut self, denom: &str) -> Result<Option<Metadata>, Stop> {
-        if !is_valid_denom(denom) {
+        if !sdk::coins::is_valid_denom(denom) {
             return error(format!(
                 "rpc error: code = InvalidArgument desc = invalid denom: {}",
                 gostr::lossy(denom)
@@ -413,14 +413,6 @@ fn sentence_case(name: &str) -> String {
         first.make_ascii_uppercase();
     }
     name
-}
-
-/// `sdk.ValidateDenom`.
-fn is_valid_denom(denom: &str) -> bool {
-    let is_allowed = |c: u8| c.is_ascii_alphanumeric() || b"/:._-".contains(&c);
-    (3..=128).contains(&denom.len())
-        && denom.as_bytes()[0].is_ascii_alphabetic()
-        && denom.bytes().all(is_allowed)
 }
 
 /// `toHex`: in groups of two bytes.
