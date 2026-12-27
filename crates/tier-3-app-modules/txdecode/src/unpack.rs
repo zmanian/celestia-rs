@@ -240,6 +240,13 @@ fn unpack_interfaces(m: &mut Dyn, u: &mut Unpacker<'_>) -> UResult<()> {
             }
             Ok(())
         }
+        // Not in a transaction, but stored.
+        "cosmos.gov.v1.Proposal" => {
+            for any in m.msg_list_mut(2) {
+                u.unpack_any(Some(any), iface::MSG)?;
+            }
+            Ok(())
+        }
         "cosmos.staking.v1beta1.MsgCreateValidator" => u.unpack_any(m.msg_mut(6), iface::PUB_KEY),
         "ibc.core.client.v1.MsgCreateClient" => {
             u.unpack_any(m.msg_mut(1), iface::CLIENT_STATE)?;
