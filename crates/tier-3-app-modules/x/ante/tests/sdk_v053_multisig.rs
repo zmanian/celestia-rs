@@ -1,5 +1,4 @@
 //! SDK v0.53 mode checks run separately because the SDK choice is process-wide.
-#![expect(clippy::unwrap_used, reason = "test fixtures")]
 
 use celestia_proto::cosmos::crypto::multisig::v1beta1::MultiSignature;
 use celestia_proto::cosmos::tx::v1beta1::{ModeInfo, mode_info};
@@ -25,7 +24,7 @@ fn signature(child: Vec<u8>) -> Vec<u8> {
 /// SDK v0.53 rejects missing or extra signatures at each level of a multisig.
 #[test]
 fn checks_each_multisig_size_before_its_children() {
-    set_sdk_v053(true).unwrap();
+    assert_eq!(set_sdk_v053(true), Ok(()));
     let modes = multi(vec![multi(vec![ModeInfo::default()])]);
     let missing = signature(Vec::new());
     assert!(matches!(
