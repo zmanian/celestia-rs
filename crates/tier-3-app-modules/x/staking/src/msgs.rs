@@ -4,8 +4,6 @@
 //! `Marshal()` text. Use [`json_msg_to_wire`] before decoding a message from
 //! proto3 JSON (e.g. genesis transactions).
 
-use std::sync::OnceLock;
-
 use celestia_proto::Any;
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
@@ -35,24 +33,11 @@ pub fn max_commission_rate_for(release: &sdk::version::Release) -> LegacyDec {
     LegacyDec::new_with_prec(i64::from(release.max_commission_rate_pct()), 2).unwrap_or_default()
 }
 
-static UNLIMITED_COMMISSION: OnceLock<bool> = OnceLock::new();
-
-/// Sets whether validators of this process may have any commission up to 100%,
-/// as in the upstream cosmos-sdk. For programs that run another chain with this
-/// crate; call it at startup.
-///
-/// # Errors
-///
-/// Returns the setting in force if it is already set, or already used, and
-/// different.
-pub fn set_unlimited_commission(new: bool) -> std::result::Result<(), bool> {
-    let current = *UNLIMITED_COMMISSION.get_or_init(|| new);
-    if current == new { Ok(()) } else { Err(current) }
-}
+pub use sdk::version::set_sdk_v053 as set_unlimited_commission;
 
 /// The highest commission rate, if there is a limit below 100%.
 fn commission_limit(ctx: &Context<'_>) -> Option<LegacyDec> {
-    let is_unlimited = *UNLIMITED_COMMISSION.get_or_init(|| false);
+    let is_unlimited = ctx.sdk_version() == sdk::version::SdkVersion::UpstreamV0_53_9;
     (!is_unlimited).then(|| max_commission_rate_for(ctx.release()))
 }
 
