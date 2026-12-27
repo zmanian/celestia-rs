@@ -1301,7 +1301,9 @@ fn go_form_strings(desc: &MessageDescriptor, mut b: &[u8], depth: usize) -> Opti
 }
 
 /// The message bytes with nothing in the fields that [`is_encoded_empty`],
-/// which Go does not decode. `None` when the bytes are not well-formed.
+/// which Go does not decode, and without fields of another wire type than
+/// theirs, which `dynamicpb` has among the unknown ones. `None` when the bytes
+/// are not well-formed.
 fn without_placeholders(desc: &MessageDescriptor, mut b: &[u8], depth: usize) -> Option<Vec<u8>> {
     if depth > 100 {
         return None;
@@ -1310,6 +1312,8 @@ fn without_placeholders(desc: &MessageDescriptor, mut b: &[u8], depth: usize) ->
     while !b.is_empty() {
         let start = b;
         let tag = wire_varint(&mut b)?;
+        let field = desc.get_field(u32::try_from(tag >> 3).ok()?);
+        let is_known = field.as_ref().is_none_or(|f| has_wire_type(f, tag & 7));
         match tag & 7 {
             0 => {
                 wire_varint(&mut b)?;
@@ -1320,8 +1324,7 @@ fn without_placeholders(desc: &MessageDescriptor, mut b: &[u8], depth: usize) ->
                 let len = usize::try_from(wire_varint(&mut b)?).ok()?;
                 let payload = b.get(..len)?;
                 b = &b[len..];
-                let field = desc.get_field(u32::try_from(tag >> 3).ok()?);
-                if let Some(field) = field
+                if let Some(field) = field.filter(|_| is_known)
                     && let prost_reflect::Kind::Message(inner) = field.kind()
                 {
                     let payload = if is_encoded_empty(desc.full_name(), field.name()) {
@@ -1337,9 +1340,24 @@ fn without_placeholders(desc: &MessageDescriptor, mut b: &[u8], depth: usize) ->
             }
             _ => return None,
         }
-        out.extend_from_slice(&start[..start.len() - b.len()]);
+        if is_known {
+            out.extend_from_slice(&start[..start.len() - b.len()]);
+        }
     }
     Some(out)
+}
+
+/// Whether protobuf-go decodes a field with this wire type.
+fn has_wire_type(field: &FieldDescriptor, wire_type: u64) -> bool {
+    use prost_reflect::Kind;
+    let own = match field.kind() {
+        Kind::Double | Kind::Fixed64 | Kind::Sfixed64 => 1,
+        Kind::Float | Kind::Fixed32 | Kind::Sfixed32 => 5,
+        Kind::String | Kind::Bytes | Kind::Message(_) => 2,
+        _ => 0,
+    };
+    // Packed
+    wire_type == own || (wire_type == 2 && field.is_list())
 }
 
 /// The generated (pulsar) unmarshal of the types `protoregistry.GlobalTypes`
