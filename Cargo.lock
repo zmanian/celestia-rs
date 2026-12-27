@@ -7008,6 +7008,7 @@ dependencies = [
  "multistore",
  "proptest",
  "prost 0.13.5",
+ "rustix",
  "tempfile",
  "tracing",
 ]

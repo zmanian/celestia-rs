@@ -34,6 +34,7 @@ fn update_client(message: Any) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// Only registered client types are available to the decoder.
 #[test]
 fn decodes_registered_types_only() {
     register_known(&[("/ibc.lightclients.wasm.v1.Missing", HEADER)]).unwrap_err();

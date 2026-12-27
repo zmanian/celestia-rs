@@ -3,6 +3,7 @@
 use celestia_proto::cosmos::upgrade::v1beta1::{MsgSoftwareUpgrade, Plan};
 use prost::Message as _;
 
+/// Repacking emits the byte representation produced by gogoproto.
 #[test]
 fn repack_writes_gogoproto_canonical_bytes() {
     let msg = MsgSoftwareUpgrade {
@@ -39,6 +40,7 @@ fn repack_writes_gogoproto_canonical_bytes() {
     assert_eq!(txdecode::gogo_repack(&out), out);
 }
 
+/// Nested messages are encoded after the SDK unpacks the interface values.
 #[test]
 fn unpacked_values_are_encoded_again() {
     use celestia_proto::Any;
@@ -146,6 +148,7 @@ fn repack_follows_the_executing_app_version() {
     assert_eq!(v9.value.len(), 136);
 }
 
+/// Wide field keys follow the field number conversion used by gogoproto.
 #[test]
 fn wide_field_keys_are_decoded_as_gogoproto_does() {
     use celestia_proto::cosmos::bank::v1beta1::MsgSend;
@@ -171,6 +174,7 @@ fn wide_field_keys_are_decoded_as_gogoproto_does() {
     assert_eq!(MsgSend::decode(same.value.as_slice()).unwrap(), msg);
 }
 
+/// The last occurrence of a time field replaces the previous value.
 #[test]
 fn repeated_std_time_fields_are_replaced_as_gogoproto_does() {
     use celestia_proto::cosmos::authz::v1beta1::{GenericAuthorization, Grant, MsgGrant};

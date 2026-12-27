@@ -64,20 +64,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
         Ok(Self { ctx, scalar })
     }
 
-    /// `txValueRenderer.Format`.
-    fn transaction(&mut self, signer: &SignerData, tx: &Tx) -> Screens {
-        let body = aminojson::decode_generated(
-            aminojson::message("cosmos.tx.v1beta1.TxBody")?,
-            &tx.body_bytes,
-        )?;
-        let auth = aminojson::decode_generated(
-            aminojson::message("cosmos.tx.v1beta1.AuthInfo")?,
-            &tx.auth_info_bytes,
-        )?;
-        let fee = auth.get_field_by_name("fee");
-        let Some(fee) = fee.as_deref().and_then(Value::as_message) else {
-            return nil_pointer();
-        };
+    fn other_signers(auth: &DynamicMessage, signer: &SignerData) -> Result<Vec<Value>, Stop> {
         let mut others = vec![];
         let infos = auth.get_field_by_name("signer_infos");
         for info in infos.iter().filter_map(|all| all.as_list()).flatten() {
@@ -93,17 +80,14 @@ impl<'a, 'b> Renderer<'a, 'b> {
                 others.push(Value::Message(info.clone()));
             }
         }
+        Ok(others)
+    }
 
-        let mut screens = vec![];
-        let mut add = |title: &str, is_expert: bool, mut field: Vec<Screen>| {
-            if let Some(first) = field.first_mut() {
-                title.clone_into(&mut first.title);
-            }
-            for screen in &mut field {
-                screen.is_expert |= is_expert;
-            }
-            screens.append(&mut field);
-        };
+    fn add_signer(
+        &mut self,
+        signer: &SignerData,
+        add: &mut impl FnMut(&str, bool, Vec<Screen>),
+    ) -> Result<(), Stop> {
         let text = |text: &str| vec![screen(text)];
         if !signer.chain_id.is_empty() {
             add("Chain id", false, text(&signer.chain_id));
@@ -121,6 +105,35 @@ impl<'a, 'b> Renderer<'a, 'b> {
         }
         let key = self.any(&signer.pub_key.type_url, &signer.pub_key.value)?;
         add("Public key", true, key);
+        Ok(())
+    }
+
+    /// `txValueRenderer.Format`.
+    fn transaction(&mut self, signer: &SignerData, tx: &Tx) -> Screens {
+        let body = aminojson::decode_generated(
+            aminojson::message("cosmos.tx.v1beta1.TxBody")?,
+            &tx.body_bytes,
+        )?;
+        let auth = aminojson::decode_generated(
+            aminojson::message("cosmos.tx.v1beta1.AuthInfo")?,
+            &tx.auth_info_bytes,
+        )?;
+        let fee = auth.get_field_by_name("fee");
+        let Some(fee) = fee.as_deref().and_then(Value::as_message) else {
+            return nil_pointer();
+        };
+        let others = Self::other_signers(&auth, signer)?;
+        let mut screens = vec![];
+        let mut add = |title: &str, is_expert: bool, mut field: Vec<Screen>| {
+            if let Some(first) = field.first_mut() {
+                title.clone_into(&mut first.title);
+            }
+            for screen in &mut field {
+                screen.is_expert |= is_expert;
+            }
+            screens.append(&mut field);
+        };
+        self.add_signer(signer, &mut add)?;
         if let Some(mut messages) = self.field(&body, "messages", "Message")? {
             let count = list_len(&body, "messages");
             let plural = if count == 1 { "" } else { "s" };
@@ -154,7 +167,7 @@ impl<'a, 'b> Renderer<'a, 'b> {
             raw.extend_from_slice(part);
         }
         let hash = hex::encode(hash::sha256(&raw));
-        add("Hash of raw bytes", true, text(&hash));
+        add("Hash of raw bytes", true, vec![screen(hash)]);
         let mut fields = |name, title| {
             if let Some(field) = self.field(&body, name, title)? {
                 add(title, true, field);

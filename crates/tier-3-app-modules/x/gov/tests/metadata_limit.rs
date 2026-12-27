@@ -24,6 +24,7 @@ impl MsgRouter for NoMessages {
     }
 }
 
+/// The chain can override the proposal metadata limit once at startup.
 #[test]
 fn a_chain_can_set_its_limit_for_metadata() {
     set_max_metadata_len(300).unwrap();
