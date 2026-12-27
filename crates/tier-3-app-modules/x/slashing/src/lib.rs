@@ -82,7 +82,14 @@ pub fn addr_pubkey_key(addr: &[u8]) -> Vec<u8> {
 /// `ValidatorMissedBlockBitmapPrefixKey`.
 #[must_use]
 pub fn missed_bitmap_prefix(cons: &[u8]) -> Vec<u8> {
-    lp_key(MissedBlocks::CelestiaBitmap.prefix(), cons)
+    // This public helper always addresses chunks. Legacy bit arrays have
+    // their own v046_missed_block_key.
+    let bitmap = if sdk::version::is_sdk_v053() {
+        MissedBlocks::UpstreamBitmap
+    } else {
+        MissedBlocks::CelestiaBitmap
+    };
+    lp_key(bitmap.prefix(), cons)
 }
 
 /// `ValidatorMissedBlockBitmapKey` (chunk index little-endian).

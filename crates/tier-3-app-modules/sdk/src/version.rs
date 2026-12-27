@@ -134,6 +134,56 @@ pub struct Release {
 // can select SDK behavior independently of the chain's app version.
 pub use cosmos_sdk_version::{CelestiaSdk as CosmosSdk, SdkVersion, StoreLayout};
 
+/// Where shared keepers obtain the SDK identity. The embedded application
+/// owns this startup decision, independent of the committed app version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SdkSource {
+    /// Resolve the SDK for the executing Celestia release on each call.
+    CelestiaReleases,
+    /// Use an upstream SDK in a binary embedding these keepers.
+    Fixed(SdkVersion),
+}
+
+static SDK_SOURCE: std::sync::OnceLock<SdkSource> = std::sync::OnceLock::new();
+
+/// Select a coherent set of keeper, signature and query rules before use.
+/// Repeating the same choice is safe, including on another worker thread.
+///
+/// # Errors
+///
+/// A different selection is already in use or this runtime does not port
+/// all of the requested SDK's keepers.
+pub fn set_sdk_source(new: SdkSource) -> Result<(), &'static str> {
+    if matches!(new, SdkSource::Fixed(version) if version != SdkVersion::UpstreamV0_53_9) {
+        return Err("unsupported fixed cosmos-sdk for shared keepers");
+    }
+    if *SDK_SOURCE.get_or_init(|| new) != new {
+        return Err("another cosmos-sdk is already in use");
+    }
+    Ok(())
+}
+
+/// Compatibility entry point for programs using the former per-crate
+/// selectors. Each alias now selects the entire SDK.
+///
+/// # Errors
+///
+/// Returns the previous choice on a conflict.
+pub fn set_sdk_v053(new: bool) -> Result<(), bool> {
+    let source = if new {
+        SdkSource::Fixed(SdkVersion::UpstreamV0_53_9)
+    } else {
+        SdkSource::CelestiaReleases
+    };
+    set_sdk_source(source).map_err(|_| !new)
+}
+
+/// Upstream signature, commission, proposal error and query gas rules.
+#[must_use]
+pub fn is_sdk_v053() -> bool {
+    sdk_version(0) == SdkVersion::UpstreamV0_53_9
+}
+
 /// The SDK executing this call. Only the explicit legacy driver may opt
 /// into the v0.46 store layout. Version 1 outside that driver uses the
 /// same shared-module rules as version 9, just as before.
@@ -141,6 +191,9 @@ pub use cosmos_sdk_version::{CelestiaSdk as CosmosSdk, SdkVersion, StoreLayout};
 pub fn sdk_version(context_version: u64) -> SdkVersion {
     if is_sdk_v046(context_version) {
         return SdkVersion::Celestia(CosmosSdk::V0_46);
+    }
+    if let SdkSource::Fixed(version) = *SDK_SOURCE.get_or_init(|| SdkSource::CelestiaReleases) {
+        return version;
     }
     let current = release(context_version);
     if current.keeps_v9_rules() {

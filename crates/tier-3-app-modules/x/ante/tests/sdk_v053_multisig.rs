@@ -24,7 +24,16 @@ fn signature(child: Vec<u8>) -> Vec<u8> {
 /// SDK v0.53 rejects missing or extra signatures at each level of a multisig.
 #[test]
 fn checks_each_multisig_size_before_its_children() {
+    use sdk::version::{SdkSource, SdkVersion, sdk_version, set_sdk_source};
+
+    let upstream = SdkVersion::UpstreamV0_53_9;
+    assert!(set_sdk_source(SdkSource::Fixed(SdkVersion::OsmosisV0_50_14V30)).is_err());
+    assert_eq!(set_sdk_source(SdkSource::Fixed(upstream)), Ok(()));
     assert_eq!(set_sdk_v053(true), Ok(()));
+    assert_eq!(set_sdk_v053(false), Err(true));
+    assert_eq!(sdk_version(9), upstream);
+    let worker = std::thread::spawn(|| sdk_version(1));
+    assert_eq!(worker.join().ok(), Some(upstream));
     let modes = multi(vec![multi(vec![ModeInfo::default()])]);
     let missing = signature(Vec::new());
     assert!(matches!(
