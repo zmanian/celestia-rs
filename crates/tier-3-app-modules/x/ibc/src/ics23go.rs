@@ -11,8 +11,8 @@
 
 use ics23::commitment_proof::Proof;
 use ics23::{
-    CommitmentProof, ExistenceProof, HostFunctionsManager, InnerOp, InnerSpec, LeafOp,
-    NonExistenceProof, ProofSpec,
+    CommitmentProof, CompressedExistenceProof, ExistenceProof, HostFunctionsManager, InnerOp,
+    InnerSpec, LeafOp, NonExistenceProof, ProofSpec, batch_entry, compressed_batch_entry,
 };
 
 /// How a Go call ended other than normally.
@@ -165,6 +165,85 @@ pub(crate) fn calculate_existence(
 // ---------------------------------------------------------------------------
 // Spec checks
 // ---------------------------------------------------------------------------
+
+/// The proofs that a batch has first, as `Calculate` reads them. A compressed
+/// one is decompressed as a whole, which can panic at any entry.
+fn first_of_batch(
+    proof: &CommitmentProof,
+) -> R<(Option<ExistenceProof>, Option<NonExistenceProof>)> {
+    let empty = || Fail::Err("batch proof has empty entry".into());
+    match &proof.proof {
+        Some(Proof::Batch(batch)) => {
+            let entry = batch.entries.first().ok_or_else(empty)?;
+            Ok(match entry.proof.clone() {
+                Some(batch_entry::Proof::Exist(exist)) => (Some(exist), None),
+                Some(batch_entry::Proof::Nonexist(absent)) => (None, Some(absent)),
+                None => (None, None),
+            })
+        }
+        Some(Proof::Compressed(batch)) => {
+            let exist = |proof: &CompressedExistenceProof| -> R<ExistenceProof> {
+                let steps = &batch.lookup_inners;
+                let path = proof.path.iter().map(|step| {
+                    let known = usize::try_from(*step).ok().and_then(|i| steps.get(i));
+                    known.cloned().ok_or_else(|| {
+                        let length = if *step < 0 {
+                            String::new()
+                        } else {
+                            format!(" with length {}", steps.len())
+                        };
+                        Fail::Panic(format!(
+                            "runtime error: index out of range [{step}]{length}"
+                        ))
+                    })
+                });
+                Ok(ExistenceProof {
+                    key: proof.key.clone(),
+                    value: proof.value.clone(),
+                    leaf: proof.leaf.clone(),
+                    path: path.collect::<R<_>>()?,
+                })
+            };
+            let mut entries = vec![];
+            for entry in &batch.entries {
+                entries.push(match &entry.proof {
+                    Some(compressed_batch_entry::Proof::Exist(proof)) => {
+                        (Some(exist(proof)?), None)
+                    }
+                    Some(compressed_batch_entry::Proof::Nonexist(proof)) => {
+                        let absent = NonExistenceProof {
+                            key: proof.key.clone(),
+                            left: proof.left.as_ref().map(exist).transpose()?,
+                            right: proof.right.as_ref().map(exist).transpose()?,
+                        };
+                        (None, Some(absent))
+                    }
+                    None => return nil_deref(),
+                });
+            }
+            entries.into_iter().next().ok_or_else(empty)
+        }
+        _ => Ok((None, None)),
+    }
+}
+
+/// `CommitmentProof.Calculate()`.
+pub(crate) fn calculate(proof: &CommitmentProof) -> R<Vec<u8>> {
+    let (exist, absent) = match &proof.proof {
+        Some(Proof::Exist(exist)) => (Some(exist.clone()), None),
+        Some(Proof::Nonexist(absent)) => (None, Some(absent.clone())),
+        _ => first_of_batch(proof)?,
+    };
+    let exist = match (exist, absent) {
+        (Some(exist), _) => exist,
+        (None, Some(absent)) => absent
+            .left
+            .or(absent.right)
+            .ok_or_else(|| Fail::Err("nonexistence proof has empty Left and Right proof".into()))?,
+        (None, None) => return Err(Fail::Err("unrecognized proof type".into())),
+    };
+    calculate_existence(&exist, None).map_err(Fail::Err)
+}
 
 /// `binary.ReadUvarint` on a byte reader.
 fn read_uvarint(r: &mut &[u8]) -> core::result::Result<u64, String> {
@@ -338,7 +417,7 @@ fn existence_check(p: &ExistenceProof, spec: &ProofSpec) -> core::result::Result
 }
 
 /// `ExistenceProof.Verify`.
-fn existence_verify(
+pub(crate) fn existence_verify(
     p: &ExistenceProof,
     spec: &ProofSpec,
     root: &[u8],
@@ -617,7 +696,7 @@ fn is_left_neighbor(spec: &InnerSpec, left: &[Step<'_>], right: &[Step<'_>]) -> 
 }
 
 /// `NonExistenceProof.Verify`.
-fn non_existence_verify(
+pub(crate) fn non_existence_verify(
     p: &NonExistenceProof,
     spec: &ProofSpec,
     root: &[u8],

@@ -1,6 +1,8 @@
 //! ICS-23 commitment proofs (`core/23-commitment`): Merkle paths with the
 //! counterparty prefix and chained `MerkleProof` verification.
 
+use std::sync::OnceLock;
+
 use celestia_proto::ibc::core::commitment::v1::{MerklePath, MerklePrefix, MerkleProof};
 use ics23::commitment_proof::Proof;
 use sdk::{Result, SdkError};
@@ -13,6 +15,26 @@ fn go_panic(f: Fail) -> SdkError {
     match f {
         Fail::Panic(log) | Fail::Err(log) => sdk::error::go_panic(log),
     }
+}
+
+static CHECKS_AS_V10: OnceLock<bool> = OnceLock::new();
+
+/// Sets whether this process checks proofs as ibc-go v10 does, instead of v8.
+/// Both accept the same proofs, but v10 has other errors for the rest, and
+/// panics for some that are compressed. For programs that run another chain
+/// with this crate; call it at startup.
+///
+/// # Errors
+///
+/// Returns the value in force if it is already set, or already used, and
+/// different.
+pub fn set_checks_as_v10(new: bool) -> core::result::Result<(), bool> {
+    let current = *CHECKS_AS_V10.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+fn checks_as_v10() -> bool {
+    *CHECKS_AS_V10.get_or_init(|| false)
 }
 
 /// `GetSDKSpecs`: IAVL then Tendermint.
@@ -59,6 +81,9 @@ fn calculate(p: &ics23::CommitmentProof) -> core::result::Result<Vec<u8>, String
 
 fn validate_args(proof: &MerkleProof, specs: &[ics23::ProofSpec], root: &[u8]) -> Result<()> {
     if proof.proofs.is_empty() {
+        if checks_as_v10() {
+            return Err(errs::invalid_merkle_proof("proof must not be empty"));
+        }
         return Err(errs::invalid_merkle_proof("proof cannot be empty"));
     }
     if root.is_empty() {
@@ -173,7 +198,97 @@ pub fn verify_membership(
     if value.is_empty() {
         return Err(errs::invalid_proof("empty value in membership proof"));
     }
+    if checks_as_v10() {
+        return v10::verify_chained(root, specs, &proof.proofs, path, value.to_vec(), 0);
+    }
     verify_chained_membership(root, specs, &proof.proofs, path, value.to_vec(), 0)
+}
+
+/// The same checks in ibc-go v10.
+mod v10 {
+    use super::{Fail, MerklePath, MerkleProof, Proof, Result, errs, go_panic, ics23go};
+
+    /// A returned error with what was done, or a panic.
+    fn invalid(doing: &str, fail: Fail) -> sdk::SdkError {
+        match fail {
+            Fail::Err(log) => errs::invalid_proof(format!("{doing}{log}")),
+            panic @ Fail::Panic(_) => go_panic(panic),
+        }
+    }
+
+    /// The key of the proof at an index, which has the lowest key first.
+    fn key(keys: &MerklePath, index: usize) -> Result<&str> {
+        let key = keys.key_path.iter().rev().nth(index);
+        key.map(String::as_str)
+            .ok_or_else(|| errs::invalid_proof("could not retrieve key bytes"))
+    }
+
+    /// `verifyChainedMembershipProof`.
+    pub(super) fn verify_chained(
+        root: &[u8],
+        specs: &[ics23::ProofSpec],
+        proofs: &[ics23::CommitmentProof],
+        keys: &MerklePath,
+        mut value: Vec<u8>,
+        index: usize,
+    ) -> Result<()> {
+        for (i, (proof, spec)) in proofs.iter().zip(specs).enumerate().skip(index) {
+            let subroot = ics23go::calculate(proof).map_err(|e| {
+                let doing = format!(
+                    "could not calculate proof root at index {i}, merkle tree may be empty. "
+                );
+                invalid(&doing, e)
+            })?;
+            let key = gostr::to_go_bytes(key(keys, i)?);
+            let Some(Proof::Exist(proof)) = &proof.proof else {
+                // Go's text has the arguments in the wrong order.
+                let log = "commitment proof must be existence proof. got: int at index";
+                return Err(errs::invalid_proof(log));
+            };
+            ics23go::existence_verify(proof, spec, &subroot, &key, &value).map_err(|e| {
+                errs::invalid_proof(format!(
+                    "failed to verify membership proof at index {i}: {e}"
+                ))
+            })?;
+            value = subroot;
+        }
+        if root != value {
+            return Err(errs::invalid_proof(format!(
+                "proof did not commit to expected root: {}, got: {}. Please ensure proof was submitted with correct proofHeight and to the correct chain.",
+                hex::encode_upper(root),
+                hex::encode_upper(&value)
+            )));
+        }
+        Ok(())
+    }
+
+    /// `MerkleProof.VerifyNonMembership` after its first checks.
+    pub(super) fn verify_absence(
+        proof: &MerkleProof,
+        specs: &[ics23::ProofSpec],
+        root: &[u8],
+        path: &MerklePath,
+        raw: &[u8],
+    ) -> Result<()> {
+        let first = &proof.proofs[0];
+        let subroot = ics23go::calculate(first).map_err(|e| {
+            let doing = "could not calculate root for proof index 0, merkle tree is likely empty. ";
+            invalid(doing, e)
+        })?;
+        let key = key(path, 0)?;
+        let Some(Proof::Nonexist(absent)) = &first.proof else {
+            return Err(errs::invalid_proof(
+                "commitment proof must be non-existence proof for verifying non-membership. got: *ics23.CommitmentProof",
+            ));
+        };
+        let raw = ics23go::nonexist_backing(raw);
+        ics23go::non_existence_verify(absent, &specs[0], &subroot, &gostr::to_go_bytes(key), &raw)
+            .map_err(|e| {
+                let doing = format!("failed to verify non-membership proof with key {key}: ");
+                invalid(&doing, e)
+            })?;
+        verify_chained(root, specs, &proof.proofs, path, subroot, 1)
+    }
 }
 
 /// `MerkleProof.VerifyNonMembership`. `raw` is the encoded proof `proof`
@@ -192,6 +307,9 @@ pub fn verify_non_membership(
             path.key_path.len(),
             specs.len()
         )));
+    }
+    if checks_as_v10() {
+        return v10::verify_absence(proof, specs, root, path, raw);
     }
     match &proof.proofs[0].proof {
         Some(Proof::Nonexist(_)) => {
