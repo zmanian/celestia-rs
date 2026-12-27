@@ -1051,8 +1051,12 @@ fn normalize_anys(v: &Val) -> Option<Val> {
             let mut inner = Dyn::new(info);
             unmarshal_into(&mut inner, raw).ok()?;
             let mut any = any.clone();
-            any.fields
-                .insert(2, Val::Bytes(marshal(&inner, Mode::Struct)));
+            let value = marshal(&inner, Mode::Struct);
+            if value.is_empty() {
+                any.fields.remove(&2);
+            } else {
+                any.fields.insert(2, Val::Bytes(value));
+            }
             Some(Val::Msg(any))
         }
         _ => None,
