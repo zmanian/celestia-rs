@@ -22,6 +22,7 @@ fn signature(child: Vec<u8>) -> Vec<u8> {
     .encode_to_vec()
 }
 
+/// SDK v0.53 rejects missing or extra signatures at each level of a multisig.
 #[test]
 fn checks_each_multisig_size_before_its_children() {
     set_sdk_v053(true).unwrap();
