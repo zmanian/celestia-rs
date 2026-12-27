@@ -205,8 +205,8 @@ fn unpack_interfaces(m: &mut Dyn, u: &mut Unpacker<'_>) -> UResult<()> {
         return Ok(());
     }
     match m.info.name {
-        // authz MsgExec: msgs as sdk.Msg.
-        "cosmos.authz.v1beta1.MsgExec" => {
+        // Both MsgExec and a stored proposal carry sdk.Msg entries in field 2.
+        "cosmos.authz.v1beta1.MsgExec" | "cosmos.gov.v1.Proposal" => {
             for any in m.msg_list_mut(2) {
                 u.unpack_any(Some(any), iface::MSG)?;
             }
@@ -236,13 +236,6 @@ fn unpack_interfaces(m: &mut Dyn, u: &mut Unpacker<'_>) -> UResult<()> {
         }
         "cosmos.gov.v1.MsgSubmitProposal" => {
             for any in m.msg_list_mut(1) {
-                u.unpack_any(Some(any), iface::MSG)?;
-            }
-            Ok(())
-        }
-        // Not in a transaction, but stored.
-        "cosmos.gov.v1.Proposal" => {
-            for any in m.msg_list_mut(2) {
                 u.unpack_any(Some(any), iface::MSG)?;
             }
             Ok(())
