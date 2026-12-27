@@ -13,15 +13,13 @@ publish = false
 workspace = true
 
 [dependencies]
+cosmos-sdk-snapshots.workspace = true
 flate2 = { version = "=1.1.2", default-features = false, features = ["rust_backend"] }
 hash = { path = "../../tier-0-primitives/hash" }
 iavl = { path = "../iavl" }
 multistore = { path = "../multistore" }
 prost = "0.13"
 tracing = "0.1"
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 kvdb = { path = "../kvdb" }
