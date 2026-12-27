@@ -425,6 +425,26 @@ pub fn gogo_repack(any: &celestia_proto::Any) -> celestia_proto::Any {
     }
 }
 
+/// [`gogo_marshaled_wire`] with upstream cosmos-sdk v0.53, whose `UnpackAny`
+/// also encodes the messages again that are inside of others.
+/// See [`prost_compatible_repacked`].
+#[must_use]
+pub fn gogo_marshaled_wire_repacked(any: &celestia_proto::Any) -> celestia_proto::Any {
+    let name = any.type_url.rsplit('/').next().unwrap_or_default();
+    let Ok(mut message) = gogo::unmarshal(name, &any.value) else {
+        return any.clone();
+    };
+    if unpack::unpack_message(&mut message).is_err() {
+        return any.clone();
+    }
+    gogo::encode_unpacked(&mut message);
+    gogo::zero_nil_ints(&mut message);
+    celestia_proto::Any {
+        type_url: any.type_url.clone(),
+        value: gogo::marshal(&message, Mode::Marshal),
+    }
+}
+
 /// [`prost_compatible`] with upstream cosmos-sdk v0.53, for programs that run
 /// another chain. Since that version `UnpackAny` replaces an `Any` by one with
 /// the encoding of the message that it decoded. Earlier versions keep it as
