@@ -66,6 +66,7 @@ pub mod pubkey;
 pub mod setup;
 pub mod signing;
 pub mod sigverify;
+mod textual;
 pub mod txview;
 pub mod v046;
 

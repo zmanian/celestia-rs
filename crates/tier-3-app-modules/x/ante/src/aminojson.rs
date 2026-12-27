@@ -411,13 +411,13 @@ const V046_AUTHZ_AMINO: &[&str] = &[
     "/cosmos.vesting.v1beta1.PermanentLockedAccount",
 ];
 
-fn ext(name: &str) -> Res<ExtensionDescriptor> {
+pub(crate) fn ext(name: &str) -> Res<ExtensionDescriptor> {
     pool()
         .get_extension_by_name(name)
         .ok_or_else(|| format!("extension {name} not found"))
 }
 
-fn message(name: &str) -> Res<MessageDescriptor> {
+pub(crate) fn message(name: &str) -> Res<MessageDescriptor> {
     pool()
         .get_message_by_name(name)
         .ok_or_else(|| format!("can't resolve type URL /{name}"))
@@ -637,6 +637,48 @@ fn str_ext(opts: &DynamicMessage, e: &ExtensionDescriptor) -> Option<String> {
     opts.get_extension(e).as_str().map(ToOwned::to_owned)
 }
 
+/// `anyutil.Unpack`: the message in an `Any`, with its strings in Go form.
+pub(crate) fn unpack(type_url: &str, value: &[u8]) -> Res<DynamicMessage> {
+    // `proto.Unmarshal` into the resolved type: the generated (pulsar)
+    // unmarshal for the types protoregistry knows, `dynamicpb` (UTF-8
+    // checked in proto3 strings, strict varints) for the rest, as in
+    // `GetSigners` (finding 1).
+    let own = crate::signing::own_descriptors();
+    let is_generated = celestia_proto::getsigners_schema::PROTOV2_TYPES
+        .binary_search(&type_url)
+        .is_ok();
+    if own.is_none() || is_generated {
+        celestia_proto::signers::unpack_check(type_url, value).map_err(|e| {
+            e.trim_start_matches(&format!("cannot unmarshal msg {type_url}: "))
+                .to_owned()
+        })?;
+    }
+    let name = type_url.rsplit('/').next().unwrap_or(type_url);
+    let desc = message(name)?;
+    let value = &*if let Some(own) = own {
+        let value = without_placeholders(&desc, value, 0).unwrap_or_else(|| value.to_vec());
+        // `dynamicpb` checks the strings of the types it decodes.
+        if !is_generated && !own.generated.contains(&type_url) {
+            DynamicMessage::decode(desc.clone(), &*value).map_err(|e| e.to_string())?;
+        }
+        Cow::Owned(value)
+    } else {
+        Cow::Borrowed(value)
+    };
+    if is_generated {
+        return decode_generated(desc, value);
+    }
+    let value = go_form_strings(&desc, value, 0).unwrap_or_else(|| value.to_vec());
+    DynamicMessage::decode(desc, value.as_slice()).map_err(|e| e.to_string())
+}
+
+/// The message as the generated (pulsar) unmarshal decodes it.
+pub(crate) fn decode_generated(desc: MessageDescriptor, value: &[u8]) -> Res<DynamicMessage> {
+    let value = go_form_strings(&desc, value, 0).unwrap_or_else(|| value.to_vec());
+    let value = pulsar_last_wins(&desc, &value, 0).unwrap_or(value);
+    DynamicMessage::decode(desc, value.as_slice()).map_err(|e| e.to_string())
+}
+
 impl Encoder {
     /// Creates the encoder.
     pub fn new() -> Res<Self> {
@@ -658,39 +700,7 @@ impl Encoder {
     /// `marshalAny`: resolves the packed type and writes
     /// `{"type":<amino name or type URL>,"value":…}`.
     pub fn marshal_any(&self, type_url: &str, value: &[u8], w: &mut String) -> Res<()> {
-        // `proto.Unmarshal` into the resolved type: the generated (pulsar)
-        // unmarshal for the types protoregistry knows, `dynamicpb` (UTF-8
-        // checked in proto3 strings, strict varints) for the rest, as in
-        // `GetSigners` (finding 1).
-        let own = crate::signing::own_descriptors();
-        let is_generated = celestia_proto::getsigners_schema::PROTOV2_TYPES
-            .binary_search(&type_url)
-            .is_ok();
-        if own.is_none() || is_generated {
-            celestia_proto::signers::unpack_check(type_url, value).map_err(|e| {
-                e.trim_start_matches(&format!("cannot unmarshal msg {type_url}: "))
-                    .to_owned()
-            })?;
-        }
-        let name = type_url.rsplit('/').next().unwrap_or(type_url);
-        let desc = message(name)?;
-        let value = &*if let Some(own) = own {
-            let value = without_placeholders(&desc, value, 0).unwrap_or_else(|| value.to_vec());
-            // `dynamicpb` checks the strings of the types it decodes.
-            if !is_generated && !own.generated.contains(&type_url) {
-                DynamicMessage::decode(desc.clone(), &*value).map_err(|e| e.to_string())?;
-            }
-            Cow::Owned(value)
-        } else {
-            Cow::Borrowed(value)
-        };
-        let value = go_form_strings(&desc, value, 0).unwrap_or_else(|| value.to_vec());
-        let value = if is_generated {
-            pulsar_last_wins(&desc, &value, 0).unwrap_or(value)
-        } else {
-            value
-        };
-        let msg = DynamicMessage::decode(desc, value.as_slice()).map_err(|e| e.to_string())?;
+        let msg = unpack(type_url, value)?;
         // cosmos-sdk v0.46: a message's `GetSignBytes` marshals with its
         // module's amino codec, which writes a packed concrete type it does
         // not register as its bare value (go-amino).
@@ -1107,7 +1117,7 @@ fn module_account_encoder(msg: &DynamicMessage, w: &mut String) -> Res<()> {
     Ok(())
 }
 
-fn int_field(msg: &DynamicMessage, name: &str) -> Res<i64> {
+pub(crate) fn int_field(msg: &DynamicMessage, name: &str) -> Res<i64> {
     let v = msg
         .get_field_by_name(name)
         .ok_or_else(|| format!("expected {name} field"))?;
@@ -1257,7 +1267,11 @@ fn go_form_strings(desc: &MessageDescriptor, mut b: &[u8], depth: usize) -> Opti
         let num = u32::try_from(tag >> 3).ok()?;
         match tag & 7 {
             0 => {
-                wire_varint(&mut b)?;
+                // Go drops the bits that do not fit, prost does not decode them.
+                let v = wire_varint(&mut b)?;
+                put_varint(&mut out, tag);
+                put_varint(&mut out, v);
+                continue;
             }
             1 => b = b.get(8..)?,
             5 => b = b.get(4..)?,

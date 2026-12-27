@@ -214,6 +214,12 @@ pub fn set_supply(ctx: &mut Context<'_>, coin: &Coin) -> Result<()> {
     }
 }
 
+/// `GetDenomMetaData`: `None` also if what is stored cannot be decoded.
+pub fn denom_metadata(ctx: &mut Context<'_>, denom: &str) -> Result<Option<Metadata>> {
+    let stored = ctx.get(STORE_KEY, &denom_key(DENOM_METADATA, denom))?;
+    Ok(stored.and_then(|stored| Metadata::decode(stored.as_slice()).ok()))
+}
+
 /// `SetDenomMetaData`.
 pub fn set_denom_metadata(ctx: &mut Context<'_>, m: &Metadata) -> Result<()> {
     ctx.set(

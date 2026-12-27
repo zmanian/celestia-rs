@@ -1,5 +1,5 @@
 //! Signature verification: sign-mode handlers (`x/tx/signing` direct,
-//! direct-aux, aminojson; textual is not enabled in celestia-app v10:
+//! direct-aux, aminojson; textual, which is not enabled in celestia-app v10:
 //! `authtx.DefaultSignModes`), `authsigning.VerifySignature` and the key
 //! types' `VerifySignature`.
 
@@ -10,8 +10,8 @@ use celestia_proto::Any;
 use celestia_proto::cosmos::tx::v1beta1::{SignDoc, SignDocDirectAux};
 use prost::Message;
 use prost_reflect::{DescriptorPool, Value};
-use sdk::SdkError;
 use sdk::tx::Tx;
+use sdk::{Context, SdkError};
 
 use crate::pubkey::PubKey;
 use crate::txview::{self, SigData};
@@ -30,7 +30,8 @@ pub const SIGN_MODE_LEGACY_AMINO_JSON: i32 = 127;
 
 static DESCRIPTORS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/descriptors.bin"));
 
-/// The descriptors of another chain, for its amino JSON signatures.
+/// The descriptors of another chain, for its amino JSON and textual
+/// signatures.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Descriptors {
     /// An encoded `FileDescriptorSet` with all of its messages.
@@ -40,6 +41,8 @@ pub struct Descriptors {
     pub placeholders: &'static [(&'static str, &'static str)],
     /// The type URLs that have protobuf-go types there, but not in Celestia.
     pub generated: &'static [&'static str],
+    /// Whether the chain accepts signatures in `SIGN_MODE_TEXTUAL`.
+    pub textual: bool,
 }
 
 static OWN: OnceLock<Option<&'static Descriptors>> = OnceLock::new();
@@ -198,8 +201,16 @@ pub fn check_signing_tx_data(tx: &Tx, sdk_v046: bool) -> R<()> {
 }
 
 /// `HandlerMap.GetSignBytes`.
-pub fn get_sign_bytes(mode: i32, sd: &SignerData, tx: &Tx) -> R<Result<Vec<u8>, String>> {
+pub fn get_sign_bytes(
+    ctx: &mut Context<'_>,
+    mode: i32,
+    sd: &SignerData,
+    tx: &Tx,
+) -> R<Result<Vec<u8>, String>> {
     match mode {
+        SIGN_MODE_TEXTUAL if own_descriptors().is_some_and(|own| own.textual) => {
+            crate::textual::sign_bytes(ctx, sd, tx)
+        }
         SIGN_MODE_DIRECT => Ok(Ok(SignDoc {
             body_bytes: tx.body_bytes.clone(),
             auth_info_bytes: tx.auth_info_bytes.clone(),
@@ -276,6 +287,7 @@ fn api_sign_mode(m: i32) -> Result<i32, String> {
 /// `authsigning.VerifySignature`. The inner `Result` carries Go's returned
 /// error (always wrapped as `ErrUnauthorized` by the caller).
 pub fn verify_signature(
+    ctx: &mut Context<'_>,
     pk: &PubKey,
     sd: &SignerData,
     data: Option<&SigData>,
@@ -287,7 +299,7 @@ pub fn verify_signature(
                 Ok(m) => m,
                 Err(e) => return Ok(Err(e)),
             };
-            let bytes = match get_sign_bytes(m, sd, tx)? {
+            let bytes = match get_sign_bytes(ctx, m, sd, tx)? {
                 Ok(b) => b,
                 Err(e) => return Ok(Err(e)),
             };
@@ -301,7 +313,7 @@ pub fn verify_signature(
             if !matches!(pk, PubKey::Multisig { .. }) {
                 return Ok(Err(format!("expected <nil>, got {}", pk.go_type())));
             }
-            verify_multisignature(pk, multi, sd, tx)
+            verify_multisignature(ctx, pk, multi, sd, tx)
         }
         None => Ok(Err("unexpected SignatureData <nil>".into())),
     }
@@ -309,13 +321,14 @@ pub fn verify_signature(
 
 /// `LegacyAminoPubKey.VerifyMultisignature` over the tx sign bytes.
 fn verify_multisignature(
+    ctx: &mut Context<'_>,
     pk: &PubKey,
     data: &SigData,
     sd: &SignerData,
     tx: &Tx,
 ) -> R<Result<(), String>> {
     verify_multisig_with(pk, data, &mut |mode| match api_sign_mode(mode) {
-        Ok(m) => get_sign_bytes(m, sd, tx),
+        Ok(m) => get_sign_bytes(ctx, m, sd, tx),
         Err(e) => Ok(Err(e)),
     })
 }
