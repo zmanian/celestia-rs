@@ -662,19 +662,22 @@ impl Encoder {
         // unmarshal for the types protoregistry knows, `dynamicpb` (UTF-8
         // checked in proto3 strings, strict varints) for the rest, as in
         // `GetSigners` (finding 1).
-        celestia_proto::signers::unpack_check(type_url, value).map_err(|e| {
-            e.trim_start_matches(&format!("cannot unmarshal msg {type_url}: "))
-                .to_owned()
-        })?;
+        let own = crate::signing::own_descriptors();
+        let is_generated = celestia_proto::getsigners_schema::PROTOV2_TYPES
+            .binary_search(&type_url)
+            .is_ok();
+        if own.is_none() || is_generated {
+            celestia_proto::signers::unpack_check(type_url, value).map_err(|e| {
+                e.trim_start_matches(&format!("cannot unmarshal msg {type_url}: "))
+                    .to_owned()
+            })?;
+        }
         let name = type_url.rsplit('/').next().unwrap_or(type_url);
         let desc = message(name)?;
-        let value = &*if crate::signing::own_descriptors().is_some() {
+        let value = &*if let Some(own) = own {
             let value = without_placeholders(&desc, value, 0).unwrap_or_else(|| value.to_vec());
             // `dynamicpb` checks the strings of the types it decodes.
-            if celestia_proto::getsigners_schema::PROTOV2_TYPES
-                .binary_search(&type_url)
-                .is_err()
-            {
+            if !is_generated && !own.generated.contains(&type_url) {
                 DynamicMessage::decode(desc.clone(), &*value).map_err(|e| e.to_string())?;
             }
             Cow::Owned(value)
@@ -682,10 +685,7 @@ impl Encoder {
             Cow::Borrowed(value)
         };
         let value = go_form_strings(&desc, value, 0).unwrap_or_else(|| value.to_vec());
-        let value = if celestia_proto::getsigners_schema::PROTOV2_TYPES
-            .binary_search(&type_url)
-            .is_ok()
-        {
+        let value = if is_generated {
             pulsar_last_wins(&desc, &value, 0).unwrap_or(value)
         } else {
             value

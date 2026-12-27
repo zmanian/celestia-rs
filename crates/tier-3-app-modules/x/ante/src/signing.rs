@@ -38,6 +38,8 @@ pub struct Descriptors {
     /// The fields (message, field) whose messages were registered later, so
     /// that they are encoded as `{}`.
     pub placeholders: &'static [(&'static str, &'static str)],
+    /// The type URLs that have protobuf-go types there, but not in Celestia.
+    pub generated: &'static [&'static str],
 }
 
 static OWN: OnceLock<Option<&'static Descriptors>> = OnceLock::new();

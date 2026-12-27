@@ -977,8 +977,12 @@ pub(crate) fn encode_unpacked(message: &mut Dyn) {
         for item in items {
             let Val::Msg(nested) = item else { continue };
             if let Some(cached) = nested.cached.take() {
-                let value = Val::Bytes(marshal(&cached, mode));
-                nested.fields.insert(2, value);
+                let value = marshal(&cached, mode);
+                if value.is_empty() {
+                    nested.fields.remove(&2);
+                } else {
+                    nested.fields.insert(2, Val::Bytes(value));
+                }
             } else {
                 encode_unpacked(nested);
             }
@@ -1239,10 +1243,6 @@ fn marshal_value(f: &FieldInfo, v: &Val, mode: Mode, oneof: bool, out: &mut Enc)
         }
         Val::Msg(m) => {
             let frame = out.open(f.number);
-            let mode = match mode {
-                Mode::Held => Mode::Unpacked,
-                mode => mode,
-            };
             marshal_into(m, mode, out);
             out.close(&frame);
         }
