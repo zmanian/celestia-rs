@@ -439,7 +439,7 @@ fn format_int(text: &[u8]) -> Result<Vec<u8>, String> {
         ));
     }
     for (i, digit) in digits.iter().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(b'\'');
         }
         out.push(*digit);
@@ -511,7 +511,7 @@ fn format_coin(amount: &str, denom: &str, metadata: Option<&Metadata>) -> Result
         units
             .filter(|unit| unit.denom == denom)
             .map(|unit| unit.exponent)
-            .last()
+            .next_back()
     };
     let (Some(own), Some(other)) = (exponent_of(denom), exponent_of(shown)) else {
         return Ok(with_denom(format_int(&bytes)?, denom));

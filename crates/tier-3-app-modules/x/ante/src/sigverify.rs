@@ -368,7 +368,9 @@ pub fn sig_verification(
                 pub_key: pk.to_any(),
             };
             signing::check_signing_tx_data(tx, ctx.is_sdk_v046())?;
-            if let Err(err) = signing::verify_signature(ctx, &pk, &sd, sig.data.as_ref(), tx)? {
+            let mut get_sign_bytes = |mode| signing::get_sign_bytes_in(ctx, mode, &sd, tx);
+            let data = sig.data.as_ref();
+            if let Err(err) = signing::verify_signature_with(&pk, data, &mut get_sign_bytes)? {
                 let msg = if only_legacy_amino_signers(sig.data.as_ref()) {
                     format!(
                         "signature verification failed; please verify account number ({acc_num}), sequence ({}) and chain-id ({chain_id})",

@@ -200,17 +200,23 @@ pub fn check_signing_tx_data(tx: &Tx, sdk_v046: bool) -> R<()> {
     Ok(())
 }
 
-/// `HandlerMap.GetSignBytes`.
-pub fn get_sign_bytes(
+/// `HandlerMap.GetSignBytes`, also for `SIGN_MODE_TEXTUAL` if the chain has
+/// it, whose bytes depend on the state.
+pub fn get_sign_bytes_in(
     ctx: &mut Context<'_>,
     mode: i32,
     sd: &SignerData,
     tx: &Tx,
 ) -> R<Result<Vec<u8>, String>> {
+    if mode == SIGN_MODE_TEXTUAL && own_descriptors().is_some_and(|own| own.textual) {
+        return crate::textual::sign_bytes(ctx, sd, tx);
+    }
+    get_sign_bytes(mode, sd, tx)
+}
+
+/// `HandlerMap.GetSignBytes`.
+pub fn get_sign_bytes(mode: i32, sd: &SignerData, tx: &Tx) -> R<Result<Vec<u8>, String>> {
     match mode {
-        SIGN_MODE_TEXTUAL if own_descriptors().is_some_and(|own| own.textual) => {
-            crate::textual::sign_bytes(ctx, sd, tx)
-        }
         SIGN_MODE_DIRECT => Ok(Ok(SignDoc {
             body_bytes: tx.body_bytes.clone(),
             auth_info_bytes: tx.auth_info_bytes.clone(),
@@ -287,19 +293,27 @@ fn api_sign_mode(m: i32) -> Result<i32, String> {
 /// `authsigning.VerifySignature`. The inner `Result` carries Go's returned
 /// error (always wrapped as `ErrUnauthorized` by the caller).
 pub fn verify_signature(
-    ctx: &mut Context<'_>,
     pk: &PubKey,
     sd: &SignerData,
     data: Option<&SigData>,
     tx: &Tx,
 ) -> R<Result<(), String>> {
+    verify_signature_with(pk, data, &mut |mode| get_sign_bytes(mode, sd, tx))
+}
+
+/// [`verify_signature`] with the sign bytes for each mode.
+pub(crate) fn verify_signature_with(
+    pk: &PubKey,
+    data: Option<&SigData>,
+    get_sign_bytes: &mut dyn FnMut(i32) -> R<Result<Vec<u8>, String>>,
+) -> R<Result<(), String>> {
+    let mut get_sign_bytes = |mode| match api_sign_mode(mode) {
+        Ok(mode) => get_sign_bytes(mode),
+        Err(e) => Ok(Err(e)),
+    };
     match data {
         Some(SigData::Single { mode, signature }) => {
-            let m = match api_sign_mode(*mode) {
-                Ok(m) => m,
-                Err(e) => return Ok(Err(e)),
-            };
-            let bytes = match get_sign_bytes(ctx, m, sd, tx)? {
+            let bytes = match get_sign_bytes(*mode)? {
                 Ok(b) => b,
                 Err(e) => return Ok(Err(e)),
             };
@@ -313,24 +327,10 @@ pub fn verify_signature(
             if !matches!(pk, PubKey::Multisig { .. }) {
                 return Ok(Err(format!("expected <nil>, got {}", pk.go_type())));
             }
-            verify_multisignature(ctx, pk, multi, sd, tx)
+            verify_multisig_with(pk, multi, &mut get_sign_bytes)
         }
         None => Ok(Err("unexpected SignatureData <nil>".into())),
     }
-}
-
-/// `LegacyAminoPubKey.VerifyMultisignature` over the tx sign bytes.
-fn verify_multisignature(
-    ctx: &mut Context<'_>,
-    pk: &PubKey,
-    data: &SigData,
-    sd: &SignerData,
-    tx: &Tx,
-) -> R<Result<(), String>> {
-    verify_multisig_with(pk, data, &mut |mode| match api_sign_mode(mode) {
-        Ok(m) => get_sign_bytes(ctx, m, sd, tx),
-        Err(e) => Ok(Err(e)),
-    })
 }
 
 /// `LegacyAminoPubKey.VerifyMultisignature` with Go's `getSignBytes`

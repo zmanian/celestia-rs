@@ -113,11 +113,11 @@ fn a_program_can_replace_the_registry() {
     txdecode::unpack_cosmos_tx_msgs(&[stub]).unwrap();
 
     // Go tells empty bytes from none. Handlers see that, but nothing stores it.
-    const EMPTY_PROOF: &[u8] = &[0x32, 0x00];
-    let has_empty_proof = |any: &Any| any.value.windows(2).any(|part| part == EMPTY_PROOF);
+    let empty_proof = [0x32, 0x00];
+    let has_empty_proof = |any: &Any| any.value.windows(2).any(|part| part == empty_proof);
     let ack = Any {
         type_url: MsgConnectionOpenAck::type_url(),
-        value: EMPTY_PROOF.to_vec(),
+        value: empty_proof.to_vec(),
     };
     let proposal = Any::pack(&MsgSubmitProposal {
         messages: vec![ack.clone()],
