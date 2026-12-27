@@ -43,6 +43,25 @@ fn max_metadata_len() -> usize {
     *METADATA_LIMIT.get_or_init(|| MAX_METADATA_LEN)
 }
 
+static KEEPS_ERROR_TEXTS: OnceLock<bool> = OnceLock::new();
+
+/// Sets whether proposals of this process that fail are stored with the whole
+/// text of the error, as in cosmos-sdk, at any app version. For programs that
+/// run another chain with this crate; call it at startup.
+///
+/// # Errors
+///
+/// Returns the value in force if it is already set, or already used, and
+/// different.
+pub fn set_keeps_error_texts(new: bool) -> std::result::Result<(), bool> {
+    let current = *KEEPS_ERROR_TEXTS.get_or_init(|| new);
+    if current == new { Ok(()) } else { Err(current) }
+}
+
+pub(crate) fn keeps_error_texts() -> bool {
+    *KEEPS_ERROR_TEXTS.get_or_init(|| false)
+}
+
 pub use sdk::router::MsgRouter;
 
 pub(crate) fn decode<M: Message + Default>(bz: &[u8]) -> Result<M> {

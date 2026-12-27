@@ -423,6 +423,10 @@ fn write_field(w: &mut String, cx: Cx, f: &FieldDescriptor, occs: &[&Occ<'_>]) -
                 return Some(());
             }
             let b = merged(occs)?;
+            // Go has a number for it, and leaves out zero.
+            if opts.stdduration && !opts.nullable && read_seconds_nanos(&b)? == (0, 0) {
+                return Some(());
+            }
             name(w, f);
             if opts.stdtime {
                 let (s, n) = if occs.is_empty() {
@@ -593,6 +597,26 @@ mod tests {
                 "from_address:\"a\" amount:<denom:\"utia\" amount:\"8\" > \
                  amount:<denom:\"x\\n\\303\\251\" amount:\"0\" > "
             )
+        );
+    }
+
+    /// A duration that is not nullable is a number in Go, which is left out
+    /// if it is zero. One that is nullable is not.
+    #[test]
+    fn zero_durations() {
+        let slashing = "/cosmos.slashing.v1beta1.MsgUpdateParams";
+        let zeros = "min_signed_per_window:\"0\" slash_fraction_double_sign:\"0\" slash_fraction_downtime:\"0\" ";
+        for params in [&[][..], &[0x1a, 0], &[0x1a, 2, 8, 0]] {
+            let mut msg = vec![0x12, u8::try_from(params.len()).unwrap()];
+            msg.extend_from_slice(params);
+            let text = compact_text(slashing, &msg, 12).unwrap();
+            assert_eq!(text, format!("params:<{zeros}> "));
+        }
+        let msg = [0x12, 4, 0x1a, 2, 0x10, 1];
+        let text = compact_text(slashing, &msg, 12).unwrap();
+        assert!(
+            text.contains("downtime_jail_duration:<nanos:1 > "),
+            "{text}"
         );
     }
 

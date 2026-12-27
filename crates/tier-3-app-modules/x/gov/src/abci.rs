@@ -168,7 +168,7 @@ pub fn end_block(ctx: &mut Context<'_>, router: &dyn MsgRouter) -> Result<()> {
                     ctx.discard(cp);
                     // celestia-app v12 `govMsgRouter`: only the codespace
                     // and code of the error (a panic is `ErrPanic`).
-                    if is_v12(ctx) {
+                    if is_v12(ctx) && !keeper::keeps_error_texts() {
                         e.log = format!(
                             "proposal message failed: codespace {}, code {}",
                             e.codespace, e.code
