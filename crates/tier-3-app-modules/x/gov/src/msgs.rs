@@ -105,6 +105,12 @@ pub fn submit_proposal(
             )));
         }
     }
+    // `GetMsgs`: Go holds no value for an `Any` with an empty type URL.
+    if msg.messages.iter().any(|m| m.type_url.is_empty()) {
+        return Err(undefined(
+            "any cached value is nil, sdk.MsgProposal messages must be correctly packed any values",
+        ));
+    }
     // `GetInitialDeposit()` is the decoded slice as is; `validateInitialDeposit`
     // checks it after reading the params.
     let params = crate::get_params(ctx)
