@@ -16,6 +16,7 @@ const ACCOUNTS: ModuleAccounts = ModuleAccounts {
     also_blocked: &["retired"],
 };
 
+/// The bank module uses the blocked addresses of the configured chain.
 #[test]
 fn a_chain_can_set_its_module_accounts() {
     x_auth::set_module_accounts(ACCOUNTS).unwrap();
