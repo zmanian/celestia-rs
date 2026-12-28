@@ -338,12 +338,6 @@ pub fn unescrow_token(
 // MsgTransfer
 // ---------------------------------------------------------------------------
 
-/// `UnboundedSpendLimit`: `2^256 - 1`.
-fn is_unbounded(a: &Amount) -> bool {
-    a.to_string()
-        == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
-}
-
 /// Applies the outgoing transfer after the chain's send checks and denomination
 /// resolution. The caller selects the action from its ibc-go version's trace.
 pub fn take_tokens(
@@ -398,7 +392,11 @@ pub fn send_transfer(
         full_denom_path = denom_path_from_hash(ctx, &token.denom)?;
     }
     let mut token = token.clone();
-    if is_unbounded(&token.amount) {
+    // Only the bank and packet see the resolved v8 amount. The
+    // message server still emits the sender's original spend limit.
+    if cosmos_sdk_ibc::IbcGo::V8.send_amount(&token.amount.to_string())
+        == ics20::SendAmount::TotalBalance
+    {
         token.amount = x_bank::get_balance(ctx, sender, &token.denom)?.amount;
     }
     let action = SendAction::from_v8_path(port, chan, &full_denom_path);
