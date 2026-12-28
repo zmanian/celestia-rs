@@ -617,8 +617,13 @@ impl ClientMessage {
 
     /// `ValidateBasic`.
     pub fn validate_basic(&self) -> Result<()> {
+        self.validate_basic_for(host::IbcGo::V8)
+    }
+
+    /// Apply the host release to identifiers embedded in a client message.
+    pub fn validate_basic_for(&self, ibc: host::IbcGo) -> Result<()> {
         match self {
-            Self::Tendermint(m) => tmc::validate_client_message(m),
+            Self::Tendermint(m) => tmc::validate_client_message_for(ibc, m),
             Self::Solomachine(m) => smc::validate_client_message(m),
         }
     }

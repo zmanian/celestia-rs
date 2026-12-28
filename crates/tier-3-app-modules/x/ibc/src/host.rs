@@ -2,21 +2,18 @@
 
 use sdk::SdkError;
 
+use ibc_types::host::Identifier;
 pub use ibc_types::host::{
-    KEY_CHANNEL_END_PREFIX, KEY_CHANNEL_PREFIX, KEY_CLIENT_STATE, KEY_CLIENT_STORE_PREFIX,
-    KEY_CONNECTION_PREFIX, KEY_CONSENSUS_STATE_PREFIX, KEY_NEXT_SEQ_ACK_PREFIX,
-    KEY_NEXT_SEQ_RECV_PREFIX, KEY_NEXT_SEQ_SEND_PREFIX, KEY_PACKET_ACK_PREFIX,
-    KEY_PACKET_COMMITMENT_PREFIX, KEY_PACKET_RECEIPT_PREFIX, KEY_PORT_PREFIX, KEY_SEQUENCE_PREFIX,
-    channel_capability_path, channel_key, client_connections_key, client_store_prefix,
-    connection_key, full_client_state_key, full_consensus_state_key, height_string,
-    next_sequence_ack_key, next_sequence_recv_key, next_sequence_send_key,
-    packet_acknowledgement_key, packet_commitment_key, packet_receipt_key, port_path,
+    DEFAULT_MAX_CHARACTER_LENGTH, DEFAULT_MAX_PORT_CHARACTER_LENGTH, IbcGo, KEY_CHANNEL_END_PREFIX,
+    KEY_CHANNEL_PREFIX, KEY_CLIENT_STATE, KEY_CLIENT_STORE_PREFIX, KEY_CONNECTION_PREFIX,
+    KEY_CONSENSUS_STATE_PREFIX, KEY_NEXT_SEQ_ACK_PREFIX, KEY_NEXT_SEQ_RECV_PREFIX,
+    KEY_NEXT_SEQ_SEND_PREFIX, KEY_PACKET_ACK_PREFIX, KEY_PACKET_COMMITMENT_PREFIX,
+    KEY_PACKET_RECEIPT_PREFIX, KEY_PORT_PREFIX, KEY_SEQUENCE_PREFIX, channel_capability_path,
+    channel_key, client_connections_key, client_store_prefix, connection_key,
+    full_client_state_key, full_consensus_state_key, height_string, next_sequence_ack_key,
+    next_sequence_recv_key, next_sequence_send_key, packet_acknowledgement_key,
+    packet_commitment_key, packet_receipt_key, port_path,
 };
-
-/// `DefaultMaxCharacterLength`.
-pub const DEFAULT_MAX_CHARACTER_LENGTH: usize = 64;
-/// `DefaultMaxPortCharacterLength`.
-pub const DEFAULT_MAX_PORT_CHARACTER_LENGTH: usize = 128;
 
 /// `ErrInvalidID` (`host` codespace, code 2).
 #[must_use]
@@ -27,33 +24,17 @@ pub fn err_invalid_id(log: &str) -> SdkError {
 /// `IsValidID`: `^[a-zA-Z0-9\.\_\+\-\#\[\]\<\>]+$`.
 #[must_use]
 pub fn is_valid_id(id: &str) -> bool {
-    !id.is_empty()
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b".+_-#[]<>".contains(&b))
+    ibc_types::host::is_valid_id(&gostr::to_go_bytes(id))
 }
 
-fn default_identifier_validator(id: &str, min: usize, max: usize) -> Result<(), SdkError> {
-    if id.trim().is_empty() {
-        return Err(err_invalid_id("identifier cannot be blank"));
-    }
-    if id.contains('/') {
-        return Err(err_invalid_id(&format!(
-            "identifier {id} cannot contain separator '/'"
-        )));
-    }
-    let len = gostr::go_len(id);
-    if len < min || len > max {
-        return Err(err_invalid_id(&format!(
-            "identifier {id} has invalid length: {len}, must be between {min}-{max} characters"
-        )));
-    }
-    if !is_valid_id(id) {
-        return Err(err_invalid_id(&format!(
-            "identifier {id} must contain only alphanumeric or the following characters: '.', '_', '+', '-', '#', '[', ']', '<', '>'"
-        )));
-    }
-    Ok(())
+fn validate_identifier(ibc: IbcGo, kind: Identifier, id: &str) -> Result<(), SdkError> {
+    ibc.validate_identifier(kind, &gostr::to_go_bytes(id))
+        .map_err(|e| err_invalid_id(&e.log(id)))
+}
+
+/// Host check with the executing ibc-go release's client ID minimum.
+pub fn client_identifier_validator_for(ibc: IbcGo, id: &str) -> Result<(), SdkError> {
+    validate_identifier(ibc, Identifier::Client, id)
 }
 
 /// ibc-go v8 `IsClientIDFormat` (`modules/core/02-client/types/keys.go`):
@@ -77,22 +58,22 @@ pub fn is_client_id_format(id: &str) -> bool {
 
 /// `ClientIdentifierValidator` (9–64 characters).
 pub fn client_identifier_validator(id: &str) -> Result<(), SdkError> {
-    default_identifier_validator(id, 9, DEFAULT_MAX_CHARACTER_LENGTH)
+    client_identifier_validator_for(IbcGo::V8, id)
 }
 
 /// `ConnectionIdentifierValidator` (10–64 characters).
 pub fn connection_identifier_validator(id: &str) -> Result<(), SdkError> {
-    default_identifier_validator(id, 10, DEFAULT_MAX_CHARACTER_LENGTH)
+    validate_identifier(IbcGo::V8, Identifier::Connection, id)
 }
 
 /// `ChannelIdentifierValidator` (8–64 characters).
 pub fn channel_identifier_validator(id: &str) -> Result<(), SdkError> {
-    default_identifier_validator(id, 8, DEFAULT_MAX_CHARACTER_LENGTH)
+    validate_identifier(IbcGo::V8, Identifier::Channel, id)
 }
 
 /// `PortIdentifierValidator` (2–128 characters).
 pub fn port_identifier_validator(id: &str) -> Result<(), SdkError> {
-    default_identifier_validator(id, 2, DEFAULT_MAX_PORT_CHARACTER_LENGTH)
+    validate_identifier(IbcGo::V8, Identifier::Port, id)
 }
 
 #[cfg(test)]
@@ -100,6 +81,7 @@ mod tests {
     use super::*;
     use celestia_proto::ibc::core::client::v1::Height;
 
+    // The keys used in state proofs keep the ICS-24 path and height encoding.
     #[test]
     fn paths() {
         let h = Height {
@@ -133,6 +115,35 @@ mod tests {
         assert_eq!(port_path("icahost"), "ports/icahost");
     }
 
+    // The selected minimum applies to Go bytes and preserves the supplied identifier.
+    #[test]
+    fn validates_the_original_client_id_for_the_selected_host() {
+        let id = "ab-1";
+        assert!(client_identifier_validator_for(IbcGo::V10, id).is_ok());
+        let error = client_identifier_validator(id).unwrap_err();
+        assert_eq!(error.codespace, "host");
+        assert_eq!(error.code, 2);
+        assert_eq!(
+            error.log,
+            "identifier ab-1 has invalid length: 4, must be between 9-64 characters: invalid identifier"
+        );
+        let bad = "a.....!";
+        let error = client_identifier_validator_for(IbcGo::V10, bad).unwrap_err();
+        assert!(
+            error
+                .log
+                .starts_with("identifier a.....! must contain only")
+        );
+        let invalid = gostr::from_go_bytes(b"ab\xff");
+        let error = client_identifier_validator_for(IbcGo::V10, &invalid).unwrap_err();
+        assert!(
+            error
+                .log
+                .contains("invalid length: 3, must be between 4-64")
+        );
+    }
+
+    // Port and channel checks retain the host error for blank and malformed names.
     #[test]
     fn identifiers() {
         assert!(port_identifier_validator("transfer").is_ok());

@@ -291,11 +291,16 @@ pub fn is_valid_connection_id(id: &str) -> bool {
 
 /// `Counterparty.ValidateBasic`.
 pub fn validate_counterparty(c: &Counterparty) -> Result<()> {
+    validate_counterparty_for(host::IbcGo::V8, c)
+}
+
+/// Check the original counterparty client ID against the selected host rules.
+pub fn validate_counterparty_for(ibc: host::IbcGo, c: &Counterparty) -> Result<()> {
     if !c.connection_id.is_empty() {
         host::connection_identifier_validator(&c.connection_id)
             .map_err(|e| e.wrap("invalid counterparty connection ID"))?;
     }
-    host::client_identifier_validator(&c.client_id)
+    host::client_identifier_validator_for(ibc, &c.client_id)
         .map_err(|e| e.wrap("invalid counterparty client ID"))?;
     if c.prefix.as_ref().is_none_or(|p| p.key_prefix.is_empty()) {
         return Err(cerr::invalid_counterparty(
