@@ -7,6 +7,8 @@
 
 use std::sync::OnceLock;
 
+use cosmos_sdk_types::address::bech32::{self, Codec, Error};
+
 use crate::error::{SdkError, sdk};
 
 /// Account address prefix.
@@ -63,33 +65,24 @@ pub fn undefined(log: impl Into<String>) -> SdkError {
     SdkError::new("undefined", 1, log)
 }
 
+fn address_error(error: Error) -> SdkError {
+    match error {
+        Error::Undefined(text) => undefined(text),
+        Error::Logic(text) => sdk::logic(text),
+        Error::Empty | Error::TooLong(_) => sdk::unknown_address(error.detail()),
+    }
+}
+
 /// Go `sdk.VerifyAddressFormat` with the default (no-op) verifier.
 pub fn verify_address_format(bz: &[u8]) -> Result<(), SdkError> {
-    if bz.is_empty() {
-        return Err(sdk::unknown_address("addresses cannot be empty"));
-    }
-    if bz.len() > 255 {
-        return Err(sdk::unknown_address(format!(
-            "address max length is 255, got {}",
-            bz.len()
-        )));
-    }
-    Ok(())
+    bech32::verify_address_format(bz).map_err(address_error)
 }
 
 /// Go `sdk.GetFromBech32` + `VerifyAddressFormat` for `prefix`.
 pub fn from_bech32(s: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
-    if s.trim().is_empty() {
-        return Err(undefined("empty address string is not allowed"));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(s).map_err(undefined)?;
-    if hrp != prefix {
-        return Err(undefined(format!(
-            "invalid Bech32 prefix; expected {prefix}, got {hrp}"
-        )));
-    }
-    verify_address_format(&bz)?;
-    Ok(bz)
+    Codec::Sdk(prefix)
+        .decode(&gostr::to_go_bytes(s))
+        .map_err(address_error)
 }
 
 /// The account `address.Codec` (`x/auth/codec` `bech32Codec.StringToBytes`):
@@ -104,17 +97,9 @@ pub fn val_codec_to_bytes(s: &str) -> Result<Vec<u8>, SdkError> {
 }
 
 fn codec_to_bytes(s: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
-    if s.trim().is_empty() {
-        return Err(undefined("empty address string is not allowed"));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(s).map_err(undefined)?;
-    if hrp != prefix {
-        return Err(sdk::logic(format!(
-            "hrp does not match bech32 prefix: expected '{prefix}' got '{hrp}'"
-        )));
-    }
-    verify_address_format(&bz)?;
-    Ok(bz)
+    Codec::Auth(prefix)
+        .decode(&gostr::to_go_bytes(s))
+        .map_err(address_error)
 }
 
 /// Go `sdk.AccAddressFromBech32` with its error's text (`err.Error()`):
@@ -143,33 +128,16 @@ pub fn acc_from_bech32_go_v(s: &str) -> Result<Vec<u8>, String> {
 /// `types/address.go` (the same in celestia-app v10.4.0's and v9.0.8's
 /// cosmos-sdk).
 fn acc_from_bech32_frames(s: &str) -> Result<Vec<u8>, (String, Option<u32>)> {
-    if s.trim().is_empty() {
-        return Err(("empty address string is not allowed".into(), None));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(s).map_err(|e| (e, None))?;
-    let prefix = prefixes().acc;
-    if hrp != prefix {
-        return Err((
-            format!("invalid Bech32 prefix; expected {prefix}, got {hrp}"),
-            None,
-        ));
-    }
-    if bz.is_empty() {
-        return Err((
-            "addresses cannot be empty: unknown address".into(),
-            Some(173),
-        ));
-    }
-    if bz.len() > 255 {
-        return Err((
-            format!(
-                "address max length is 255, got {}: unknown address",
-                bz.len()
-            ),
-            Some(177),
-        ));
-    }
-    Ok(bz)
+    Codec::Sdk(prefixes().acc)
+        .decode(&gostr::to_go_bytes(s))
+        .map_err(|error| {
+            let line = match error {
+                Error::Empty => Some(173),
+                Error::TooLong(_) => Some(177),
+                Error::Logic(_) | Error::Undefined(_) => None,
+            };
+            (error.to_string(), line)
+        })
 }
 
 /// The account `address.Codec` with its error's text (`err.Error()`, as
