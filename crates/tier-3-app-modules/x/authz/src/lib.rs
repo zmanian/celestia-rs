@@ -39,7 +39,7 @@ pub const GRANT_PREFIX: u8 = grants::AUTHORIZATION;
 /// Grant queue prefix.
 pub const GRANT_QUEUE_PREFIX: u8 = Expiry::Authz.prefix();
 /// Gas per grant-queue iteration (`gasCostPerIteration`).
-pub const QUEUE_GAS_PER_ITERATION: u64 = 20;
+pub const QUEUE_GAS_PER_ITERATION: u64 = grants::QUEUE_GAS_PER_ITERATION;
 
 /// `x/authz` errors (codespace `authz`).
 pub mod errors {
@@ -183,24 +183,14 @@ fn remove_from_grant_queue(
         return Err(errors::no_grant_key_found()
             .wrap("can't remove grant from the expire queue, grant key not found"));
     };
-    let item: GrantQueueItem = decode(&bz)?;
+    let mut item: GrantQueueItem = decode(&bz)?;
     let (_, _, msg_type) = parse_grant_key(grant_key);
-    let mut urls = item.msg_type_urls;
-    for i in 0..urls.len() {
+    if grants::remove_from_queue(&mut item.msg_type_urls, &msg_type, |cost| {
         ctx.gas
-            .consume(QUEUE_GAS_PER_ITERATION, "grant queue")
-            .map_err(|_| sdkerr::out_of_gas(""))?;
-        if urls[i] == msg_type {
-            let last = urls.len() - 1;
-            urls.swap(i, last);
-            urls.truncate(last);
-            let v = GrantQueueItem {
-                msg_type_urls: urls,
-            }
-            .encode_to_vec();
-            ctx.set(STORE_KEY, key, v)?;
-            break;
-        }
+            .consume(cost, "grant queue")
+            .map_err(|_| sdkerr::out_of_gas(""))
+    })? {
+        ctx.set(STORE_KEY, key, item.encode_to_vec())?;
     }
     Ok(())
 }
