@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
-use cosmos_sdk_store::staking::UnbondingId;
+use cosmos_sdk_store::staking::{UnbondingId, ValidatorQueueKey};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::{Context, Result};
@@ -325,11 +325,9 @@ pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
     let mut it = ctx.iterator(STORE_KEY, Some(&[keys::VALIDATOR_QUEUE]), Some(&end))?;
     let block_time_bytes = sdk::time::format_time_bytes(&block_time);
     while let Some((k, val)) = it.next(ctx)? {
-        let (key_time, key_height) = keys::parse_validator_queue(&k)
+        let entry = ValidatorQueueKey::parse(&k)
             .ok_or_else(|| sdk::error::internal("failed to parse unbonding key"))?;
-        // FormatTimeBytes is order preserving, so byte comparison equals
-        // `keyTime.Before(blockTime) || keyTime.Equal(blockTime)`.
-        if !(key_height <= block_height && key_time <= block_time_bytes) {
+        if !entry.is_mature(&block_time_bytes, block_height) {
             continue;
         }
         let addrs =
@@ -348,7 +346,7 @@ pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
                 ));
             }
             if v.unbonding_on_hold_ref_count == 0 {
-                for id in v.unbonding_ids.clone() {
+                for &id in &v.unbonding_ids {
                     store::delete_unbonding_index(ctx, id)?;
                 }
                 // UnbondingToUnbonded -> completeUnbondingValidator
