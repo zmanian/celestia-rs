@@ -57,22 +57,25 @@ fn all_positive(c: &Coins) -> bool {
 
 /// `IsSendEnabledCoins`.
 pub fn is_send_enabled_coins(ctx: &mut Context<'_>, coins: &Coins) -> Result<()> {
-    if coins.is_empty() {
-        return Ok(());
-    }
-    let default = get_params(ctx)?.default_send_enabled;
-    for c in coins {
-        let key = sdk::codec::key(&[&[0x04], &gostr::to_go_bytes(&c.denom)]);
-        let enabled = if ctx.has(STORE_KEY, &key)? {
-            // BoolValue proto: empty = false.
-            ctx.get(STORE_KEY, &key)?
-                .is_some_and(|v| v.last() == Some(&1))
-        } else {
-            default
-        };
-        if !enabled {
-            return Err(errors::send_disabled(&c.denom));
-        }
+    let disabled = cosmos_sdk_coins::bank::first_disabled(
+        ctx,
+        coins.iter().map(|c| c.denom.as_str()),
+        |ctx| get_params(ctx).map(|p| p.default_send_enabled),
+        |ctx, denom| {
+            let key = crate::denom_key(crate::SEND_ENABLED, denom);
+            // Go charges Has even on a miss. Get is only metered for a
+            // present entry, including the empty encoding of false.
+            if !ctx.has(STORE_KEY, &key)? {
+                return Ok(None);
+            }
+            let enabled = ctx
+                .get(STORE_KEY, &key)?
+                .is_some_and(|v| v.last() == Some(&1));
+            Ok(Some(enabled))
+        },
+    )?;
+    if let Some(denom) = disabled {
+        return Err(errors::send_disabled(denom));
     }
     Ok(())
 }
@@ -299,10 +302,7 @@ pub fn handle_set_send_enabled(
         crate::set_send_enabled(ctx, &se.denom, se.enabled)?;
     }
     for denom in &msg.use_default_for {
-        ctx.delete(
-            STORE_KEY,
-            &sdk::codec::key(&[&[0x04], &gostr::to_go_bytes(denom)]),
-        )?;
+        ctx.delete(STORE_KEY, &crate::denom_key(crate::SEND_ENABLED, denom))?;
     }
     Ok(celestia_proto::cosmos::bank::v1beta1::MsgSetSendEnabledResponse {})
 }
