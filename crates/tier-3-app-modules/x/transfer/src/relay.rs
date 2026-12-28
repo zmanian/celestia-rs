@@ -197,71 +197,35 @@ impl PacketData {
 // Denom traces (`types/trace.go`, `types/coin.go`)
 // ---------------------------------------------------------------------------
 
-/// `extractPathAndBaseFromFullDenom`.
-fn extract_path_and_base(items: &[&str]) -> (String, String) {
-    let mut path = Vec::new();
-    let mut base: &[&str] = &[];
-    let len = items.len();
-    let mut i = 0;
-    while i < len {
-        if i < len - 1 && len > 2 && x_ibc::channel::is_valid_channel_id(items[i + 1]) {
-            path.push(items[i]);
-            path.push(items[i + 1]);
-        } else {
-            base = &items[i..];
-            break;
-        }
-        i += 2;
-    }
-    (path.join("/"), base.join("/"))
-}
+use ibc_types::transfer::split_denom;
+pub use ibc_types::transfer::{receiver_chain_is_source, sender_chain_is_source};
 
-/// `ParseDenomTrace`.
+/// Parse a denomination trace into the application's protobuf representation.
 #[must_use]
 pub fn parse_denom_trace(raw: &str) -> DenomTrace {
-    let split: Vec<&str> = raw.split('/').collect();
-    if split[0] == raw {
-        return DenomTrace {
-            path: String::new(),
-            base_denom: raw.to_owned(),
-        };
+    let trace = split_denom(raw);
+    DenomTrace {
+        path: trace.path.to_owned(),
+        base_denom: trace.base.to_owned(),
     }
-    let (path, base_denom) = extract_path_and_base(&split);
-    DenomTrace { path, base_denom }
 }
 
-fn validate_trace_identifiers(ids: &[&str]) -> Result<()> {
-    if ids.is_empty() || !ids.len().is_multiple_of(2) {
-        return Err(x_ibc::errors::unregistered(format!(
-            "trace info must come in pairs of port and channel identifiers '{{portID}}/{{channelID}}', got the identifiers: {ids:?}"
-        )));
-    }
-    for i in (0..ids.len()).step_by(2) {
-        x_ibc::host::port_identifier_validator(ids[i])
-            .map_err(|e| e.wrap(format!("invalid port ID at position {i}")))?;
-        x_ibc::host::channel_identifier_validator(ids[i + 1])
-            .map_err(|e| e.wrap(format!("invalid channel ID at position {i}")))?;
-    }
-    Ok(())
-}
-
-/// `ValidatePrefixedDenom`.
+/// Check the final component before splitting. The Go parser can consume
+/// the final component as a channel when a trace has more than one hop.
 pub fn validate_prefixed_denom(denom: &str) -> Result<()> {
-    let split: Vec<&str> = denom.split('/').collect();
-    if split[0] == denom && !denom.trim().is_empty() {
-        return Ok(());
-    }
-    if split.last().is_none_or(|s| s.trim().is_empty()) {
+    if denom.rsplit('/').next().is_none_or(|s| s.trim().is_empty()) {
         return Err(errors::invalid_denom_for_transfer(
             "base denomination cannot be blank",
         ));
     }
-    let (path, _) = extract_path_and_base(&split);
-    if path.is_empty() {
-        return Ok(());
+    for (hop, (port, channel)) in split_denom(denom).hops().enumerate() {
+        let i = hop * 2;
+        x_ibc::host::port_identifier_validator(port)
+            .map_err(|e| e.wrap(format!("invalid port ID at position {i}")))?;
+        x_ibc::host::channel_identifier_validator(channel)
+            .map_err(|e| e.wrap(format!("invalid channel ID at position {i}")))?;
     }
-    let ids: Vec<&str> = path.split('/').collect();
-    validate_trace_identifiers(&ids)
+    Ok(())
 }
 
 /// `ParseHexHash`: hex, empty or 32 bytes (`ValidateHash`).
@@ -321,18 +285,6 @@ pub fn validate_ibc_denom(denom: &str) -> Result<()> {
         })?;
     }
     Ok(())
-}
-
-/// `ReceiverChainIsSource`.
-#[must_use]
-pub fn receiver_chain_is_source(port: &str, chan: &str, denom: &str) -> bool {
-    denom.starts_with(&format!("{port}/{chan}/"))
-}
-
-/// `SenderChainIsSource`.
-#[must_use]
-pub fn sender_chain_is_source(port: &str, chan: &str, denom: &str) -> bool {
-    !receiver_chain_is_source(port, chan, denom)
 }
 
 /// `sdk.NewCoin`: Go panics with `Coin.Validate`'s error on an invalid

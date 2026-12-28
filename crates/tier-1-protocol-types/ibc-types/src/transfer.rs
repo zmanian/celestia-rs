@@ -3,9 +3,16 @@
 use celestia_proto::ibc::applications::transfer::v1::DenomTrace;
 
 pub use cosmos_sdk_ibc::transfer::{
-    DENOM_PREFIX, DENOM_TRACE_KEY, KEY_TOTAL_ESCROW_PREFIX, PARAMS_KEY, PORT_ID, PORT_KEY, VERSION,
-    escrow_address, total_escrow_for_denom_key,
+    DENOM_PREFIX, DENOM_TRACE_KEY, KEY_TOTAL_ESCROW_PREFIX, PARAMS_KEY, PORT_ID, PORT_KEY, Trace,
+    VERSION, escrow_address, is_valid_channel_id, receiver_chain_is_source, sender_chain_is_source,
+    total_escrow_for_denom_key,
 };
+
+/// Celestia's ibc-go v8 treats client IDs as part of the base denomination.
+#[must_use]
+pub fn split_denom(raw: &str) -> Trace<'_> {
+    cosmos_sdk_ibc::IbcGo::V8.parse_denom(raw)
+}
 
 /// Complete trace path, including any slashes in the base denom.
 #[must_use]
