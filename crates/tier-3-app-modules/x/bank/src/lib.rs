@@ -12,7 +12,7 @@ pub mod msgs;
 pub mod vesting_msgs;
 
 use celestia_proto::cosmos::bank::v1beta1::{GenesisState, Metadata, Params};
-use cosmos_sdk_store::bank::{self, BALANCES, DENOM_METADATA, SUPPLY, Write};
+use cosmos_sdk_store::bank::{self, BALANCES, DENOM_METADATA, PARAMS, SEND_ENABLED, SUPPLY, Write};
 use prost::Message;
 use sdk::coins::{Amount, Coin, Coins, math_err};
 use sdk::error::sdk as errs;
@@ -26,9 +26,6 @@ pub const STORE_KEY: &str = "bank";
 pub const MODULE_NAME: &str = "bank";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 4;
-
-const SEND_ENABLED: u8 = 0x04;
-const PARAMS: &[u8] = &[0x05];
 
 /// Store key for the balance of an address in a denomination.
 #[must_use]
@@ -111,13 +108,8 @@ pub fn set_params(ctx: &mut Context<'_>, mut p: Params) -> Result<()> {
 
 /// `SetSendEnabled` (`BoolValue` proto).
 pub fn set_send_enabled(ctx: &mut Context<'_>, denom: &str, enabled: bool) -> Result<()> {
-    let v = pbjson_bool(enabled);
+    let v = bank::send_enabled_value(enabled).to_vec();
     ctx.set(STORE_KEY, denom_key(SEND_ENABLED, denom), v)
-}
-
-fn pbjson_bool(b: bool) -> Vec<u8> {
-    // google.protobuf.BoolValue { value: b }
-    if b { vec![0x08, 0x01] } else { Vec::new() }
 }
 
 /// `GetBalance`.
@@ -771,7 +763,7 @@ pub fn export_genesis(ctx: &mut Context<'_>) -> Result<GenesisState> {
     while let Some((k, v)) = it.next(ctx)? {
         send_enabled.push(SendEnabled {
             denom: gostr::from_go_bytes(&k[1..]).into_owned(),
-            enabled: v == pbjson_bool(true),
+            enabled: v == bank::send_enabled_value(true),
         });
     }
     Ok(GenesisState {
@@ -980,3 +972,6 @@ mod tests {
         assert_eq!(&balance_key(&addr, "utia")[..2], &[0x02, 20]);
     }
 }
+
+#[cfg(test)]
+mod send_settings;
