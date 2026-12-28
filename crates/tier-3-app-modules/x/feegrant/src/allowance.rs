@@ -13,8 +13,8 @@ use sdk::{Context, Result};
 
 use crate::errors;
 
-/// Gas per allowed-message check (`gasCostPerIteration`).
-pub const MSG_CHECK_GAS: u64 = 10;
+pub use cosmos_sdk_coins::feegrant::MSG_CHECK_GAS;
+use cosmos_sdk_coins::feegrant::{all_message_types_allowed, period_denoms_covered};
 
 /// A decoded fee allowance.
 #[derive(Debug, Clone, PartialEq)]
@@ -177,7 +177,9 @@ impl Allowance {
         match self {
             Self::Basic(a) => basic_validate(a),
             Self::Periodic(a) => {
-                Self::Basic(a.basic.clone().unwrap_or_default()).validate_basic()?;
+                if let Some(basic) = &a.basic {
+                    basic_validate(basic)?;
+                }
                 if !raw_valid(&a.period_spend_limit)? {
                     return Err(sdkerr::invalid_coins(format!(
                         "spend amount is invalid: {}",
@@ -193,20 +195,18 @@ impl Allowance {
                         sdk::coins::raw_coins_string(&a.period_can_spend)
                     )));
                 }
-                let psl = coins(&a.period_spend_limit)?;
-                let basic = a.basic.clone().unwrap_or_default();
-                if !basic.spend_limit.is_empty() {
-                    let bsl = coins(&basic.spend_limit)?;
-                    // Both limits have strictly increasing denoms and positive
-                    // amounts. Consume each basic coin at most once.
-                    let mut remaining = bsl.iter();
-                    let subset = psl.0.len() <= bsl.0.len()
-                        && psl.iter().all(|c| remaining.any(|b| b.denom == c.denom));
-                    if !subset {
-                        return Err(sdkerr::invalid_coins(
-                            "period spend limit has different currency than basic spend limit",
-                        ));
-                    }
+                // Raw validation already checked every amount, including nil,
+                // and enforced strictly increasing denominations.
+                let basic = a
+                    .basic
+                    .as_ref()
+                    .filter(|basic| !basic.spend_limit.is_empty())
+                    .map(|basic| basic.spend_limit.iter().map(|coin| coin.denom.as_str()));
+                let period = a.period_spend_limit.iter().map(|coin| coin.denom.as_str());
+                if !period_denoms_covered(basic, period) {
+                    return Err(sdkerr::invalid_coins(
+                        "period spend limit has different currency than basic spend limit",
+                    ));
                 }
                 if a.period
                     .as_ref()
@@ -295,21 +295,22 @@ impl Allowance {
                 Ok(left.is_empty())
             }
             Self::AllowedMsg(inner, allowed) => {
-                let mut types = std::collections::HashSet::new();
-                for name in allowed.iter() {
-                    // Go charges every entry, including duplicates.
-                    consume(ctx).map_err(err)?;
-                    types.insert(name.as_str());
-                }
-                for m in msgs {
-                    consume(ctx).map_err(err)?;
-                    if !types.contains(m.type_url.as_str()) {
-                        return Err((
-                            false,
-                            errors::message_not_allowed()
-                                .wrap("message does not exist in allowed messages"),
-                        ));
-                    }
+                let permitted = all_message_types_allowed(
+                    allowed.iter().map(String::as_str),
+                    msgs.iter().map(|message| message.type_url.as_str()),
+                    |gas, label| {
+                        ctx.gas
+                            .consume(gas, label)
+                            .map_err(|_| sdkerr::out_of_gas(""))
+                    },
+                )
+                .map_err(err)?;
+                if !permitted {
+                    return Err((
+                        false,
+                        errors::message_not_allowed()
+                            .wrap("message does not exist in allowed messages"),
+                    ));
                 }
                 let mut copy = (**inner).clone();
                 let r = copy.accept_inner(ctx, fee, msgs);
@@ -320,12 +321,6 @@ impl Allowance {
             }
         }
     }
-}
-
-fn consume(ctx: &mut Context<'_>) -> Result<()> {
-    ctx.gas
-        .consume(MSG_CHECK_GAS, "check msg")
-        .map_err(|_| sdkerr::out_of_gas(""))
 }
 
 /// `PeriodicAllowance.tryResetPeriod`.
