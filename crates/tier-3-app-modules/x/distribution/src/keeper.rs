@@ -367,7 +367,7 @@ fn pay_delegation(
             let acc = x_auth::get_account(ctx, del)?;
             if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
                 let now = ctx.header.time;
-                x_auth::vesting::update_schedule(&mut acc, &now, &total)?;
+                x_auth::vesting::update_schedule_for(ctx.sdk_version(), &mut acc, &now, &total)?;
                 x_auth::set_account(ctx, &acc)?;
                 x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &total)?;
             } else {
@@ -399,7 +399,7 @@ pub fn withdraw_delegation_rewards_for(
         let acc = x_auth::get_account(ctx, del)?;
         if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
             let now = ctx.header.time;
-            x_auth::vesting::update_schedule(&mut acc, &now, &rewards)?;
+            x_auth::vesting::update_schedule_for(ctx.sdk_version(), &mut acc, &now, &rewards)?;
             x_auth::set_account(ctx, &acc)?;
             x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &rewards)?;
         } else {
