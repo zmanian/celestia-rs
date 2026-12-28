@@ -161,7 +161,7 @@ pub fn denom_for_this_chain(
     cp_channel: &str,
     denom: &str,
 ) -> String {
-    cosmos_sdk_ibc::IbcGo::V8
+    x_ibc::host::DEFAULT_HOST
         .receive_denom((cp_port, cp_channel), (port, channel), denom)
         .bank_denom()
 }

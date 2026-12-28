@@ -53,7 +53,7 @@ impl Acknowledgement {
     /// An application-defined error in Celestia's ibc-go v8 format.
     #[must_use]
     pub fn error_string(s: &str) -> Self {
-        Self::error_string_for(IbcGo::V8, s)
+        Self::error_string_for(crate::host::DEFAULT_HOST, s)
     }
 
     /// Serialize application errors with the active IBC release's JSON rules.

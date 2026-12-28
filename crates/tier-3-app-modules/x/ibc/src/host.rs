@@ -27,6 +27,15 @@ pub fn is_valid_id(id: &str) -> bool {
     ibc_types::host::is_valid_id(&gostr::to_go_bytes(id))
 }
 
+/// The default keeper serves Celestia's modern binaries. The legacy
+/// driver and callers passing an explicit host keep their own rules.
+pub const DEFAULT_HOST: IbcGo = IbcGo::for_release(
+    sdk::version::Release::executing(sdk::version::CURRENT_APP_VERSION)
+        .modules()
+        .ibc,
+)
+.expect("the current Celestia binary requires a modern IBC host");
+
 fn validate_identifier(ibc: IbcGo, kind: Identifier, id: &str) -> Result<(), SdkError> {
     ibc.validate_identifier(kind, &gostr::to_go_bytes(id))
         .map_err(|e| err_invalid_id(&e.log(id)))
@@ -58,27 +67,40 @@ pub fn is_client_id_format(id: &str) -> bool {
 
 /// `ClientIdentifierValidator` (9–64 characters).
 pub fn client_identifier_validator(id: &str) -> Result<(), SdkError> {
-    client_identifier_validator_for(IbcGo::V8, id)
+    client_identifier_validator_for(DEFAULT_HOST, id)
 }
 
 /// `ConnectionIdentifierValidator` (10–64 characters).
 pub fn connection_identifier_validator(id: &str) -> Result<(), SdkError> {
-    validate_identifier(IbcGo::V8, Identifier::Connection, id)
+    validate_identifier(DEFAULT_HOST, Identifier::Connection, id)
 }
 
 /// `ChannelIdentifierValidator` (8–64 characters).
 pub fn channel_identifier_validator(id: &str) -> Result<(), SdkError> {
-    validate_identifier(IbcGo::V8, Identifier::Channel, id)
+    validate_identifier(DEFAULT_HOST, Identifier::Channel, id)
 }
 
 /// `PortIdentifierValidator` (2–128 characters).
 pub fn port_identifier_validator(id: &str) -> Result<(), SdkError> {
-    validate_identifier(IbcGo::V8, Identifier::Port, id)
+    validate_identifier(DEFAULT_HOST, Identifier::Port, id)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // All supported modern drivers use this default. A release with
+    // different rules must select a host explicitly at dispatch.
+    #[test]
+    fn shared_host_covers_the_modern_execution_drivers() {
+        for version in 2..=12 {
+            let modules = sdk::version::Release::executing(version).modules();
+            assert_eq!(IbcGo::for_release(modules.ibc), Some(DEFAULT_HOST));
+        }
+        let legacy = sdk::version::Release::executing(1).modules();
+        assert_eq!(IbcGo::for_release(legacy.ibc), None);
+    }
+
     use celestia_proto::ibc::core::client::v1::Height;
 
     // The keys used in state proofs keep the ICS-24 path and height encoding.

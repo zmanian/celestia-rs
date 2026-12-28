@@ -100,7 +100,7 @@ pub fn parse_trace_hash(
 /// Key in the active ibc-go v8 trace index.
 #[must_use]
 pub fn trace_key(hash: &[u8]) -> Vec<u8> {
-    cosmos_sdk_ibc::IbcGo::V8.denom_key(hash)
+    x_ibc::host::DEFAULT_HOST.denom_key(hash)
 }
 
 /// `SetDenomTrace`.

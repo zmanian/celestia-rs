@@ -101,7 +101,7 @@ fn non_empty_proof(p: &[u8], log: &str) -> Result<()> {
 /// `ValidateBasic` of IBC core messages (`None` for other messages).
 #[must_use]
 pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
-    validate_basic_for(host::IbcGo::V8, msg)
+    validate_basic_for(host::DEFAULT_HOST, msg)
 }
 
 /// Check an IBC message using the selected host's identifier rules.

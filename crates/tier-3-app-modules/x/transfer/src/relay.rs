@@ -137,7 +137,7 @@ impl PacketData {
     /// (`mustProtoMarshalJSON` sets `EmitDefaults: false`).
     #[must_use]
     pub fn get_bytes(&self) -> Vec<u8> {
-        cosmos_sdk_ibc::IbcGo::V8.packet_bytes(&cosmos_sdk_ibc::transfer::PacketData {
+        x_ibc::host::DEFAULT_HOST.packet_bytes(&cosmos_sdk_ibc::transfer::PacketData {
             denom: &gostr::to_go_bytes(&self.denom),
             amount: &gostr::to_go_bytes(&self.amount),
             sender: &gostr::to_go_bytes(&self.sender),
@@ -394,7 +394,7 @@ pub fn send_transfer(
     let mut token = token.clone();
     // Only the bank and packet see the resolved v8 amount. The
     // message server still emits the sender's original spend limit.
-    if cosmos_sdk_ibc::IbcGo::V8.send_amount(&token.amount.to_string())
+    if x_ibc::host::DEFAULT_HOST.send_amount(&token.amount.to_string())
         == ics20::SendAmount::TotalBalance
     {
         token.amount = x_bank::get_balance(ctx, sender, &token.denom)?.amount;
@@ -578,7 +578,7 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
     let amount = Amount::parse(&data.amount).map_err(|_| {
         errors::invalid_amount(&format!("unable to parse transfer amount: {}", data.amount))
     })?;
-    let local = cosmos_sdk_ibc::IbcGo::V8.receive_denom(
+    let local = x_ibc::host::DEFAULT_HOST.receive_denom(
         (&p.source_port, &p.source_channel),
         (&p.destination_port, &p.destination_channel),
         &data.denom,
@@ -638,7 +638,7 @@ fn upper_hex(b: &[u8]) -> String {
 /// `refundPacketToken`.
 pub fn refund_packet_token(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> Result<()> {
     let local =
-        cosmos_sdk_ibc::IbcGo::V8.refund_denom((&p.source_port, &p.source_channel), &data.denom);
+        x_ibc::host::DEFAULT_HOST.refund_denom((&p.source_port, &p.source_channel), &data.denom);
     let amount = Amount::parse(&data.amount).map_err(|_| {
         errors::invalid_amount(&format!(
             "unable to parse transfer amount ({}) into math.Int",

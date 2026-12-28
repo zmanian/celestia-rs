@@ -12,6 +12,7 @@ use celestia_proto::ibc::core::commitment::v1::{MerklePath, MerkleRoot};
 use celestia_proto::ibc::lightclients::tendermint::v1::{
     ClientState, ConsensusState, Fraction, Header, Misbehaviour,
 };
+use cosmos_sdk_ibc::tendermint::{self as history, ConsensusKeys};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
 use sdk::{Context, Result, SdkError};
@@ -132,7 +133,7 @@ fn trusting_period(cs: &ClientState) -> i128 {
 /// `ClientState.IsExpired(latestTimestamp, now)`.
 #[must_use]
 pub fn is_expired(cs: &ClientState, latest_timestamp: Nanos, now: Nanos) -> bool {
-    latest_timestamp + trusting_period(cs) <= now
+    history::is_expired(latest_timestamp, trusting_period(cs), now)
 }
 
 /// Current block time.
@@ -282,10 +283,11 @@ fn delete_consensus_state_and_metadata(
     client_id: &str,
     h: &Height,
 ) -> Result<()> {
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &consensus_state_key(h)))?;
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &processed_time_key(h)))?;
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &processed_height_key(h)))?;
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &iteration_key(h)))
+    let keys = ConsensusKeys::new(client_id, ibc_types::height::parts(h));
+    for key in keys.deletion_order() {
+        ctx.delete(crate::STORE_KEY, &key)?;
+    }
+    Ok(())
 }
 
 /// `GetPreviousConsensusState`: highest consensus state below `h`.
@@ -549,7 +551,7 @@ pub fn validate_header_basic(h: &Header) -> Result<()> {
 
 /// `Misbehaviour.ValidateBasic`.
 pub fn validate_misbehaviour_basic(m: &Misbehaviour) -> Result<()> {
-    validate_misbehaviour_for(crate::host::IbcGo::V8, m)
+    validate_misbehaviour_for(crate::host::DEFAULT_HOST, m)
 }
 
 fn validate_misbehaviour_for(ibc: crate::host::IbcGo, m: &Misbehaviour) -> Result<()> {
@@ -1294,7 +1296,7 @@ pub fn unpack_client_message(any: &Any) -> Option<core::result::Result<ClientMes
 
 /// `ClientMessage.ValidateBasic`.
 pub fn validate_client_message(msg: &ClientMessage) -> Result<()> {
-    validate_client_message_for(crate::host::IbcGo::V8, msg)
+    validate_client_message_for(crate::host::DEFAULT_HOST, msg)
 }
 
 pub(crate) fn validate_client_message_for(
@@ -1353,6 +1355,58 @@ mod delay_tests {
         ms.mount(crate::STORE_KEY, sdk::Kind::Iavl)
             .expect("mount IBC store");
         (ms, sdk::Header::default())
+    }
+
+    // ibc-go's pruneOldestConsensusState removes only the first index
+    // entry and its records, even when a second height is also expired.
+    #[test]
+    fn expiry_removes_one_consensus_state_with_its_metadata() {
+        let (mut ms, header) = context();
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let id = "07-tendermint-9";
+        let client = ClientState {
+            trusting_period: Some(Duration {
+                seconds: 0,
+                nanos: 50,
+            }),
+            ..ClientState::default()
+        };
+        let consensus = ConsensusState {
+            timestamp: Some(Timestamp {
+                seconds: 0,
+                nanos: 100,
+            }),
+            ..ConsensusState::default()
+        };
+        let heights = [10, 30].map(|revision_height| Height {
+            revision_number: 5,
+            revision_height,
+        });
+        for h in &heights {
+            set_consensus_state(&mut ctx, id, &consensus, h).unwrap();
+            set_consensus_metadata_with_values(&mut ctx, id, h, h, 20).unwrap();
+        }
+        ctx.header.time.nanos = 149;
+        prune_oldest_consensus_state(&mut ctx, id, &client).unwrap();
+        assert!(
+            get_consensus_state(&mut ctx, id, &heights[0])
+                .unwrap()
+                .is_some()
+        );
+        ctx.header.time.nanos = 150;
+        prune_oldest_consensus_state(&mut ctx, id, &client).unwrap();
+        for (index, h) in heights.iter().enumerate() {
+            let expected = index == 1;
+            for key in [
+                consensus_state_key(h),
+                processed_time_key(h),
+                processed_height_key(h),
+                iteration_key(h),
+            ] {
+                let value = ctx.get(crate::STORE_KEY, &ckey(id, &key)).unwrap();
+                assert_eq!(value.is_some(), expected);
+            }
+        }
     }
 
     // A failing time check masks height errors until the first valid nanosecond.
