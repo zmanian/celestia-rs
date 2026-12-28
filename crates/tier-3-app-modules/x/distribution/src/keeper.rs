@@ -2,7 +2,9 @@
 //! fee_pool,hooks}.go`).
 
 use celestia_proto::celestia_core_proto::abci::VoteInfo;
-use cosmos_sdk_coins::distribution::{self as rewards, Allocation, Payment, Settlement, Trigger};
+use cosmos_sdk_coins::distribution::{
+    self as rewards, Allocation, CommissionStep, Payment, Settlement, Trigger,
+};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::dec_coins::DecCoins;
@@ -421,19 +423,33 @@ pub fn withdraw_delegation_rewards_for(
 
 /// `WithdrawValidatorCommission`.
 pub fn withdraw_validator_commission(ctx: &mut Context<'_>, val: &[u8]) -> Result<Coins> {
-    let acc = store::get_commission(ctx, val)?;
-    if acc.is_zero() {
-        return Err(errors::no_validator_commission());
-    }
-    let (commission, remainder) = acc.truncate_decimal()?;
-    store::set_commission(ctx, val, &remainder)?;
-    let outstanding = store::get_outstanding(ctx, val)?;
-    let left = outstanding.sub(&DecCoins::from_coins(&commission)?)?;
-    store::set_outstanding(ctx, val, &left)?;
-    if !commission.is_empty() {
-        let withdraw_addr = store::get_withdraw_addr(ctx, val)?;
-        x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &commission)?;
-    }
+    withdraw_validator_commission_with(ctx, val, store::get_withdraw_addr)
+}
+
+/// Resolve the chain's withdrawal address only when a payment is due.
+/// Gaia checks whether the chosen destination is still allowed at this step.
+pub fn withdraw_validator_commission_with(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    resolve: impl Fn(&mut Context<'_>, &[u8]) -> Result<Vec<u8>>,
+) -> Result<Coins> {
+    let earned = store::get_commission(ctx, val)?;
+    let plan = m(rewards::validator_commission(&earned.0, |denom, amount| {
+        Coin::with_amount(denom, amount)
+    }))?
+    .ok_or_else(errors::no_validator_commission)?;
+    let commission = plan.settle(Coins, |op| match op {
+        CommissionStep::Retain(change) => store::set_commission(ctx, val, &DecCoins(change)),
+        CommissionStep::Debit(whole) => {
+            let outstanding = store::get_outstanding(ctx, val)?;
+            let left = outstanding.sub(&DecCoins::from_coins(whole)?)?;
+            store::set_outstanding(ctx, val, &left)
+        }
+        CommissionStep::Pay(whole) => {
+            let to = resolve(ctx, val)?;
+            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, whole)
+        }
+    })?;
     ctx.events.emit(event(
         "withdraw_commission",
         [("amount", commission.to_string())],
