@@ -321,7 +321,8 @@ fn escrow_token(ctx: &mut Context<'_>, sender: &[u8], escrow: &[u8], token: &Coi
 }
 
 /// `unescrowToken`.
-fn unescrow_token(
+/// Send from the channel escrow and reduce the module total for the same local coin.
+pub fn unescrow_token(
     ctx: &mut Context<'_>,
     escrow: &[u8],
     receiver: &[u8],
@@ -638,16 +639,17 @@ fn upper_hex(b: &[u8]) -> String {
 
 /// `refundPacketToken`.
 pub fn refund_packet_token(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> Result<()> {
-    let trace = parse_denom_trace(&data.denom);
+    let local =
+        cosmos_sdk_ibc::IbcGo::V8.refund_denom((&p.source_port, &p.source_channel), &data.denom);
     let amount = Amount::parse(&data.amount).map_err(|_| {
         errors::invalid_amount(&format!(
             "unable to parse transfer amount ({}) into math.Int",
             data.amount
         ))
     })?;
-    let token = new_coin(&ibc_denom(&trace), amount)?;
+    let token = new_coin(&local.bank_denom(), amount)?;
     let sender = acc_address(&data.sender)?;
-    if sender_chain_is_source(&p.source_port, &p.source_channel, &data.denom) {
+    if local.action == ics20::ReceiveAction::Unescrow {
         let escrow = escrow_address(&p.source_port, &p.source_channel);
         return unescrow_token(ctx, &escrow, &sender, &token);
     }
