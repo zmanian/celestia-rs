@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use celestia_proto::Any;
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{ExchangeRate, PowerReduction, RedemptionError};
+use cosmos_sdk_coins::staking::{ExchangeError, ExchangeRate, PowerReduction};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -35,12 +35,12 @@ pub fn math_err(e: math::MathError) -> SdkError {
     sdk::error::go_panic(e.to_string())
 }
 
-fn redemption_error(error: RedemptionError) -> SdkError {
+fn exchange_error(error: ExchangeError) -> SdkError {
     match error {
-        RedemptionError::NoBacking => errors::insufficient_shares(),
-        RedemptionError::ExceedsDelegation => errs::invalid_request("invalid shares amount"),
-        RedemptionError::ExceedsValidator => sdk::error::go_panic(error.to_string()),
-        RedemptionError::Arithmetic(e) => math_err(e),
+        ExchangeError::NoBacking => errors::insufficient_shares(),
+        ExchangeError::ExceedsDelegation => errs::invalid_request("invalid shares amount"),
+        ExchangeError::ExceedsValidator => sdk::error::go_panic(error.to_string()),
+        ExchangeError::Arithmetic(e) => math_err(e),
     }
 }
 
@@ -438,16 +438,13 @@ impl Validator {
 
     /// `AddTokensFromDel`: returns the issued shares.
     pub fn add_tokens_from_del(&mut self, amount: &Int) -> Result<LegacyDec> {
-        if self.tokens.is_zero() && !self.delegator_shares.is_zero() {
-            return Err(errors::insufficient_shares());
-        }
-        let issued = self.exchange_rate().issued(amount).map_err(math_err)?;
-        self.tokens = self.tokens.checked_add(amount).map_err(math_err)?;
-        self.delegator_shares = self
-            .delegator_shares
-            .checked_add(&issued)
-            .map_err(math_err)?;
-        Ok(issued)
+        let update = self
+            .exchange_rate()
+            .add_tokens_from_delegation(amount)
+            .map_err(exchange_error)?;
+        self.tokens = update.tokens;
+        self.delegator_shares = update.shares;
+        Ok(update.issued)
     }
 
     /// `RemoveTokens`.
@@ -471,7 +468,7 @@ impl Validator {
     pub(crate) fn unbond_shares(&self, amount: &Int, held: &LegacyDec) -> Result<LegacyDec> {
         self.exchange_rate()
             .unbond_shares(amount, held)
-            .map_err(redemption_error)
+            .map_err(exchange_error)
     }
 
     /// `RemoveDelShares` returns the tokens released by the redeemed shares.
@@ -479,7 +476,7 @@ impl Validator {
         let result = self
             .exchange_rate()
             .remove_shares(del_shares)
-            .map_err(redemption_error)?;
+            .map_err(exchange_error)?;
         self.tokens = result.tokens;
         self.delegator_shares = result.shares;
         Ok(result.payout)
