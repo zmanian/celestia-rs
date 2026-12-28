@@ -2,7 +2,7 @@
 //! fee_pool,hooks}.go`).
 
 use celestia_proto::celestia_core_proto::abci::VoteInfo;
-use cosmos_sdk_coins::distribution::{self as rewards, Allocation};
+use cosmos_sdk_coins::distribution::{self as rewards, Allocation, Payment, Settlement, Trigger};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::dec_coins::DecCoins;
@@ -288,47 +288,30 @@ pub fn withdraw_delegation_rewards(
     let ending = increment_validator_period(ctx, v)?;
     let raw = calculate_delegation_rewards(ctx, v, d, ending)?;
     let outstanding = store::get_outstanding(ctx, &val)?;
-    let rewards = raw.intersect(&outstanding);
-    let (mut final_rewards, remainder) = rewards.truncate_decimal()?;
-
-    if !final_rewards.is_empty() && ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 (app versions 1 to 3): every withdrawal, also
-        // the hook's, sends the rewards to the withdraw address at once.
-        let withdraw_addr = store::get_withdraw_addr(ctx, &del)?;
-        x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &final_rewards)?;
-    } else if !final_rewards.is_empty() {
-        let user = store::get_user_outstanding(ctx, &del, &val)?.unwrap_or_default();
-        if withdraw_now {
-            let withdraw_addr = store::get_withdraw_addr(ctx, &del)?;
-            final_rewards = final_rewards.add(&user)?;
-            let acc = x_auth::get_account(ctx, &del)?;
-            if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
-                // celestia: rewards of a vesting account go to the account
-                // itself and extend its vesting schedule.
-                let now = ctx.header.time;
-                x_auth::vesting::update_schedule(&mut acc, &now, &final_rewards)?;
-                x_auth::set_account(ctx, &acc)?;
-                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &del, &final_rewards)?;
-            } else {
-                x_bank::send_from_module_to_account(
-                    ctx,
-                    MODULE_NAME,
-                    &withdraw_addr,
-                    &final_rewards,
-                )?;
-            }
-            store::remove_user_outstanding(ctx, &del, &val)?;
-        } else {
-            let total = user.add(&final_rewards)?;
-            store::set_user_outstanding(ctx, &del, &val, &total)?;
-            final_rewards = Coins::new();
+    let trigger = if withdraw_now {
+        Trigger::Explicit
+    } else {
+        Trigger::BeforeSharesChange
+    };
+    let mut plan = m(rewards::withdrawal(
+        ctx.sdk_version(),
+        trigger,
+        &raw.0,
+        &outstanding.0,
+        |denom, amount| Coin::with_amount(denom, amount),
+    ))?;
+    let whole = Coins(std::mem::take(&mut plan.whole));
+    let mut final_rewards = pay_delegation(ctx, &del, &val, whole, plan.payment)?;
+    plan.settle(|write| match write {
+        Settlement::Debit(debit) => {
+            let left = outstanding.sub(&DecCoins(debit))?;
+            store::set_outstanding(ctx, &val, &left)
         }
-    }
-
-    let left = outstanding.sub(&rewards)?;
-    store::set_outstanding(ctx, &val, &left)?;
-    let pool = store::get_fee_pool(ctx)?.add(&remainder)?;
-    store::set_fee_pool(ctx, &pool)?;
+        Settlement::CommunityPool(change) => {
+            let pool = store::get_fee_pool(ctx)?.add(&DecCoins(change))?;
+            store::set_fee_pool(ctx, &pool)
+        }
+    })?;
     let info = store::get_starting_info(ctx, &val, &del)?;
     decrement_reference_count(ctx, &val, info.previous_period)?;
     store::delete_starting_info(ctx, &val, &del)?;
@@ -351,6 +334,47 @@ pub fn withdraw_delegation_rewards(
         ],
     ));
     Ok(returned.unwrap_or(final_rewards))
+}
+
+// Only whole coins can touch the user's accrual record. Vesting remains
+// specific to Celestia and runs after the withdrawal address is read.
+fn pay_delegation(
+    ctx: &mut Context<'_>,
+    del: &[u8],
+    val: &[u8],
+    whole: Coins,
+    payment: Payment,
+) -> Result<Coins> {
+    match payment {
+        Payment::None => Ok(whole),
+        Payment::Direct => {
+            let addr = store::get_withdraw_addr(ctx, del)?;
+            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &addr, &whole)?;
+            Ok(whole)
+        }
+        Payment::Accrue => {
+            let user = store::get_user_outstanding(ctx, del, val)?.unwrap_or_default();
+            let total = user.add(&whole)?;
+            store::set_user_outstanding(ctx, del, val, &total)?;
+            Ok(Coins::new())
+        }
+        Payment::WithAccrued => {
+            let user = store::get_user_outstanding(ctx, del, val)?.unwrap_or_default();
+            let addr = store::get_withdraw_addr(ctx, del)?;
+            let total = whole.add(&user)?;
+            let acc = x_auth::get_account(ctx, del)?;
+            if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
+                let now = ctx.header.time;
+                x_auth::vesting::update_schedule(&mut acc, &now, &total)?;
+                x_auth::set_account(ctx, &acc)?;
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &total)?;
+            } else {
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &addr, &total)?;
+            }
+            store::remove_user_outstanding(ctx, del, val)?;
+            Ok(total)
+        }
+    }
 }
 
 /// `WithdrawDelegationRewards`.
@@ -459,8 +483,10 @@ pub fn allocate_tokens_to_validator(
     v: &Validator,
     tokens: &DecCoins,
 ) -> Result<()> {
-    let commission = tokens.mul_dec(&v.commission.rate)?;
-    let shared = tokens.sub(&commission)?;
+    let split = m(rewards::split_commission(&tokens.0, &v.commission.rate))?
+        .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
+    let commission = DecCoins(split.commission);
+    let shared = DecCoins(split.shared);
     let val = v.operator()?;
     ctx.events.emit(event(
         "commission",
