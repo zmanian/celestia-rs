@@ -25,22 +25,38 @@ const IBC: &str = x_ibc::STORE_KEY;
     clippy::many_single_char_names,
     reason = "one-letter service prefixes keep the long route table readable"
 )]
-pub(crate) fn register(r: &mut Router) {
+pub(crate) fn register(r: &mut Router, ibc: host::IbcGo) {
     let c = "/ibc.core.client.v1.Query/";
-    r.add(leak(c, "ClientState"), client_state);
-    r.add(leak(c, "ClientStates"), client_states);
-    r.add(leak(c, "ConsensusState"), consensus_state);
-    r.add(leak(c, "ConsensusStates"), consensus_states);
-    r.add(leak(c, "ConsensusStateHeights"), consensus_state_heights);
-    r.add(leak(c, "ClientStatus"), client_status);
+    r.add(leak(c, "ClientState"), move |ctx, req| {
+        client_state(ibc, ctx, req)
+    });
+    r.add(leak(c, "ClientStates"), move |ctx, req| {
+        client_states(ibc, ctx, req)
+    });
+    r.add(leak(c, "ConsensusState"), move |ctx, req| {
+        consensus_state(ibc, ctx, req)
+    });
+    r.add(leak(c, "ConsensusStates"), move |ctx, req| {
+        consensus_states(ibc, ctx, req)
+    });
+    r.add(leak(c, "ConsensusStateHeights"), move |ctx, req| {
+        consensus_state_heights(ibc, ctx, req)
+    });
+    r.add(leak(c, "ClientStatus"), move |ctx, req| {
+        client_status(ibc, ctx, req)
+    });
     r.add(leak(c, "ClientParams"), client_params);
     r.add(leak(c, "UpgradedClientState"), upgraded_client_state);
     r.add(leak(c, "UpgradedConsensusState"), upgraded_consensus_state);
-    r.add(leak(c, "VerifyMembership"), verify_membership);
+    r.add(leak(c, "VerifyMembership"), move |ctx, req| {
+        verify_membership(ibc, ctx, req)
+    });
     let n = "/ibc.core.connection.v1.Query/";
     r.add(leak(n, "Connection"), connection);
     r.add(leak(n, "Connections"), connections);
-    r.add(leak(n, "ClientConnections"), client_connections);
+    r.add(leak(n, "ClientConnections"), move |ctx, req| {
+        client_connections(ibc, ctx, req)
+    });
     r.add(leak(n, "ConnectionClientState"), connection_client_state);
     r.add(
         leak(n, "ConnectionConsensusState"),
@@ -176,10 +192,11 @@ fn channel_client(
 // ibc.core.client.v1
 
 fn client_state(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryClientStateRequest,
 ) -> QResult<clpb::QueryClientStateResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let cs = client_state_any(ctx, &req.client_id)?
         .ok_or_else(|| nf(ibcerr::client::client_not_found(&req.client_id)))?;
     Ok(clpb::QueryClientStateResponse {
@@ -190,6 +207,7 @@ fn client_state(
 }
 
 fn client_states(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryClientStatesRequest,
 ) -> QResult<clpb::QueryClientStatesResponse> {
@@ -207,7 +225,7 @@ fn client_states(
             }
             let cs = decode::<Any>(v)?;
             let id = split.get(1).copied().unwrap_or_default().to_owned();
-            host::client_identifier_validator(&id).map_err(ke)?;
+            host::client_identifier_validator_for(ibc, &id).map_err(ke)?;
             states.push(clpb::IdentifiedClientState {
                 client_id: id,
                 client_state: Some(cs),
@@ -223,10 +241,11 @@ fn client_states(
 }
 
 fn consensus_state(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryConsensusStateRequest,
 ) -> QResult<clpb::QueryConsensusStateResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let height = Height {
         revision_number: req.revision_number,
         revision_height: req.revision_height,
@@ -269,10 +288,11 @@ fn consensus_prefix(client_id: &str) -> Vec<u8> {
 }
 
 fn consensus_states(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryConsensusStatesRequest,
 ) -> QResult<clpb::QueryConsensusStatesResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let mut out = Vec::new();
     let pagination = filtered_paginate(
         ctx,
@@ -298,10 +318,11 @@ fn consensus_states(
 }
 
 fn consensus_state_heights(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryConsensusStateHeightsRequest,
 ) -> QResult<clpb::QueryConsensusStateHeightsResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let mut out = Vec::new();
     let pagination = filtered_paginate(
         ctx,
@@ -323,10 +344,11 @@ fn consensus_state_heights(
 }
 
 fn client_status(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryClientStatusRequest,
 ) -> QResult<clpb::QueryClientStatusResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let cs = x_ibc::client::client_state(ctx, &req.client_id)
         .map_err(ke)?
         .ok_or_else(|| nf(ibcerr::client::client_not_found(&req.client_id)))?;
@@ -420,10 +442,11 @@ fn parse_client_type(id: &str) -> Result<String, SdkError> {
 }
 
 fn verify_membership(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: clpb::QueryVerifyMembershipRequest,
 ) -> QResult<clpb::QueryVerifyMembershipResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let ty = parse_client_type(&req.client_id).map_err(arg)?;
     if ty == x_ibc::client::LOCALHOST || ty == x_ibc::client::SOLOMACHINE {
         return Err(invalid_arg(
@@ -532,10 +555,11 @@ fn connections(
 }
 
 fn client_connections(
+    ibc: host::IbcGo,
     ctx: &mut Context<'_>,
     req: cnpb::QueryClientConnectionsRequest,
 ) -> QResult<cnpb::QueryClientConnectionsResponse> {
-    host::client_identifier_validator(&req.client_id).map_err(arg)?;
+    host::client_identifier_validator_for(ibc, &req.client_id).map_err(arg)?;
     let paths = x_ibc::connection::get_client_connection_paths(ctx, &req.client_id)
         .map_err(ke)?
         .ok_or_else(|| {
@@ -1251,4 +1275,35 @@ fn ica_host_params(
     Ok(icapb::QueryParamsResponse {
         params: Some(x_icahost::get_params(ctx).map_err(ke)?),
     })
+}
+
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use sdk::store::{Kind, MultiStore};
+
+    // A v10 lookup must not change a subsequent v8 query for the same key.
+    #[test]
+    fn query_routers_keep_host_rules_separate() {
+        let mut stores = MultiStore::new();
+        stores.mount(IBC, Kind::Iavl).unwrap();
+        let mut ctx = Context::new(&mut stores, sdk::Header::default(), sdk::ExecMode::Check);
+        let id = "ab-2";
+        x_ibc::connection::set_client_connection_paths(&mut ctx, id, &["connection-7".into()])
+            .unwrap();
+        let query = cnpb::QueryClientConnectionsRequest {
+            client_id: id.into(),
+        }
+        .encode_to_vec();
+        let path = "/ibc.core.connection.v1.Query/ClientConnections";
+        let default = crate::router().route(path).unwrap();
+        let newer = crate::router_with_ibc_host(host::IbcGo::V10)
+            .route(path)
+            .unwrap();
+        assert!(default(&mut ctx, &query).is_err());
+        let bytes = newer(&mut ctx, &query).unwrap();
+        let response = cnpb::QueryClientConnectionsResponse::decode(bytes.as_slice()).unwrap();
+        assert_eq!(response.connection_paths, ["connection-7"]);
+        assert!(default(&mut ctx, &query).is_err());
+    }
 }

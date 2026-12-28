@@ -549,6 +549,10 @@ pub fn validate_header_basic(h: &Header) -> Result<()> {
 
 /// `Misbehaviour.ValidateBasic`.
 pub fn validate_misbehaviour_basic(m: &Misbehaviour) -> Result<()> {
+    validate_misbehaviour_for(crate::host::IbcGo::V8, m)
+}
+
+fn validate_misbehaviour_for(ibc: crate::host::IbcGo, m: &Misbehaviour) -> Result<()> {
     let (Some(h1), Some(h2)) = (m.header_1.as_ref(), m.header_2.as_ref()) else {
         return Err(tmerr::invalid_header(if m.header_1.is_none() {
             "misbehaviour Header1 cannot be nil"
@@ -592,7 +596,7 @@ pub fn validate_misbehaviour_basic(m: &Misbehaviour) -> Result<()> {
         deprecated,
         reason = "ibc-go still validates the deprecated Misbehaviour.client_id"
     )]
-    crate::host::client_identifier_validator(&m.client_id)
+    crate::host::client_identifier_validator_for(ibc, &m.client_id)
         .map_err(|e| e.wrap("misbehaviour client ID is invalid"))?;
     validate_header_basic(h1).map_err(|e| {
         cerr::invalid_misbehaviour(format!("header 1 failed validation: {}", e.log))
@@ -1290,9 +1294,16 @@ pub fn unpack_client_message(any: &Any) -> Option<core::result::Result<ClientMes
 
 /// `ClientMessage.ValidateBasic`.
 pub fn validate_client_message(msg: &ClientMessage) -> Result<()> {
+    validate_client_message_for(crate::host::IbcGo::V8, msg)
+}
+
+pub(crate) fn validate_client_message_for(
+    ibc: crate::host::IbcGo,
+    msg: &ClientMessage,
+) -> Result<()> {
     match msg {
         ClientMessage::Header(h) => validate_header_basic(h),
-        ClientMessage::Misbehaviour(m) => validate_misbehaviour_basic(m),
+        ClientMessage::Misbehaviour(m) => validate_misbehaviour_for(ibc, m),
     }
 }
 
