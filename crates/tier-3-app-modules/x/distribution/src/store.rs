@@ -415,9 +415,34 @@ impl HistoricalRewards {
 
 /// `GetValidatorHistoricalRewards` (zero value when missing).
 pub fn get_historical(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<HistoricalRewards> {
-    let b = ctx
-        .get(STORE_KEY, &historical_key(val, period))?
-        .unwrap_or_default();
+    historical(ctx, val, period, false)
+}
+
+/// SDK v0.53.9 uses a strict historical read inside the keeper. The
+/// public getter still decodes a missing record as the default value.
+pub(crate) fn historical_for_keeper(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    period: u64,
+) -> Result<HistoricalRewards> {
+    let required = cosmos_sdk_coins::distribution::requires_history(ctx.sdk_version());
+    historical(ctx, val, period, required)
+}
+
+fn historical(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    period: u64,
+    required: bool,
+) -> Result<HistoricalRewards> {
+    let record = ctx.get(STORE_KEY, &historical_key(val, period))?;
+    if required && record.is_none() {
+        let address = sdk::address::to_bech32(sdk::address::prefixes().valoper, val);
+        return Err(crate::errors::no_validator_dist_info().wrap(format!(
+            "no historical rewards for validator {address} period {period}"
+        )));
+    }
+    let b = record.unwrap_or_default();
     let p: pb::ValidatorHistoricalRewards = decode(&b)?;
     Ok(HistoricalRewards {
         cumulative_reward_ratio: DecCoins::from_proto(&p.cumulative_reward_ratio)?,
