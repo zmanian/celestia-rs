@@ -106,3 +106,22 @@ fn tendermint_index_points_to_the_relative_consensus_key() {
         .concat()
     );
 }
+
+#[test]
+fn the_v8_trace_preserves_a_client_identifier_in_the_base() {
+    // Only the classic hop counts when ibc-go v8 stores this transfer path.
+    let token = "transfer/channel-0/transfer/08-wasm-1369/0xabc";
+    let parsed = transfer::split_denom(token);
+    assert_eq!(parsed.path, "transfer/channel-0");
+    assert_eq!(parsed.base, "transfer/08-wasm-1369/0xabc");
+    assert!(transfer::receiver_chain_is_source(
+        "transfer",
+        "channel-0",
+        token
+    ));
+    assert!(transfer::sender_chain_is_source(
+        "transfer",
+        "channel-1",
+        token
+    ));
+}

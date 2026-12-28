@@ -229,12 +229,7 @@ pub fn init_genesis(ctx: &mut Context<'_>, gs: &GenesisState) -> Result<()> {
 // Keeper: identifiers, lookups and packet state
 // ---------------------------------------------------------------------------
 
-/// `IsValidChannelID`: `^channel-[0-9]{1,20}$` with a `uint64` sequence.
-#[must_use]
-pub fn is_valid_channel_id(id: &str) -> bool {
-    id.strip_prefix(CHANNEL_PREFIX)
-        .is_some_and(|n| !n.is_empty() && n.len() <= 20 && crate::height::parse_u64(n).is_some())
-}
+pub use ibc_types::transfer::is_valid_channel_id;
 
 /// `GenerateChannelIdentifier`.
 pub fn generate_channel_identifier(ctx: &mut Context<'_>) -> Result<String> {
