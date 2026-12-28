@@ -121,20 +121,6 @@ pub fn parse_grant_key(key: &[u8]) -> (Vec<u8>, Vec<u8>, String) {
     (granter, grantee, msg)
 }
 
-/// `parseGrantQueueKey`: `(granter, grantee)`.
-fn parse_queue_key(key: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut i = 1 + sdk::time::SORTABLE_TIME_LEN;
-    let take = |i: &mut usize| -> Vec<u8> {
-        let n = key.get(*i).copied().unwrap_or(0) as usize;
-        let v = key.get(*i + 1..*i + 1 + n).unwrap_or_default().to_vec();
-        *i += 1 + n;
-        v
-    };
-    let granter = take(&mut i);
-    let grantee = take(&mut i);
-    (granter, grantee)
-}
-
 /// `getGrant`.
 pub fn get_grant(ctx: &mut Context<'_>, key: &[u8]) -> Result<Option<Grant>> {
     ctx.get(STORE_KEY, key)?.map(|b| decode(&b)).transpose()
@@ -474,11 +460,10 @@ pub fn dequeue_and_delete_expired_grants(ctx: &mut Context<'_>, limit: usize) ->
     let mut count = 0;
     while let Some((k, v)) = it.next(ctx)? {
         let item: GrantQueueItem = decode(&v).map_err(|e| undefined(e.log))?;
-        let (granter, grantee) = parse_queue_key(&k);
-        ctx.delete(STORE_KEY, &k)?;
-        for url in &item.msg_type_urls {
-            ctx.delete(STORE_KEY, &grant_key(&grantee, &granter, url))?;
-        }
+        let row = grants::ExpiredAuthorization::parse(&k)
+            .ok_or_else(|| undefined("invalid authorization expiration key"))?;
+        let urls = item.msg_type_urls.iter().map(|url| gostr::to_go_bytes(url));
+        row.delete(urls, |key| ctx.delete(STORE_KEY, key))?;
         count += 1;
         if count == limit {
             return Ok(());
@@ -504,7 +489,8 @@ pub fn handle_prune_expired_grants(
 
 /// `BeginBlocker`.
 pub fn begin_block(ctx: &mut Context<'_>) -> Result<()> {
-    dequeue_and_delete_expired_grants(ctx, 200)
+    let limit = grants::begin_block_limit(ctx.sdk_version()).unwrap_or(usize::MAX);
+    dequeue_and_delete_expired_grants(ctx, limit)
 }
 
 /// `InitGenesis`.
