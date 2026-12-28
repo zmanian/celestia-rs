@@ -1346,6 +1346,7 @@ impl App {
                     s.hash,
                     &s.metadata,
                 )
+                .map_err(snapshots::Error::from)
                 .and_then(|snapshot| manager.begin_restore(snapshot))
                 {
                     Ok(()) => {

@@ -167,7 +167,7 @@ fn serves_only_chunks_named_and_authenticated_by_the_descriptor() {
     for invalid in [&[][..], &vec![0; CHUNK_SIZE + 1]] {
         assert!(matches!(
             snapshot.verify_chunk(0, invalid),
-            Err(snapshots::Error::ChunkHashMismatch(0))
+            Err(snapshots::WireError::ChunkHashMismatch(0))
         ));
     }
     assert!(snapshot.verify_chunk(snapshot.chunks, &bytes[..3]).is_err());
