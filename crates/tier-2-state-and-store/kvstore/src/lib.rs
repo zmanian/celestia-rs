@@ -18,7 +18,7 @@ pub use iavl::{CommitInfo, Hash, Version};
 
 pub mod unwind;
 
-pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig};
+pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig, StoreCharge};
 use cosmos_sdk_gas::{ChargeError, TransactionGas};
 
 /// Result alias for key/value store helpers.
@@ -604,37 +604,33 @@ impl GasStore<'_> {
     /// Return the value for `key`, if present, charging read gas.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         validate_key(key)?;
-        self.meter.consume(self.config.read_cost_flat, READ_FLAT)?;
-        let value = self.parent.get(key)?;
-        self.consume_bytes(self.config.read_cost_per_byte, key.len())?;
-        self.consume_bytes(
-            self.config.read_cost_per_byte,
-            value.as_ref().map_or(0, Vec::len),
-        )?;
-        Ok(value)
+        self.config.read(
+            key.len(),
+            || self.parent.get(key),
+            |charge| self.meter.consume_store(charge),
+        )
     }
 
     /// Return true when `key` exists, charging has gas.
     pub fn has(&mut self, key: &[u8]) -> Result<bool> {
         validate_key(key)?;
-        self.meter.consume(self.config.has_cost, HAS)?;
+        self.meter.consume_store(self.config.has())?;
         self.parent.has(key)
     }
 
     /// Insert or replace a key/value pair, charging write gas before mutation.
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<Option<Vec<u8>>> {
         validate_key(&key)?;
-        self.meter
-            .consume(self.config.write_cost_flat, WRITE_FLAT)?;
-        self.consume_bytes(self.config.write_cost_per_byte, key.len())?;
-        self.consume_bytes(self.config.write_cost_per_byte, value.len())?;
+        self.config.write(key.len(), value.len(), |charge| {
+            self.meter.consume_store(charge)
+        })?;
         self.parent.set(key, value)
     }
 
     /// Delete a key/value pair, charging delete gas.
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         validate_key(key)?;
-        self.meter.consume(self.config.delete_cost, DELETE)?;
+        self.meter.consume_store(self.config.delete())?;
         self.parent.delete(key)
     }
 
@@ -671,11 +667,6 @@ impl GasStore<'_> {
         };
         iter.consume_seek_gas()?;
         Ok(iter)
-    }
-
-    fn consume_bytes(&mut self, cost: Gas, len: usize) -> Result<()> {
-        let amount = gas_for_bytes(cost, len)?;
-        self.meter.consume(amount, PER_BYTE)
     }
 }
 
@@ -722,14 +713,12 @@ pub struct GasIter<'a> {
 
 impl GasIter<'_> {
     fn consume_seek_gas(&mut self) -> Result<()> {
-        if let Some(entry) = self.entries.get(self.index) {
-            let key_cost = gas_for_bytes(self.config.read_cost_per_byte, entry.key.len())?;
-            self.meter.consume(key_cost, VALUE_PER_BYTE)?;
-            let value_cost = gas_for_bytes(self.config.read_cost_per_byte, entry.value.len())?;
-            self.meter.consume(value_cost, VALUE_PER_BYTE)?;
-        }
-        self.meter
-            .consume(self.config.iter_next_cost_flat, ITER_NEXT_FLAT)
+        let entry = self
+            .entries
+            .get(self.index)
+            .map(|e| (e.key.len(), e.value.len()));
+        self.config
+            .seek(entry, |charge| self.meter.consume_store(charge))
     }
 }
 
@@ -843,6 +832,16 @@ impl GasMeter {
         self.meter.is_out_of_gas()
     }
 
+    // The low-level adapter has always reported a common descriptor
+    // for read and write byte charges. The SDK context keeps both names.
+    fn consume_store(&mut self, charge: StoreCharge) -> Result<()> {
+        let descriptor = match charge.descriptor {
+            "ReadPerByte" | "WritePerByte" => "PerByte",
+            other => other,
+        };
+        self.consume(charge.amount.ok_or(Error::GasOverflow)?, descriptor)
+    }
+
     /// Consume gas, returning an error if the finite limit is exceeded.
     pub fn consume(&mut self, amount: Gas, descriptor: &'static str) -> Result<()> {
         // Go stopped at the panic: nothing after it consumes gas.
@@ -939,14 +938,6 @@ pub fn u64_from_big_endian(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-const ITER_NEXT_FLAT: &str = "IterNextFlat";
-const VALUE_PER_BYTE: &str = "ValuePerByte";
-const WRITE_FLAT: &str = "WriteFlat";
-const READ_FLAT: &str = "ReadFlat";
-const HAS: &str = "Has";
-const DELETE: &str = "Delete";
-const PER_BYTE: &str = "PerByte";
-
 fn validate_key(key: &[u8]) -> Result<()> {
     if key.is_empty() {
         return Err(Error::EmptyKey);
@@ -988,16 +979,14 @@ fn prefixed_bound(prefix: &[u8], bound: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
-fn gas_for_bytes(cost: Gas, len: usize) -> Result<Gas> {
-    cosmos_sdk_gas::byte_cost(cost, len).ok_or(Error::GasOverflow)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DELETE, Entry, Error, GasConfig, GasMeter, Store, inclusive_end_bytes, prefix_end_bytes,
+        Entry, Error, GasConfig, GasMeter, Store, inclusive_end_bytes, prefix_end_bytes,
         u64_from_big_endian, u64_to_big_endian,
     };
+
+    const DELETE: &str = "Delete";
 
     fn entries(iter: impl Iterator<Item = Entry>) -> Vec<(Vec<u8>, Vec<u8>)> {
         iter.map(|entry| (entry.key, entry.value)).collect()
@@ -1326,6 +1315,29 @@ mod tests {
         overflow.consume(u64::MAX, "max")?;
         assert_eq!(overflow.consume(1, "overflow"), Err(Error::GasOverflow));
         assert_eq!(overflow.consumed(), u64::MAX);
+        Ok(())
+    }
+
+    /// The adapter records one common byte label, including a zero-byte miss.
+    #[test]
+    fn store_charges_keep_the_adapter_byte_descriptor() -> Result<(), Error> {
+        let mut store = Store::new();
+        let mut meter = GasMeter::infinite();
+        meter.record_charges();
+        let mut gas = store.with_gas(&mut meter, GasConfig::kv());
+        assert!(gas.get(b"none")?.is_none());
+        gas.set(b"key".to_vec(), b"abcdefgh".to_vec())?;
+        assert_eq!(
+            meter.take_charges(),
+            [
+                (1000, "ReadFlat"),
+                (12, "PerByte"),
+                (0, "PerByte"),
+                (2000, "WriteFlat"),
+                (90, "PerByte"),
+                (240, "PerByte")
+            ]
+        );
         Ok(())
     }
 
