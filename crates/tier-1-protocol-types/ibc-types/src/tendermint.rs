@@ -3,7 +3,8 @@
 use celestia_proto::ibc::core::client::v1::Height;
 
 pub use cosmos_sdk_ibc::tendermint::{
-    ConsensusUpdate, KEY_ITERATE_CONSENSUS_STATE_PREFIX, client_key, header_time_in_order,
+    ConsensusUpdate, Delay, DelayError, KEY_ITERATE_CONSENSUS_STATE_PREFIX, client_key,
+    header_time_in_order,
 };
 
 /// Relative key of the consensus state.

@@ -18,7 +18,7 @@ pub const SUB_MODULE_NAME: &str = "connection";
 /// `KeyNextConnectionSequence`.
 pub const KEY_NEXT_CONNECTION_SEQUENCE: &[u8] = b"nextConnectionSequence";
 /// `ParamsKey`.
-pub const PARAMS_KEY: &[u8] = b"connectionParams";
+pub use ibc_types::host::CONNECTION_PARAMS_KEY as PARAMS_KEY;
 /// `ConnectionPrefix`.
 pub const CONNECTION_PREFIX: &str = "connection-";
 /// `exported.LocalhostConnectionID`.
@@ -627,16 +627,7 @@ fn verification_client(ctx: &mut Context<'_>, conn: &ConnectionEnd) -> Result<cl
 /// `getBlockDelay`: `ceil(delay / max_expected_time_per_block)`.
 fn get_block_delay(ctx: &mut Context<'_>, conn: &ConnectionEnd) -> Result<u64> {
     let expected = get_params(ctx)?.max_expected_time_per_block;
-    if expected == 0 {
-        return Ok(0);
-    }
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "mirrors the float64 math.Ceil in ibc-go's getBlockDelay"
-    )]
-    Ok((conn.delay_period as f64 / expected as f64).ceil() as u64)
+    Ok(ibc_types::tendermint::Delay::from_connection(conn.delay_period, expected).blocks)
 }
 
 /// The proof kinds verified against a connection's client.
