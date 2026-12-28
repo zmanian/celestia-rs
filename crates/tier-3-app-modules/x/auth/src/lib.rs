@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 use celestia_proto::Any;
 use celestia_proto::cosmos::auth::v1beta1::{BaseAccount, GenesisState, ModuleAccount, Params};
 use celestia_proto::cosmos::vesting::v1beta1 as vpb;
-use cosmos_sdk_store::auth::{ACCOUNTS as ACCOUNTS_PREFIX, account_key, number_key};
+use cosmos_sdk_store::auth::{
+    ACCOUNTS as ACCOUNTS_PREFIX, PARAMS as PARAMS_KEY, account_key, number_key,
+};
 use prost::{Message, Name};
 use sdk::error::sdk as errs;
 use sdk::{Context, MultiStore, Result};
@@ -24,8 +26,6 @@ pub const STORE_KEY: &str = "acc";
 pub const MODULE_NAME: &str = "auth";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
-
-const PARAMS_KEY: &[u8] = &[0x00];
 
 /// Fee collector module account name.
 pub const FEE_COLLECTOR: &str = "fee_collector";
