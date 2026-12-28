@@ -138,21 +138,13 @@ impl PacketData {
     /// (`mustProtoMarshalJSON` sets `EmitDefaults: false`).
     #[must_use]
     pub fn get_bytes(&self) -> Vec<u8> {
-        use x_ibc::gojson::escape_string as q;
-        let parts: Vec<String> = [
-            ("amount", &self.amount),
-            ("denom", &self.denom),
-            ("memo", &self.memo),
-            ("receiver", &self.receiver),
-            ("sender", &self.sender),
-        ]
-        .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        // `MustSortJSON` re-decodes the jsonpb output: an invalid UTF-8
-        // byte (`\ufffd`) comes back as U+FFFD itself.
-        .map(|(k, v)| format!("\"{k}\":{}", q(&gostr::lossy(v))))
-        .collect();
-        gostr::to_go_bytes(&format!("{{{}}}", parts.join(","))).into_owned()
+        cosmos_sdk_ibc::IbcGo::V8.packet_bytes(&cosmos_sdk_ibc::transfer::PacketData {
+            denom: &gostr::to_go_bytes(&self.denom),
+            amount: &gostr::to_go_bytes(&self.amount),
+            sender: &gostr::to_go_bytes(&self.sender),
+            receiver: &gostr::to_go_bytes(&self.receiver),
+            memo: &gostr::to_go_bytes(&self.memo),
+        })
     }
 
     /// `ModuleCdc.MustMarshalJSON(&data)`: field order, defaults emitted.

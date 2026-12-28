@@ -437,6 +437,22 @@ mod tests {
         );
     }
 
+    /// Go sorts the decoded JSON, so invalid bytes become literal U+FFFD.
+    #[test]
+    fn sorted_packet_replaces_invalid_go_bytes_and_omits_empty_fields() {
+        let data = relay::PacketData {
+            denom: "utia".into(),
+            amount: "1".into(),
+            sender: "s".into(),
+            receiver: gostr::from_go_bytes(b"\xff<").into_owned(),
+            memo: String::new(),
+        };
+        assert_eq!(
+            data.get_bytes(),
+            r#"{"amount":"1","denom":"utia","receiver":"�\u003c","sender":"s"}"#.as_bytes(),
+        );
+    }
+
     /// `len(msg.Receiver)` / `len(msg.Memo)` count Go bytes: an invalid
     /// UTF-8 byte is one, not its multi-byte Go form (deliver-diff
     /// `ibc-edge` seed 6091 rejected a receiver Go accepts).
