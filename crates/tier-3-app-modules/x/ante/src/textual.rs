@@ -521,7 +521,7 @@ fn format_coin(amount: &str, denom: &str, metadata: Option<&Metadata>) -> Result
     let (Some(own), Some(other)) = (exponent_of(denom), exponent_of(shown)) else {
         return Ok(with_denom(format_int(&bytes)?, denom));
     };
-    let panic = |e: math::MathError| Stop::Fail(Fail::Panic(e.to_string()));
+    let panic = |e: math::MathError| Stop::Fail(Fail::Panic(e.panic_message()));
     let amount = LegacyDec::from_str_go(amount).map_err(|e| e.to_string())?;
     let power = LegacyDec::new(10)
         .checked_power(u64::from(own.abs_diff(other)))

@@ -1103,7 +1103,7 @@ fn tally(ctx: &mut Context<'_>, p: &v1::Proposal) -> Result<(bool, bool, v1::Tal
     let counted = x_gov::tally::count_votes(ctx, p.id)?;
     let [quorum, threshold, veto] = tally_params(ctx)?;
     let result = counted.result();
-    let math = |e: math::MathError| sdk::error::go_panic(e.to_string());
+    let math = |e: math::MathError| sdk::error::go_panic(e.panic_message());
     let total_bonded = x_staking::validator::total_bonded_tokens(ctx)?;
     if total_bonded.is_zero() {
         return Ok((false, false, result));

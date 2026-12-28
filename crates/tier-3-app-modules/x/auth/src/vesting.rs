@@ -112,7 +112,7 @@ pub fn vested_coins(acc: &Account, now: &Timestamp) -> Result<Coins> {
             let y = bva.end_time - a.start_time;
             let s = LegacyDec::new(x)
                 .checked_quo(&LegacyDec::new(y))
-                .map_err(|e| panic(e.to_string()))?;
+                .map_err(|e| panic(e.panic_message()))?;
             let mut out = Vec::new();
             for c in &original {
                 let v = c
