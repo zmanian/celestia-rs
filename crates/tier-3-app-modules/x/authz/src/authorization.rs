@@ -8,6 +8,7 @@ use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as staking;
 use celestia_proto::cosmos::staking::v1beta1::stake_authorization::Policy;
 use celestia_proto::ibc::applications::transfer::v1 as ibc_transfer;
+use cosmos_sdk_coins::bank::{RemainingLimit, SendDecision};
 use prost::{Message, Name};
 use sdk::address::undefined;
 use sdk::coins::{Coin, Coins};
@@ -52,39 +53,27 @@ fn new_coins(cs: &[PbCoin]) -> Result<Coins> {
     sdk::coins::new_coins_go(cs)
 }
 
-/// `Coins.SafeSub`: `(a - b, any negative)`.
-fn safe_sub(a: &Coins, b: &Coins) -> Result<(Coins, bool)> {
-    let neg: Vec<Coin> = b
-        .iter()
-        .map(|c| Coin::with_amount(c.denom.clone(), c.amount.neg()))
-        .collect();
-    let diff = safe_add(a, &neg)?;
-    let negative = diff.iter().any(|c| c.amount.is_negative());
-    Ok((diff, negative))
+fn subtract<'a>(a: &'a Coins, b: &'a Coins) -> Result<RemainingLimit<'a>> {
+    RemainingLimit::subtract(
+        a.0.iter().map(|c| (c.denom.as_str(), &c.amount)),
+        b.0.iter().map(|c| (c.denom.as_str(), &c.amount)),
+    )
+    .map_err(|err| sdk::error::go_panic(err.to_string()))
 }
 
-/// `Coins.safeAdd`: panics unless both sides are sorted (equal denoms
-/// allowed: a stored spend limit is not re-validated), sums every coin of
-/// a denom, drops zeros and sorts.
-fn safe_add(a: &Coins, b: &[Coin]) -> Result<Coins> {
-    let sorted = |v: &[Coin]| v.windows(2).all(|w| w[0].denom <= w[1].denom);
-    if !sorted(&a.0) {
-        return Err(sdk::error::go_panic("Coins (self) must be sorted"));
-    }
-    if !sorted(b) {
-        return Err(sdk::error::go_panic("Wrong argument: coins must be sorted"));
-    }
-    let mut sums: std::collections::BTreeMap<&str, math::Int> = std::collections::BTreeMap::new();
-    for c in a.iter().chain(b) {
-        let sum = sums.entry(&c.denom).or_insert_with(math::Int::zero);
-        *sum = sum.checked_add(&c.amount).map_err(sdk::coins::add_panic)?;
-    }
-    Ok(Coins(
-        sums.into_iter()
-            .filter(|(_, amount)| !amount.is_zero())
+fn to_coins(remaining: Vec<(&str, math::Int)>) -> Coins {
+    Coins(
+        remaining
+            .into_iter()
             .map(|(denom, amount)| Coin::with_amount(denom, amount))
             .collect(),
-    ))
+    )
+}
+
+fn safe_sub(a: &Coins, b: &Coins) -> Result<(Coins, bool)> {
+    let left = subtract(a, b)?;
+    let negative = left.exceeded();
+    Ok((to_coins(left.into_coins()), negative))
 }
 
 impl Authorization {
@@ -205,41 +194,34 @@ fn accept_send(ctx: &mut Context<'_>, a: &SendAuthorization, msg: &Any) -> Resul
     }
     let m: MsgSend = decode(&msg.value)?;
     let limit = Coins::from_proto(&a.spend_limit)?;
-    let (left, negative) = safe_sub(&limit, &new_coins(&m.amount)?)?;
-    if negative {
-        return Err(sdkerr::insufficient_funds(
+    let payment = new_coins(&m.amount)?;
+    let decision = subtract(&limit, &payment)?.authorize(&m.to_address, &a.allow_list, |cost| {
+        ctx.gas
+            .consume(cost, "send authorization")
+            .map_err(|_| sdkerr::out_of_gas(""))
+    })?;
+    match decision {
+        SendDecision::Exceeded => Err(sdkerr::insufficient_funds(
             "requested amount is more than spend limit",
-        ));
-    }
-    let mut found = false;
-    for addr in &a.allow_list {
-        consume(ctx, "send authorization")?;
-        if *addr == m.to_address {
-            found = true;
-            break;
-        }
-    }
-    if !a.allow_list.is_empty() && !found {
-        return Err(sdkerr::unauthorized(format!(
+        )),
+        SendDecision::Denied => Err(sdkerr::unauthorized(format!(
             "cannot send to {} address",
             m.to_address
-        )));
-    }
-    if left.is_empty() {
-        return Ok(AcceptResponse {
+        ))),
+        SendDecision::Delete => Ok(AcceptResponse {
             accept: true,
             delete: true,
             updated: None,
-        });
+        }),
+        SendDecision::Update(coins) => Ok(AcceptResponse {
+            accept: true,
+            delete: false,
+            updated: Some(Authorization::Send(SendAuthorization {
+                spend_limit: to_coins(coins).to_proto(),
+                allow_list: a.allow_list.clone(),
+            })),
+        }),
     }
-    Ok(AcceptResponse {
-        accept: true,
-        delete: false,
-        updated: Some(Authorization::Send(SendAuthorization {
-            spend_limit: left.to_proto(),
-            allow_list: a.allow_list.clone(),
-        })),
-    })
 }
 
 /// ibc-go `ErrInvalidAuthorization` (transfer/10).
