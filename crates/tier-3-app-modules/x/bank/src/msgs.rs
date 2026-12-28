@@ -137,29 +137,62 @@ pub fn validate_input_outputs(input: &Input, outputs: &[Output]) -> Result<()> {
 /// `InputOutputCoins`.
 pub fn input_output_coins(ctx: &mut Context<'_>, input: &Input, outputs: &[Output]) -> Result<()> {
     validate_input_outputs(input, outputs)?;
-    let in_addr = x_auth::parse_bech32(&input.address)?;
-    sub_unlocked_coins(ctx, &in_addr, &Coins::from_proto(&input.coins)?)?;
-    ctx.events
-        .emit(event("message", [("sender", input.address.clone())]));
-    for out in outputs {
-        let out_addr = x_auth::parse_bech32(&out.address)?;
-        sdk::frozen::check_send(ctx, &in_addr, &out_addr)?;
-        let coins = Coins::from_proto(&out.coins)?;
-        add_coins(ctx, &out_addr, &coins)?;
-        ctx.events.emit(event(
-            "transfer",
-            [
-                ("recipient", x_auth::bech32(&out_addr)?),
-                ("sender", input.address.clone()),
-                ("amount", coins.to_string()),
-            ],
-        ));
-        if !x_auth::has_account(ctx, &out_addr)? {
-            let acc = x_auth::new_account_with_address(ctx, &out_addr)?;
-            x_auth::set_account(ctx, &acc)?;
+    send_validated(ctx, input, outputs)
+}
+
+/// Validation and send flags precede all keeper mutations. The SDK
+/// determines whether recipient accounts are created before the debit.
+fn send_validated(ctx: &mut Context<'_>, input: &Input, outputs: &[Output]) -> Result<()> {
+    use cosmos_sdk_coins::bank::{MultiSendStep, RecipientText, multi_send};
+    use sdk::version::SdkVersion;
+
+    let sender = x_auth::parse_bech32(&input.address)?;
+    let sdk = ctx.sdk_version();
+    multi_send(sdk, outputs, |step| {
+        match step {
+            MultiSendStep::BeforeSend(_) => {
+                // This adapter only supports the Celestia and upstream keepers.
+                return Err(errs::logic("Osmosis bank hooks unavailable"));
+            }
+            MultiSendStep::Debit => {
+                sub_unlocked_coins(ctx, &sender, &Coins::from_proto(&input.coins)?)?;
+            }
+            MultiSendStep::Message => {
+                ctx.events
+                    .emit(event("message", [("sender", input.address.clone())]));
+            }
+            MultiSendStep::Restrict(out) => {
+                if matches!(sdk, SdkVersion::Celestia(_)) && sdk::frozen::active(ctx) {
+                    sdk::frozen::check_send(ctx, &sender, &x_auth::parse_bech32(&out.address)?)?;
+                }
+            }
+            MultiSendStep::EnsureAccount(out) => {
+                let addr = x_auth::parse_bech32(&out.address)?;
+                if !x_auth::has_account(ctx, &addr)? {
+                    let account = x_auth::new_account_with_address(ctx, &addr)?;
+                    x_auth::set_account(ctx, &account)?;
+                }
+            }
+            MultiSendStep::Transfer(out, spelling) => {
+                let addr = x_auth::parse_bech32(&out.address)?;
+                let coins = Coins::from_proto(&out.coins)?;
+                add_coins(ctx, &addr, &coins)?;
+                let recipient = match spelling {
+                    RecipientText::Original => out.address.clone(),
+                    RecipientText::Canonical => x_auth::bech32(&addr)?,
+                };
+                ctx.events.emit(event(
+                    "transfer",
+                    [
+                        ("recipient", recipient),
+                        ("sender", input.address.clone()),
+                        ("amount", coins.to_string()),
+                    ],
+                ));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `MsgMultiSend`.
@@ -189,7 +222,7 @@ pub fn handle_multi_send(
             )));
         }
     }
-    input_output_coins(ctx, &msg.inputs[0], &msg.outputs)?;
+    send_validated(ctx, &msg.inputs[0], &msg.outputs)?;
     Ok(MsgMultiSendResponse {})
 }
 
@@ -282,6 +315,52 @@ mod tests {
     use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 
     use super::*;
+
+    /// The Celestia keeper spends once, emits the sender and keeps
+    /// both transfer events when two outputs name the same account.
+    #[test]
+    fn multisend_keeps_debit_first_and_canonical_recipient_text() -> Result<()> {
+        use sdk::coins::Coin;
+        use sdk::{ExecMode, Header, Kind, MultiStore};
+
+        let mut stores = MultiStore::new();
+        stores.mount(STORE_KEY, Kind::Iavl)?;
+        stores.mount(x_auth::STORE_KEY, Kind::Iavl)?;
+        let ctx = &mut Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+        let from = [1; 20];
+        let to = [2; 20];
+        let address = x_auth::bech32(&to)?;
+        let input = Input {
+            address: x_auth::bech32(&from)?,
+            coins: vec![Coin::new("utia", 4).to_proto()],
+        };
+        let output = Output {
+            address: address.to_ascii_uppercase(),
+            coins: vec![Coin::new("utia", 2).to_proto()],
+        };
+        crate::set_balance(ctx, &from, &Coin::new("utia", 4))?;
+        ctx.events.take();
+        input_output_coins(ctx, &input, &[output.clone(), output])?;
+        let events = ctx.events.take();
+        let kinds: Vec<_> = events.iter().map(|event| event.r#type.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "coin_spent",
+                "message",
+                "coin_received",
+                "transfer",
+                "coin_received",
+                "transfer"
+            ]
+        );
+        for index in [3, 5] {
+            assert_eq!(events[index].attributes[0].value, address);
+        }
+        assert!(x_auth::has_account(ctx, &to)?);
+        assert_eq!(crate::get_balance(ctx, &to, "utia")?, Coin::new("utia", 4));
+        Ok(())
+    }
 
     /// cosmos-sdk v0.46 and v0.50 register `ErrSendDisabled` as `send
     /// transactions are disabled`; a passed proposal's bank send stores the
