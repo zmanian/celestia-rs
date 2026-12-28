@@ -291,7 +291,7 @@ pub fn is_valid_connection_id(id: &str) -> bool {
 
 /// `Counterparty.ValidateBasic`.
 pub fn validate_counterparty(c: &Counterparty) -> Result<()> {
-    validate_counterparty_for(host::IbcGo::V8, c)
+    validate_counterparty_for(host::DEFAULT_HOST, c)
 }
 
 /// Check the original counterparty client ID against the selected host rules.

@@ -617,7 +617,7 @@ impl ClientMessage {
 
     /// `ValidateBasic`.
     pub fn validate_basic(&self) -> Result<()> {
-        self.validate_basic_for(host::IbcGo::V8)
+        self.validate_basic_for(host::DEFAULT_HOST)
     }
 
     /// Apply the host release to identifiers embedded in a client message.
