@@ -5,13 +5,12 @@
 //! Instants are handled as `i128` nanoseconds since the Unix epoch, which
 //! covers Go's whole `time.Time` range without overflow.
 
-use std::fmt::Write as _;
-
 use protobuf_wkt::{Duration, Timestamp};
 
 use cosmos_sdk_types::time as utc;
 pub use cosmos_sdk_types::time::{
-    GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, parse_rfc3339_nano,
+    GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, go_duration_string,
+    parse_duration, parse_rfc3339_nano,
 };
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
@@ -113,68 +112,6 @@ pub fn go_time_string(ts: &Timestamp) -> String {
     utc::go_time_string(ts.seconds, ts.nanos)
 }
 
-/// Go `time.Duration(n).String()` (`72h3m0.5s`, `1.5ms`, `0s`); `n` is
-/// clamped to the `int64` range.
-#[must_use]
-pub fn go_duration_string(n: i128) -> String {
-    let dur = i64::try_from(n).unwrap_or(if n < 0 { i64::MIN } else { i64::MAX });
-    let mut rem = dur.unsigned_abs();
-    let mut out = String::new();
-    if rem < 1_000_000_000 {
-        if rem == 0 {
-            return "0s".to_owned();
-        }
-        let (prec, unit) = if rem < 1_000 {
-            (0, "ns")
-        } else if rem < 1_000_000 {
-            (3, "\u{b5}s")
-        } else {
-            (6, "ms")
-        };
-        let (frac, rest) = fmt_frac(rem, prec);
-        let _ = write!(out, "{rest}{frac}{unit}");
-    } else {
-        let (frac, secs) = fmt_frac(rem, 9);
-        rem = secs;
-        let sec = format!("{}{frac}s", rem % 60);
-        rem /= 60;
-        if rem > 0 {
-            let m = format!("{}m", rem % 60);
-            rem /= 60;
-            if rem > 0 {
-                let _ = write!(out, "{rem}h");
-            }
-            out.push_str(&m);
-        }
-        out.push_str(&sec);
-    }
-    if dur < 0 {
-        out.insert(0, '-');
-    }
-    out
-}
-
-/// Go `fmtFrac`: the fractional digits of `v / 10^prec` without trailing
-/// zeros (with a leading '.' when non-empty) and the integer part.
-fn fmt_frac(mut v: u64, prec: u32) -> (String, u64) {
-    let mut digits = Vec::new();
-    let mut print = false;
-    for _ in 0..prec {
-        let digit = v % 10;
-        print = print || digit != 0;
-        if print {
-            digits.push(char::from(b'0' + u8::try_from(digit).unwrap_or(0)));
-        }
-        v /= 10;
-    }
-    let mut s = String::new();
-    if print {
-        s.push('.');
-        s.extend(digits.iter().rev());
-    }
-    (s, v)
-}
-
 /// Parse a four-digit-year SDK timestamp from a store key.
 #[must_use]
 pub fn parse_time_bytes(bytes: &[u8]) -> Option<Timestamp> {
@@ -215,169 +152,6 @@ pub fn unix_epoch() -> Timestamp {
 #[must_use]
 pub fn format_rfc3339(ts: &Timestamp) -> String {
     utc::format_rfc3339(ts.seconds, ts.nanos)
-}
-
-/// Go's `time.quote`.
-fn time_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        if (c as u32) >= 0x80 || c < ' ' {
-            let mut buf = [0u8; 4];
-            for b in c.encode_utf8(&mut buf).bytes() {
-                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("\\x{b:02x}"));
-            }
-        } else {
-            if c == '"' || c == '\\' {
-                out.push('\\');
-            }
-            out.push(c);
-        }
-    }
-    out.push('"');
-    out
-}
-
-/// Go's `time.ParseDuration` (nanoseconds).
-#[expect(
-    clippy::too_many_lines,
-    clippy::many_single_char_names,
-    reason = "mirrors Go's time.ParseDuration step by step, with its short names"
-)]
-pub fn parse_duration(orig: &str) -> Result<i64, String> {
-    const LIMIT: u64 = 1 << 63;
-    let invalid = || format!("time: invalid duration {}", time_quote(orig));
-    let mut s = orig;
-    let mut neg = false;
-    if let Some(c) = s.chars().next()
-        && (c == '-' || c == '+')
-    {
-        neg = c == '-';
-        s = &s[1..];
-    }
-    if s == "0" {
-        return Ok(0);
-    }
-    if s.is_empty() {
-        return Err(invalid());
-    }
-    let mut d: u64 = 0;
-    while !s.is_empty() {
-        let b0 = s.as_bytes()[0];
-        if !(b0 == b'.' || b0.is_ascii_digit()) {
-            return Err(invalid());
-        }
-        // leadingInt
-        let pl = s.len();
-        let mut v: u64 = 0;
-        let mut i = 0;
-        let bytes = s.as_bytes();
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            if v > LIMIT / 10 {
-                return Err(invalid());
-            }
-            v = v * 10 + u64::from(bytes[i] - b'0');
-            if v > LIMIT {
-                return Err(invalid());
-            }
-            i += 1;
-        }
-        s = &s[i..];
-        let pre = pl != s.len();
-        let mut post = false;
-        let mut f: u64 = 0;
-        let mut scale = 1f64;
-        if s.as_bytes().first() == Some(&b'.') {
-            s = &s[1..];
-            let pl = s.len();
-            let bytes = s.as_bytes();
-            let mut i = 0;
-            let mut overflow = false;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
-                if !overflow {
-                    if f > (LIMIT - 1) / 10 {
-                        overflow = true;
-                    } else {
-                        let y = f * 10 + u64::from(bytes[i] - b'0');
-                        if y > LIMIT {
-                            overflow = true;
-                        } else {
-                            f = y;
-                            scale *= 10.0;
-                        }
-                    }
-                }
-                i += 1;
-            }
-            s = &s[i..];
-            post = pl != s.len();
-        }
-        if !pre && !post {
-            return Err(invalid());
-        }
-        let i = s
-            .bytes()
-            .position(|c| c == b'.' || c.is_ascii_digit())
-            .unwrap_or(s.len());
-        if i == 0 {
-            return Err(format!(
-                "time: missing unit in duration {}",
-                time_quote(orig)
-            ));
-        }
-        let u = &s[..i];
-        s = &s[i..];
-        let unit: u64 = match u {
-            "ns" => 1,
-            "us" | "\u{b5}s" | "\u{3bc}s" => 1_000,
-            "ms" => 1_000_000,
-            "s" => 1_000_000_000,
-            "m" => 60_000_000_000,
-            "h" => 3_600_000_000_000,
-            _ => {
-                return Err(format!(
-                    "time: unknown unit {} in duration {}",
-                    time_quote(u),
-                    time_quote(orig)
-                ));
-            }
-        };
-        if v > LIMIT / unit {
-            return Err(invalid());
-        }
-        v *= unit;
-        if f > 0 {
-            #[expect(
-                clippy::cast_precision_loss,
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "Go adds the fraction with the same float64 math; checked below"
-            )]
-            let add = (f as f64 * (unit as f64 / scale)) as u64;
-            v = v.wrapping_add(add);
-            if v > LIMIT {
-                return Err(invalid());
-            }
-        }
-        d = d.wrapping_add(v);
-        if d > LIMIT {
-            return Err(invalid());
-        }
-    }
-    if neg {
-        #[expect(
-            clippy::cast_possible_wrap,
-            reason = "d is at most 1 << 63; the wrapping negation gives i64::MIN like Go"
-        )]
-        return Ok((d as i64).wrapping_neg());
-    }
-    if d > LIMIT - 1 {
-        return Err(invalid());
-    }
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "d is below 1 << 63 after the check above"
-    )]
-    Ok(d as i64)
 }
 
 #[cfg(test)]
