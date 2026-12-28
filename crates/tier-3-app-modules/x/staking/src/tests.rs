@@ -523,3 +523,75 @@ fn unbonding_entries_follow_the_executing_keeper() {
         }
     }
 }
+
+// Cancellation at the exact deadline preserves the hold and prior slash.
+// One nanosecond later the balance check still precedes the time check.
+#[test]
+fn cancelling_an_unbonding_at_its_deadline_preserves_prior_slashes() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 100), ExecMode::Finalize);
+    setup(&mut ctx);
+    let owner = acc(1);
+    fund(&mut ctx, &owner, 5_000_000);
+    create(&mut ctx, 1, 5_000_000);
+    crate::end_block(&mut ctx).unwrap();
+    let mut ctx = Context::new(ctx.multistore(), header(2, 110), ExecMode::Finalize);
+    let del = x_auth::bech32(&owner).unwrap();
+    let val = crate::addr::val_to_string(&owner).unwrap();
+    crate::handle_undelegate(
+        &mut ctx,
+        &pb::MsgUndelegate {
+            delegator_address: del.clone(),
+            validator_address: val.clone(),
+            amount: coin(1_000_000),
+        },
+    )
+    .unwrap();
+    let mut record = store::get_ubd(&mut ctx, &owner, &owner).unwrap().unwrap();
+    let entry = &mut record.entries[0];
+    // Model three tokens lost to an earlier slash while the entry is on hold.
+    entry.initial_balance = Int::from_u64(1_000_003);
+    entry.unbonding_on_hold_ref_count = 1;
+    let deadline = entry.completion_time;
+    let id = entry.unbonding_id;
+    store::set_ubd(&mut ctx, &record).unwrap();
+    let cancel = |height, amount| pb::MsgCancelUnbondingDelegation {
+        delegator_address: del.clone(),
+        validator_address: val.clone(),
+        creation_height: height,
+        amount: coin(amount),
+    };
+    let mut ctx = Context::new(
+        ctx.multistore(),
+        header(3, deadline.seconds),
+        ExecMode::Finalize,
+    );
+    let err = crate::handle_cancel_unbonding_delegation(&mut ctx, &cancel(1, 1)).unwrap_err();
+    assert_eq!(err.codespace, "sdk");
+    assert_eq!(err.code, 38);
+    crate::handle_cancel_unbonding_delegation(&mut ctx, &cancel(2, 400_000)).unwrap();
+    let current = store::get_ubd(&mut ctx, &owner, &owner).unwrap().unwrap();
+    assert_eq!(current.entries.len(), 1);
+    let entry = &current.entries[0];
+    assert_eq!(entry.initial_balance, Int::from_u64(600_003));
+    assert_eq!(entry.balance, Int::from_u64(600_000));
+    assert_eq!(entry.unbonding_id, id);
+    assert_eq!(entry.unbonding_on_hold_ref_count, 1);
+    assert_eq!(entry.completion_time, deadline);
+    assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from_u64(600_000));
+    let mut late = header(4, deadline.seconds);
+    late.time.nanos = 1;
+    let mut ctx = Context::new(ctx.multistore(), late, ExecMode::Finalize);
+    for (amount, expected) in [(600_001, "greater than"), (600_000, "already processed")] {
+        let err =
+            crate::handle_cancel_unbonding_delegation(&mut ctx, &cancel(2, amount)).unwrap_err();
+        assert_eq!(err.codespace, "sdk");
+        assert_eq!(err.code, 18);
+        assert!(err.log.contains(expected));
+    }
+    assert_eq!(
+        store::get_ubd(&mut ctx, &owner, &owner).unwrap().unwrap(),
+        current
+    );
+    assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from_u64(600_000));
+}
