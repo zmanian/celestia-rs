@@ -186,32 +186,6 @@ pub fn initialize_delegation(ctx: &mut Context<'_>, val: &[u8], del: &[u8]) -> R
     )
 }
 
-fn rewards_between(
-    ctx: &mut Context<'_>,
-    val: &[u8],
-    start: u64,
-    end: u64,
-    stake: &LegacyDec,
-) -> Result<DecCoins> {
-    if start > end {
-        return Err(sdk::error::go_panic(
-            "startingPeriod cannot be greater than endingPeriod",
-        ));
-    }
-    if stake.is_negative() {
-        return Err(sdk::error::go_panic("stake should not be negative"));
-    }
-    let starting = store::historical_for_keeper(ctx, val, start)?;
-    let ending = store::historical_for_keeper(ctx, val, end)?;
-    m(rewards::between(
-        &starting.cumulative_reward_ratio.0,
-        &ending.cumulative_reward_ratio.0,
-        stake,
-    ))?
-    .map(DecCoins)
-    .ok_or_else(|| sdk::error::go_panic("negative rewards should not be possible"))
-}
-
 /// `CalculateDelegationRewards`.
 pub fn calculate_delegation_rewards(
     ctx: &mut Context<'_>,
@@ -227,41 +201,42 @@ pub fn calculate_delegation_rewards(
         reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
     )]
     let height = ctx.header.height as u64;
-    let mut rewards = DecCoins::new();
     if info.height == height {
-        return Ok(rewards);
+        return Ok(DecCoins::new());
     }
-    let mut start_period = info.previous_period;
-    let mut stake = info.stake;
+    let mut accrued = rewards::DelegationRewards::new(info.previous_period, info.stake);
+    let history = |ctx: &mut Context<'_>, period| {
+        store::historical_for_keeper(ctx, &val, period)
+            .map(|record| record.cumulative_reward_ratio.0)
+    };
+    let failure = |error: rewards::AccrualError<sdk::SdkError>| match error {
+        rewards::AccrualError::Source(err) => err,
+        rewards::AccrualError::StakeMismatch => sdk::error::go_panic(format!(
+            "calculated final stake for delegator {} greater than current stake",
+            d.delegator_address
+        )),
+        other => sdk::error::go_panic(other.to_string()),
+    };
     if height > info.height {
-        // Go's handler runs inside the iteration: its reads come before
-        // the `Next` that charges the event's gas (an out-of-gas happens
-        // at the same point).
+        // Both history reads precede the iterator's Next gas charge.
         store::for_each_slash_event_between(
             ctx,
             &val,
             info.height,
             height,
             |ctx, _, period, fraction| {
-                if period > start_period {
-                    let r = rewards_between(ctx, &val, start_period, period, &stake)?;
-                    rewards = rewards.add(&r)?;
-                    stake = m(rewards::after_slash(&stake, &fraction))?;
-                    start_period = period;
-                }
+                accrued
+                    .slash(period, || Ok(fraction), |p| history(ctx, p))
+                    .map_err(failure)?;
                 Ok(false)
             },
         )?;
     }
     let current_stake = v.tokens_from_shares(&d.shares)?;
-    let stake = m(rewards::reconcile_stake(stake, &current_stake))?.ok_or_else(|| {
-        sdk::error::go_panic(format!(
-            "calculated final stake for delegator {} greater than current stake",
-            d.delegator_address
-        ))
-    })?;
-    let r = rewards_between(ctx, &val, start_period, ending_period, &stake)?;
-    rewards.add(&r)
+    accrued
+        .finish(ending_period, &current_stake, |p| history(ctx, p))
+        .map(DecCoins)
+        .map_err(failure)
 }
 
 /// The zero coin of the event of an empty withdrawal: the registered
