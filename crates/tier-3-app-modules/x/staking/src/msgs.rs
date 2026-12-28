@@ -7,6 +7,9 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
+use cosmos_sdk_coins::staking::{
+    Cancellation, CancellationError, UnbondingEntry, cancel_unbonding,
+};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, is_valid_denom};
 use sdk::error::sdk as errs;
@@ -520,41 +523,40 @@ pub fn handle_cancel_unbonding_delegation(
             msg.delegator_address, msg.validator_address
         )));
     };
-    let Some(idx) = ubd
-        .entries
-        .iter()
-        .position(|e| e.creation_height == msg.creation_height)
-    else {
-        return Err(errs::not_found(format!(
-            "unbonding delegation entry is not found at block height {}",
-            msg.creation_height
-        )));
-    };
-    let mut entry = ubd.entries[idx].clone();
-    if entry.balance < amount.amount {
-        return Err(errs::invalid_request(
-            "amount is greater than the unbonding delegation entry balance",
-        ));
-    }
-    if sdk::time::before(&entry.completion_time, &ctx.header.time) {
-        return Err(errs::invalid_request(
-            "unbonding delegation is already processed",
-        ));
-    }
+    let entries = ubd.entries.iter().map(|entry| UnbondingEntry {
+        creation_height: entry.creation_height,
+        completion_ns: sdk::time::to_nanos(&entry.completion_time),
+        initial_balance: &entry.initial_balance,
+        balance: &entry.balance,
+    });
+    let update = cancel_unbonding(
+        entries,
+        msg.creation_height,
+        &amount.amount,
+        sdk::time::to_nanos(&ctx.header.time),
+    )
+    .map_err(|error| match error {
+        CancellationError::Missing(_) => errs::not_found(error.to_string()),
+        CancellationError::Arithmetic(err) => math_err(err),
+        CancellationError::Amount
+        | CancellationError::Height
+        | CancellationError::Insufficient
+        | CancellationError::Completed => errs::invalid_request(error.to_string()),
+    })?;
     delegation::delegate(ctx, &del, &amount.amount, BondStatus::Unbonding, &v, false)?;
-    let rest = entry
-        .balance
-        .checked_sub(&amount.amount)
-        .map_err(math_err)?;
-    if rest.is_zero() {
-        ubd.entries.remove(idx);
-    } else {
-        entry.balance = rest;
-        entry.initial_balance = entry
-            .initial_balance
-            .checked_sub(&amount.amount)
-            .map_err(math_err)?;
-        ubd.entries[idx] = entry;
+    match update {
+        Cancellation::Remove { index } => {
+            ubd.entries.remove(index);
+        }
+        Cancellation::Reduce {
+            index,
+            initial_balance,
+            balance,
+        } => {
+            let entry = &mut ubd.entries[index];
+            entry.initial_balance = initial_balance;
+            entry.balance = balance;
+        }
     }
     if ubd.entries.is_empty() {
         store::remove_ubd(ctx, &ubd)?;
