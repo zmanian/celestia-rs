@@ -174,17 +174,9 @@ pub fn denom_for_this_chain(
     cp_channel: &str,
     denom: &str,
 ) -> String {
-    let cp_prefix = format!("{cp_port}/{cp_channel}/");
-    if let Some(unwound) = denom.strip_prefix(&cp_prefix) {
-        let trace = relay::parse_denom_trace(unwound);
-        if trace.path.is_empty() {
-            return unwound.to_owned();
-        }
-        return x_transfer::ibc_denom(&trace);
-    }
-    x_transfer::ibc_denom(&relay::parse_denom_trace(&format!(
-        "{port}/{channel}/{denom}"
-    )))
+    cosmos_sdk_ibc::IbcGo::V8
+        .receive_denom((cp_port, cp_channel), (port, channel), denom)
+        .bank_denom()
 }
 
 fn parse_amount(s: &str) -> Option<Amount> {
