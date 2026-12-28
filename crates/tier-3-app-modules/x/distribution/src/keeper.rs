@@ -3,7 +3,8 @@
 
 use celestia_proto::celestia_core_proto::abci::VoteInfo;
 use cosmos_sdk_coins::distribution::{
-    self as rewards, Allocation, CommissionStep, Payment, Settlement, Trigger,
+    self as rewards, Allocation, CommissionStep, Payment, Settlement, Trigger, WithdrawalError,
+    WithdrawalSource,
 };
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
@@ -385,39 +386,66 @@ pub fn withdraw_delegation_rewards_for(
     del: &[u8],
     val: &[u8],
 ) -> Result<Coins> {
-    let v = staking_validator(ctx, val)?;
-    let Some(d) = x_staking::store::get_delegation(ctx, del, val)? else {
-        // cosmos-sdk v1.29.4 and v1.31.0 (celestia-app v4.1.0, v5.0.12)
-        // return `stakingKeeper.Delegation`'s error.
-        if !ctx.release().withdraws_outstanding_without_delegation() {
-            return Err(x_staking::errors::no_delegation());
+    withdraw_delegation_rewards_with(ctx, del, val, |ctx, validator, delegation| {
+        withdraw_delegation_rewards(ctx, validator, delegation, true)
+    })
+}
+
+/// Check the staking records before settling an explicit withdrawal. The
+/// application supplies the active delegation payout and its destination
+/// rules. Reinitialize the period only when that payout succeeds.
+pub fn withdraw_delegation_rewards_with(
+    ctx: &mut Context<'_>,
+    del: &[u8],
+    val: &[u8],
+    settle: impl FnOnce(&mut Context<'_>, &Validator, &Delegation) -> Result<Coins>,
+) -> Result<Coins> {
+    let validator = x_staking::store::get_validator(ctx, val)?;
+    let source = rewards::withdrawal_source(ctx.sdk_version(), validator, || {
+        x_staking::store::get_delegation(ctx, del, val)
+    })?;
+    match source {
+        WithdrawalSource::Active {
+            validator,
+            delegation,
+        } => {
+            let paid = settle(ctx, &validator, &delegation)?;
+            initialize_delegation(ctx, val, del)?;
+            Ok(paid)
         }
-        let Some(rewards) = store::get_user_outstanding(ctx, del, val)? else {
-            return Err(errors::empty_delegation_dist_info());
-        };
-        let withdraw_addr = store::get_withdraw_addr(ctx, del)?;
-        let acc = x_auth::get_account(ctx, del)?;
-        if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
-            let now = ctx.header.time;
-            x_auth::vesting::update_schedule_for(ctx.sdk_version(), &mut acc, &now, &rewards)?;
-            x_auth::set_account(ctx, &acc)?;
-            x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &rewards)?;
-        } else {
-            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &rewards)?;
-        }
-        store::remove_user_outstanding(ctx, del, val)?;
-        ctx.events.emit(event(
-            "withdraw_rewards",
-            [
-                ("amount", rewards.to_string()),
-                ("validator", x_staking::addr::val_to_string(val)?),
-                ("delegator", x_auth::bech32(del)?),
-            ],
-        ));
-        return Ok(rewards);
+        WithdrawalSource::Accrued => withdraw_accrued(ctx, del, val),
+        WithdrawalSource::Rejected(error) => Err(match error {
+            WithdrawalError::NoValidator => x_staking::errors::no_validator_found(),
+            WithdrawalError::NoDelegation => x_staking::errors::no_delegation(),
+            WithdrawalError::NoValidatorDistInfo => errors::no_validator_dist_info(),
+            WithdrawalError::EmptyDelegationDistInfo => errors::empty_delegation_dist_info(),
+        }),
+    }
+}
+
+fn withdraw_accrued(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Result<Coins> {
+    let Some(rewards) = store::get_user_outstanding(ctx, del, val)? else {
+        return Err(errors::empty_delegation_dist_info());
     };
-    let rewards = withdraw_delegation_rewards(ctx, &v, &d, true)?;
-    initialize_delegation(ctx, val, del)?;
+    let withdraw_addr = store::get_withdraw_addr(ctx, del)?;
+    let acc = x_auth::get_account(ctx, del)?;
+    if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
+        let now = ctx.header.time;
+        x_auth::vesting::update_schedule_for(ctx.sdk_version(), &mut acc, &now, &rewards)?;
+        x_auth::set_account(ctx, &acc)?;
+        x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &rewards)?;
+    } else {
+        x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &rewards)?;
+    }
+    store::remove_user_outstanding(ctx, del, val)?;
+    ctx.events.emit(event(
+        "withdraw_rewards",
+        [
+            ("amount", rewards.to_string()),
+            ("validator", x_staking::addr::val_to_string(val)?),
+            ("delegator", x_auth::bech32(del)?),
+        ],
+    ));
     Ok(rewards)
 }
 
