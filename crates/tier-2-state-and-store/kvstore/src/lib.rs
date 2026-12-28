@@ -19,6 +19,7 @@ pub use iavl::{CommitInfo, Hash, Version};
 pub mod unwind;
 
 pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig};
+use cosmos_sdk_gas::{ChargeError, TransactionGas};
 
 /// Result alias for key/value store helpers.
 pub type Result<T> = core::result::Result<T, Error>;
@@ -751,11 +752,7 @@ impl Iterator for GasIter<'_> {
 /// Gas meter for store operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GasMeter {
-    limit: Option<Gas>,
-    consumed: Gas,
-    /// The first consumption past the limit: its descriptor and the gas
-    /// consumed after it (Go panics right there with `ErrorOutOfGas`).
-    first_out_of_gas: Option<(&'static str, Gas)>,
+    meter: TransactionGas,
     /// Optional charge trace for Hyperlane's routing-cycle acceleration.
     charges: Option<Vec<(Gas, &'static str)>>,
 }
@@ -765,9 +762,7 @@ impl GasMeter {
     #[must_use]
     pub const fn new(limit: Gas) -> Self {
         Self {
-            limit: Some(limit),
-            consumed: 0,
-            first_out_of_gas: None,
+            meter: TransactionGas::new(limit),
             charges: None,
         }
     }
@@ -776,9 +771,7 @@ impl GasMeter {
     #[must_use]
     pub const fn infinite() -> Self {
         Self {
-            limit: None,
-            consumed: 0,
-            first_out_of_gas: None,
+            meter: TransactionGas::infinite_saturating(),
             charges: None,
         }
     }
@@ -786,13 +779,13 @@ impl GasMeter {
     /// Return the gas limit, if finite.
     #[must_use]
     pub const fn limit(&self) -> Option<Gas> {
-        self.limit
+        self.meter.limit()
     }
 
     /// Return total consumed gas.
     #[must_use]
     pub const fn consumed(&self) -> Gas {
-        self.consumed
+        self.meter.consumed()
     }
 
     /// Records subsequent charges in order, for replaying a routing cycle.
@@ -817,45 +810,37 @@ impl GasMeter {
     /// would have run in Go: the transaction fails with this location.
     #[must_use]
     pub const fn first_out_of_gas(&self) -> Option<(&'static str, Gas)> {
-        self.first_out_of_gas
+        self.meter.first_out_of_gas()
     }
 
     /// Rewinds the consumed gas to the moment of the first out-of-gas
     /// consumption (Go's `GasConsumed()` when the panic was recovered).
     pub fn rewind_to_first_out_of_gas(&mut self) {
-        if let Some((_, consumed)) = self.first_out_of_gas {
-            self.consumed = consumed;
-        }
+        self.meter.rewind_to_first_out_of_gas();
     }
 
     /// Return consumed gas capped at the finite limit.
     #[must_use]
     pub fn consumed_to_limit(&self) -> Gas {
-        self.limit.map_or(self.consumed, |limit| {
-            if self.consumed > limit {
-                limit
-            } else {
-                self.consumed
-            }
-        })
+        self.meter.consumed_to_limit()
     }
 
     /// Return remaining gas for finite meters.
     #[must_use]
     pub fn remaining(&self) -> Option<Gas> {
-        self.limit.map(|limit| limit.saturating_sub(self.consumed))
+        self.meter.remaining()
     }
 
     /// Return true when consumed gas is strictly past the finite limit.
     #[must_use]
     pub fn is_past_limit(&self) -> bool {
-        self.limit.is_some_and(|limit| self.consumed > limit)
+        self.meter.is_past_limit()
     }
 
     /// Return true when consumed gas is greater than or equal to the finite limit.
     #[must_use]
     pub fn is_out_of_gas(&self) -> bool {
-        self.limit.is_some_and(|limit| self.consumed >= limit)
+        self.meter.is_out_of_gas()
     }
 
     /// Consume gas, returning an error if the finite limit is exceeded.
@@ -867,25 +852,24 @@ impl GasMeter {
         if let Some(charges) = &mut self.charges {
             charges.push((amount, descriptor));
         }
-        let Some(next) = self.consumed.checked_add(amount) else {
-            self.consumed = Gas::MAX;
-            return Err(Error::GasOverflow);
-        };
-        self.consumed = next;
-        if let Some(limit) = self.limit
-            && self.consumed > limit
-        {
-            if self.first_out_of_gas.is_none() {
-                self.first_out_of_gas = Some((descriptor, self.consumed));
-                unwind::raise_out_of_gas();
-            }
-            return Err(Error::OutOfGas {
-                descriptor,
+        match self.meter.consume(amount, descriptor) {
+            Ok(()) => Ok(()),
+            Err(ChargeError::Overflow) => Err(Error::GasOverflow),
+            Err(ChargeError::OutOfGas {
                 limit,
-                consumed: self.consumed,
-            });
+                consumed,
+                first,
+            }) => {
+                if first {
+                    unwind::raise_out_of_gas();
+                }
+                Err(Error::OutOfGas {
+                    descriptor,
+                    limit,
+                    consumed,
+                })
+            }
         }
-        Ok(())
     }
 }
 
@@ -1036,6 +1020,46 @@ mod tests {
         let mut inf = GasMeter::infinite();
         assert!(inf.consume(u64::MAX / 2, "x").is_ok());
         assert!(inf.first_out_of_gas().is_none());
+    }
+
+    /// Only the first excess charge triggers unwinding. The trace records all
+    /// attempts, and an unlimited meter saturates on arithmetic overflow.
+    #[test]
+    fn transaction_meter_preserves_trace_and_recovery_boundaries() {
+        use crate::unwind::{Unwind, scope};
+        let mut meter = GasMeter::new(10);
+        meter.record_charges();
+        let (first, event) = scope(|| {
+            assert!(meter.consume(10, "exact").is_ok());
+            assert!(meter.is_out_of_gas());
+            assert!(!meter.is_past_limit());
+            meter.consume(1, "first")
+        });
+        assert_eq!(event, Some(Unwind::OutOfGas));
+        assert_eq!(
+            first,
+            Err(Error::OutOfGas {
+                descriptor: "first",
+                limit: 10,
+                consumed: 11
+            })
+        );
+        let (later, event) = scope(|| meter.consume(3, "later"));
+        assert!(later.is_err());
+        assert_eq!(event, None);
+        assert_eq!(meter.recorded_charges(), 3);
+        assert_eq!(
+            meter.take_charges(),
+            [(10, "exact"), (1, "first"), (3, "later")]
+        );
+        meter.rewind_to_first_out_of_gas();
+        assert_eq!(meter.consumed(), 11);
+        assert_eq!(meter.consumed_to_limit(), 10);
+        let mut meter = GasMeter::infinite();
+        assert!(meter.consume(u64::MAX, "max").is_ok());
+        assert_eq!(meter.consume(1, "overflow"), Err(Error::GasOverflow));
+        assert_eq!(meter.consumed(), u64::MAX);
+        assert_eq!(meter.first_out_of_gas(), None);
     }
 
     #[test]
