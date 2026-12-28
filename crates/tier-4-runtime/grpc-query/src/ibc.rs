@@ -17,7 +17,7 @@ use x_ibc::{errors as ibcerr, host};
 use crate::Router;
 use crate::error::{Code, QResult, QueryError, invalid_arg, not_found};
 use crate::pagination::{filtered_paginate, paginate};
-use crate::util::{ACC, bech32, go_hex_decode, page, validate_denom};
+use crate::util::{ACC, bech32, page, validate_denom};
 
 const IBC: &str = x_ibc::STORE_KEY;
 
@@ -1145,17 +1145,6 @@ fn channel_params(
 // ibc.applications.transfer.v1
 
 /// `ParseHexHash`: Go hex, then `ValidateHash` (empty or 32 bytes).
-fn parse_hex_hash(s: &str) -> Result<Vec<u8>, String> {
-    let b = go_hex_decode(s)?;
-    if !b.is_empty() && b.len() != 32 {
-        return Err(format!(
-            "expected size to be 32 bytes, got {} bytes",
-            b.len()
-        ));
-    }
-    Ok(b)
-}
-
 fn upper_hex(b: &[u8]) -> String {
     use std::fmt::Write;
     b.iter().fold(String::new(), |mut s, x| {
@@ -1168,7 +1157,7 @@ fn denom_trace(
     ctx: &mut Context<'_>,
     req: trpb::QueryDenomTraceRequest,
 ) -> QResult<trpb::QueryDenomTraceResponse> {
-    let hash = parse_hex_hash(req.hash.strip_prefix("ibc/").unwrap_or(&req.hash))
+    let hash = x_transfer::parse_trace_hash(req.hash.strip_prefix("ibc/").unwrap_or(&req.hash))
         .map_err(|e| invalid_arg(format!("invalid denom trace hash: , error: {e}")))?;
     let t = x_transfer::get_denom_trace(ctx, &hash)
         .map_err(ke)?
@@ -1254,7 +1243,7 @@ fn denom_hash(
     let t = x_transfer::relay::parse_denom_trace(&req.trace);
     validate_trace(&t).map_err(invalid_arg)?;
     let hash = x_transfer::denom_trace_hash(&t);
-    let key = [x_transfer::DENOM_TRACE_KEY, hash.as_slice()].concat();
+    let key = x_transfer::trace_key(&hash);
     if !ctx.has(x_transfer::STORE_KEY, &key)? {
         return Err(nf(transfer_trace_not_found(&req.trace)));
     }
