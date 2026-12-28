@@ -23,8 +23,8 @@ use crate::height;
 
 pub use ibc_types::tendermint::KEY_ITERATE_CONSENSUS_STATE_PREFIX;
 use ibc_types::tendermint::{
-    client_key as ckey, consensus_state_key, iteration_key, processed_height_key,
-    processed_time_key,
+    ConsensusUpdate, client_key as ckey, consensus_metadata, consensus_state_key, consensus_update,
+    header_time_in_order, iteration_key, processed_height_key, processed_time_key,
 };
 
 /// `SentinelRoot`.
@@ -145,16 +145,12 @@ pub fn block_time(ctx: &Context<'_>) -> Nanos {
 // Client store
 // ---------------------------------------------------------------------------
 
-fn height_from_iteration_key(k: &[u8]) -> Height {
-    let b = &k[KEY_ITERATE_CONSENSUS_STATE_PREFIX.len()..];
-    let mut rn = [0u8; 8];
-    let mut rh = [0u8; 8];
-    rn.copy_from_slice(&b[..8]);
-    rh.copy_from_slice(&b[8..16]);
-    Height {
-        revision_number: u64::from_be_bytes(rn),
-        revision_height: u64::from_be_bytes(rh),
-    }
+fn height_from_iteration_key(key: &[u8]) -> Result<Height> {
+    // Go reads two uint64 values and ignores any trailing bytes.
+    let len = KEY_ITERATE_CONSENSUS_STATE_PREFIX.len() + 16;
+    key.get(..len)
+        .and_then(ibc_types::tendermint::height_from_iteration_key)
+        .ok_or_else(|| sdk::error::go_panic("invalid consensus state iteration key"))
 }
 
 /// `setClientState`.
@@ -263,21 +259,10 @@ fn set_consensus_metadata_with_values(
     processed_height: &Height,
     processed_time: u64,
 ) -> Result<()> {
-    ctx.set(
-        crate::STORE_KEY,
-        ckey(client_id, &processed_time_key(h)),
-        processed_time.to_be_bytes().to_vec(),
-    )?;
-    ctx.set(
-        crate::STORE_KEY,
-        ckey(client_id, &processed_height_key(h)),
-        height::to_string(processed_height).into_bytes(),
-    )?;
-    ctx.set(
-        crate::STORE_KEY,
-        ckey(client_id, &iteration_key(h)),
-        consensus_state_key(h),
-    )
+    for (key, value) in consensus_metadata(h, processed_height, processed_time) {
+        ctx.set(crate::STORE_KEY, ckey(client_id, &key), value)?;
+    }
+    Ok(())
 }
 
 /// `setConsensusMetadata`: self height and block time.
@@ -899,13 +884,11 @@ pub fn check_for_misbehaviour(
             let t = ts_nanos(cons.timestamp.as_ref());
             let prev = get_previous_consensus_state(ctx, client_id, &hh)?;
             let next = get_next_consensus_state(ctx, client_id, &hh)?;
-            if prev.is_some_and(|p| ts_nanos(p.timestamp.as_ref()) >= t) {
-                return Ok(true);
-            }
-            if next.is_some_and(|n| ts_nanos(n.timestamp.as_ref()) <= t) {
-                return Ok(true);
-            }
-            Ok(false)
+            Ok(!header_time_in_order(
+                prev.map(|p| ts_nanos(p.timestamp.as_ref())),
+                t,
+                next.map(|n| ts_nanos(n.timestamp.as_ref())),
+            ))
         }
         ClientMessage::Misbehaviour(m) => {
             let h1 = m.header_1.clone().unwrap_or_default();
@@ -945,7 +928,7 @@ pub fn prune_oldest_consensus_state(
     if let Some((k, _)) = it.next(ctx)? {
         let h = height_from_iteration_key(
             &k[prefix.len() - KEY_ITERATE_CONSENSUS_STATE_PREFIX.len()..],
-        );
+        )?;
         let cons = get_consensus_state(ctx, client_id, &h)?.ok_or_else(|| {
             sdk::error::go_panic("failed to retrieve consensus state while pruning")
         })?;
@@ -973,11 +956,13 @@ pub fn update_state(
         prune_oldest_consensus_state(ctx, client_id, cs)?;
     }
     let hh = header_height(h)?;
-    if get_consensus_state(ctx, client_id, &hh)?.is_some() {
+    let stored = get_consensus_state(ctx, client_id, &hh)?.is_some();
+    let action = consensus_update(&latest(cs), &hh, stored);
+    if action == ConsensusUpdate::Duplicate {
         return Ok(vec![hh]);
     }
     let mut cs = cs.clone();
-    if height::gt(&hh, &latest(&cs)) {
+    if action == ConsensusUpdate::Advance {
         cs.latest_height = Some(hh);
     }
     let cons = header_consensus_state(h);
