@@ -9,7 +9,7 @@ use std::fmt::Write as _;
 use celestia_proto::Any;
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{DEFAULT_POWER_REDUCTION, ExchangeRate};
+use cosmos_sdk_coins::staking::{DEFAULT_POWER_REDUCTION, ExchangeRate, RedemptionError};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -32,6 +32,15 @@ pub enum Repr {
 #[must_use]
 pub fn math_err(e: math::MathError) -> SdkError {
     sdk::error::go_panic(e.panic_message())
+}
+
+fn redemption_error(error: RedemptionError) -> SdkError {
+    match error {
+        RedemptionError::NoBacking => errors::insufficient_shares(),
+        RedemptionError::ExceedsDelegation => errs::invalid_request("invalid shares amount"),
+        RedemptionError::ExceedsValidator => sdk::error::go_panic(error.to_string()),
+        RedemptionError::Arithmetic(e) => math_err(e),
+    }
 }
 
 pub(crate) fn dec(s: &str, r: Repr) -> Result<LegacyDec> {
@@ -456,26 +465,22 @@ impl Validator {
         Ok(())
     }
 
-    /// `RemoveDelShares`: returns the removed tokens.
+    /// `ValidateUnbondAmount` after loading the validator and delegation.
+    pub(crate) fn unbond_shares(&self, amount: &Int, held: &LegacyDec) -> Result<LegacyDec> {
+        self.exchange_rate()
+            .unbond_shares(amount, held)
+            .map_err(redemption_error)
+    }
+
+    /// `RemoveDelShares` returns the tokens released by the redeemed shares.
     pub fn remove_del_shares(&mut self, del_shares: &LegacyDec) -> Result<Int> {
-        let remaining = self
-            .delegator_shares
-            .checked_sub(del_shares)
-            .map_err(math_err)?;
-        let issued = if remaining.is_zero() {
-            std::mem::replace(&mut self.tokens, Int::zero())
-        } else {
-            let issued = self.tokens_from_shares(del_shares)?.truncate_int();
-            self.tokens = self.tokens.checked_sub(&issued).map_err(math_err)?;
-            if self.tokens.is_negative() {
-                return Err(sdk::error::go_panic(
-                    "attempting to remove more tokens than available in validator",
-                ));
-            }
-            issued
-        };
-        self.delegator_shares = remaining;
-        Ok(issued)
+        let result = self
+            .exchange_rate()
+            .remove_shares(del_shares)
+            .map_err(redemption_error)?;
+        self.tokens = result.tokens;
+        self.delegator_shares = result.shares;
+        Ok(result.payout)
     }
 
     /// `ABCIValidatorUpdate`.
@@ -903,14 +908,42 @@ pub fn update_description(old: &pb::Description, new: &pb::Description) -> Resul
 mod tests {
     use super::*;
 
-    #[test]
-    fn validator_roundtrip_matches_fixture() {
+    fn validator_bytes() -> Vec<u8> {
         // staking 0x21 value at height 1 of the `empty` devnet scenario.
         let hex = "0a3663656c657374696176616c6f70657231736e34617230306b34746e39726838326e6e7878716a72613474357261703764796b6b7a643912430a1d2f636f736d6f732e63727970746f2e656432353531392e5075624b657912220a2067178e96d872300264d24c8bb80c59f63427efed4cf0f5dff43d435c132a54f120032a0a35303030303030303030321c353030303030303030303030303030303030303030303030303030303a060a0476616c304a00524b0a3b0a1231303030303030303030303030303030303012123230303030303030303030303030303030301a113130303030303030303030303030303030120c08aba6bcd60610c6edb1ce025a0131";
-        let b: Vec<u8> = (0..hex.len())
+        (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
+            .collect()
+    }
+
+    // A partial redemption leaves the truncated fraction for the last share holder.
+    #[test]
+    fn redeems_without_overdrawing_the_validator() -> Result<()> {
+        let mut validator = Validator::decode(&validator_bytes())?;
+        validator.tokens = Int::from_u64(7);
+        validator.delegator_shares = LegacyDec::new(3);
+        let shares = validator.unbond_shares(&Int::from_u64(3), &LegacyDec::new(3))?;
+        assert_eq!(validator.remove_del_shares(&shares)?, Int::from_u64(2));
+        let remaining = validator.delegator_shares.clone();
+        let error = validator
+            .unbond_shares(&Int::from_u64(6), &remaining)
+            .unwrap_err();
+        assert_eq!(error, errs::invalid_request("invalid shares amount"));
+        assert_eq!(validator.remove_del_shares(&remaining)?, Int::from_u64(5));
+        assert!(validator.delegator_shares.is_zero());
+        assert!(validator.tokens.is_zero());
+        let error = validator
+            .unbond_shares(&Int::one(), &remaining)
+            .unwrap_err();
+        assert_eq!(error, errors::insufficient_shares());
+        Ok(())
+    }
+
+    // Encoding also preserves the original consensus public key bytes.
+    #[test]
+    fn validator_roundtrip_matches_fixture() {
+        let b = validator_bytes();
         let v = Validator::decode(&b).unwrap();
         assert_eq!(v.tokens, Int::from_u64(5_000_000_000));
         assert_eq!(v.consensus_power().unwrap(), 5000);

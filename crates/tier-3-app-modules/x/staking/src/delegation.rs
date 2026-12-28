@@ -3,7 +3,6 @@
 use math::{Int, LegacyDec};
 use protobuf_wkt::Timestamp;
 use sdk::coins::{Coin, Coins};
-use sdk::error::sdk as errs;
 use sdk::{Context, Result};
 
 use crate::store;
@@ -445,13 +444,5 @@ pub fn validate_unbond_amount(
 ) -> Result<LegacyDec> {
     let v = store::validator(ctx, val)?;
     let d = store::get_delegation(ctx, del, val)?.ok_or_else(errors::no_delegation)?;
-    let mut shares = v.shares_from_tokens(amt)?;
-    let truncated = v.shares_from_tokens_truncated(amt)?;
-    if truncated > d.shares {
-        return Err(errs::invalid_request("invalid shares amount"));
-    }
-    if shares > d.shares {
-        shares = d.shares;
-    }
-    Ok(shares)
+    v.unbond_shares(amt, &d.shares)
 }
