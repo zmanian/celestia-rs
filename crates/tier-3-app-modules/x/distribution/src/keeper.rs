@@ -118,25 +118,20 @@ pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Resul
 /// `incrementReferenceCount`.
 pub fn increment_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<()> {
     let mut h = store::historical_for_keeper(ctx, val, period)?;
-    if h.reference_count > 2 {
-        return Err(sdk::error::go_panic(
-            "reference count should never exceed 2",
-        ));
-    }
-    h.reference_count += 1;
+    h.reference_count = rewards::acquire_reference(ctx.sdk_version(), h.reference_count)
+        .map_err(|err| sdk::error::go_panic(err.to_string()))?;
     store::set_historical(ctx, val, period, &h)
 }
 
 /// `decrementReferenceCount`.
 pub fn decrement_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<()> {
     let mut h = store::historical_for_keeper(ctx, val, period)?;
-    if h.reference_count == 0 {
-        return Err(sdk::error::go_panic("cannot set negative reference count"));
-    }
-    h.reference_count -= 1;
-    if h.reference_count == 0 {
+    let Some(retained) = rewards::release_reference(h.reference_count)
+        .map_err(|err| sdk::error::go_panic(err.to_string()))?
+    else {
         return ctx.delete(crate::STORE_KEY, &store::historical_key(val, period));
-    }
+    };
+    h.reference_count = retained.get();
     store::set_historical(ctx, val, period, &h)
 }
 
