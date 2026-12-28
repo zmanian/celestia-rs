@@ -168,10 +168,7 @@ fn send_validated(ctx: &mut Context<'_>, input: &Input, outputs: &[Output]) -> R
             }
             MultiSendStep::EnsureAccount(out) => {
                 let addr = x_auth::parse_bech32(&out.address)?;
-                if !x_auth::has_account(ctx, &addr)? {
-                    let account = x_auth::new_account_with_address(ctx, &addr)?;
-                    x_auth::set_account(ctx, &account)?;
-                }
+                crate::ensure_account(ctx, &addr)?;
             }
             MultiSendStep::Transfer(out, spelling) => {
                 let addr = x_auth::parse_bech32(&out.address)?;
