@@ -473,3 +473,53 @@ fn registered_but_unsupported_pubkey_types_fail_like_go() {
     let err = crate::handle_create_validator(&mut ctx, &msg).unwrap_err();
     assert_eq!((err.codespace, err.code), ("sdk", 18), "{}", err.log);
 }
+
+// The legacy keeper appends both entries. A wrapped ID in the indexed
+// keeper must still create indexes, merge balances and enqueue both calls.
+#[test]
+fn unbonding_entries_follow_the_executing_keeper() {
+    use crate::{STORE_KEY, delegation::set_ubd_entry, keys};
+
+    let del = acc(1);
+    let val = acc(2);
+    let time = header(40, 1_500).time;
+    for legacy in [true, false] {
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(3));
+        let mut m = ms();
+        let mut ctx = Context::new(&mut m, header(40, 500), ExecMode::Finalize);
+        ctx.set(
+            STORE_KEY,
+            keys::UNBONDING_ID.to_vec(),
+            u64::MAX.to_be_bytes().to_vec(),
+        )
+        .unwrap();
+        for amount in [7u64, 11] {
+            let u = set_ubd_entry(&mut ctx, &del, &val, 40, time, &Int::from(amount)).unwrap();
+            store::insert_ubd_queue(&mut ctx, &u, &time).unwrap();
+        }
+        let u = store::get_ubd(&mut ctx, &del, &val).unwrap().unwrap();
+        let queue = store::get_ubd_queue_time_slice(&mut ctx, &time).unwrap();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(queue[0], queue[1]);
+        let counter = ctx.get(STORE_KEY, keys::UNBONDING_ID).unwrap().unwrap();
+        let primary = ctx.get(STORE_KEY, &keys::unbonding_index(0)).unwrap();
+        let kind = ctx.get(STORE_KEY, &keys::unbonding_type(0)).unwrap();
+        if legacy {
+            assert_eq!(counter, u64::MAX.to_be_bytes());
+            assert_eq!(u.entries.len(), 2);
+            assert_eq!(u.entries[0].balance, Int::from(7u64));
+            assert_eq!(u.entries[1].balance, Int::from(11u64));
+            assert_eq!(primary, None);
+            assert_eq!(kind, None);
+        } else {
+            assert_eq!(counter, 1u64.to_be_bytes());
+            assert_eq!(u.entries.len(), 1);
+            assert_eq!(u.entries[0].balance, Int::from(18u64));
+            assert_eq!(u.entries[0].initial_balance, Int::from(18u64));
+            assert_eq!(u.entries[0].unbonding_id, 0);
+            assert_eq!(primary, Some(keys::ubd(&del, &val)));
+            assert_eq!(kind, Some(1u64.to_be_bytes().to_vec()));
+            assert_eq!(ctx.get(STORE_KEY, &keys::unbonding_index(1)).unwrap(), None);
+        }
+    }
+}
