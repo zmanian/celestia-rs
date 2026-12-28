@@ -80,24 +80,27 @@ pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Resul
             .rewards
             .quo_dec_truncate(&LegacyDec::from_int(&v.tokens))?
     };
-    let prev = rewards.period.wrapping_sub(1);
-    let historical = store::get_historical(ctx, &val, prev)?;
-    // cosmos-sdk v0.52.8 (app version 9) adds without `recover`: the
-    // overflow stays a panic (a halt in BeginBlock); v0.52.12's
-    // `addDecCoins` recovers it into an error.
-    let new_ratio = if sdk::version::release(0).sdk_before_v0_52_12() {
-        historical.cumulative_reward_ratio.add(&current)?
-    } else {
-        sdk::error::recover(|| historical.cumulative_reward_ratio.add(&current))
-            .map_err(|e| sdk::error::internal(format!("reward ratio overflow: {}", e.log)))?
-    };
-    decrement_reference_count(ctx, &val, prev)?;
+    let period = rewards::Period::new(ctx.sdk_version(), rewards.period);
+    let historical = store::historical_for_keeper(ctx, &val, period.previous())?;
+    // The release callback must run at the SDK's original point because
+    // it reads the reference count again and may delete the old key.
+    let ratio = period
+        .close(&historical.cumulative_reward_ratio.0, &current.0, |old| {
+            decrement_reference_count(ctx, &val, old)
+        })
+        .map_err(|error| match error {
+            rewards::PeriodError::Release(error) => error,
+            rewards::PeriodError::Panic(error) => sdk::error::go_panic(error.to_string()),
+            rewards::PeriodError::Recovered(error) => {
+                sdk::error::internal(format!("reward ratio overflow: {error}"))
+            }
+        })?;
     store::set_historical(
         ctx,
         &val,
         rewards.period,
         &HistoricalRewards {
-            cumulative_reward_ratio: new_ratio,
+            cumulative_reward_ratio: DecCoins(ratio),
             reference_count: 1,
         },
     )?;
@@ -106,8 +109,7 @@ pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Resul
         &val,
         &CurrentRewards {
             rewards: DecCoins::new(),
-            // Go adds in `uint64`, which wraps.
-            period: rewards.period.wrapping_add(1),
+            period: period.next(),
         },
     )?;
     Ok(rewards.period)
@@ -115,7 +117,7 @@ pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Resul
 
 /// `incrementReferenceCount`.
 pub fn increment_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<()> {
-    let mut h = store::get_historical(ctx, val, period)?;
+    let mut h = store::historical_for_keeper(ctx, val, period)?;
     if h.reference_count > 2 {
         return Err(sdk::error::go_panic(
             "reference count should never exceed 2",
@@ -127,7 +129,7 @@ pub fn increment_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64)
 
 /// `decrementReferenceCount`.
 pub fn decrement_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<()> {
-    let mut h = store::get_historical(ctx, val, period)?;
+    let mut h = store::historical_for_keeper(ctx, val, period)?;
     if h.reference_count == 0 {
         return Err(sdk::error::go_panic("cannot set negative reference count"));
     }
@@ -201,8 +203,8 @@ fn rewards_between(
     if stake.is_negative() {
         return Err(sdk::error::go_panic("stake should not be negative"));
     }
-    let starting = store::get_historical(ctx, val, start)?;
-    let ending = store::get_historical(ctx, val, end)?;
+    let starting = store::historical_for_keeper(ctx, val, start)?;
+    let ending = store::historical_for_keeper(ctx, val, end)?;
     m(rewards::between(
         &starting.cumulative_reward_ratio.0,
         &ending.cumulative_reward_ratio.0,
