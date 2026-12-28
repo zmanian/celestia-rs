@@ -300,27 +300,36 @@ fn store_with_validator() -> MultiStore {
     m
 }
 
-/// `WithdrawDelegationRewards` for a delegator with no delegation:
-/// cosmos-sdk v1.29.4-sdk-v0.50.14 and v1.31.0-sdk-v0.50.14 (celestia-app
-/// v4.1.0, v5.0.12) return `stakingKeeper.Delegation`'s `ErrNoDelegation`;
-/// v0.51.8 on look for outstanding rewards (`ErrEmptyDelegationDistInfo`
-/// when there are none).
+/// The v0.46 staking keeper returns nil for missing records. The newer
+/// keepers return staking errors. Starting with the v0.51.8 fork, a missing
+/// delegation still permits a lookup of accrued user rewards.
 #[test]
 fn withdraw_without_delegation_follows_the_release() {
     x_staking::set_hooks(Arc::new(crate::Hooks));
     let prev = sdk::version::app_version();
-    for (version, codespace, code) in [
-        (4, "staking", 19),
-        (5, "staking", 19),
-        (6, "distribution", 5),
+    for (version, legacy, namespace, code) in [
+        (3, true, "distribution", 5),
+        (3, false, "distribution", 5),
+        (4, false, "staking", 19),
+        (5, false, "staking", 19),
+        (6, false, "distribution", 5),
+        (12, false, "distribution", 5),
     ] {
         sdk::version::set_app_version(version);
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(version));
         let mut m = store_with_validator();
         let mut ctx = Context::new(&mut m, header(0), ExecMode::Finalize);
-        let op = vec![1u8; 20];
-        let err =
-            crate::keeper::withdraw_delegation_rewards_for(&mut ctx, &[2u8; 20], &op).unwrap_err();
-        assert_eq!((err.codespace, err.code), (codespace, code), "v{version}");
+        let err = crate::keeper::withdraw_delegation_rewards_for(&mut ctx, &[2; 20], &[3; 20])
+            .unwrap_err();
+        let expected = if legacy {
+            ("distribution", 6)
+        } else {
+            ("staking", 3)
+        };
+        assert_eq!((err.codespace, err.code), expected, "v{version}");
+        let err = crate::keeper::withdraw_delegation_rewards_for(&mut ctx, &[2; 20], &[1; 20])
+            .unwrap_err();
+        assert_eq!((err.codespace, err.code), (namespace, code), "v{version}");
     }
     sdk::version::set_app_version(prev);
 }
