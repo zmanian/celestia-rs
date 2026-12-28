@@ -4,6 +4,7 @@
 //! them.
 
 use celestia_proto::celestia::blob::v1::MsgPayForBlobs;
+use cosmos_sdk_gas::ante::{charge_size, simulated_signature_bytes};
 use sdk::Context;
 use sdk::error::sdk as errs;
 use sdk::tx::Tx;
@@ -47,7 +48,7 @@ fn consume_gas_for_tx_size(ctx: &mut Context<'_>, bytes: u64, per_byte_param: u6
     } else {
         crate::basic::TX_SIZE_COST_PER_BYTE
     };
-    consume_gas(ctx, per_byte.wrapping_mul(bytes), "txSize")
+    charge_size(bytes, per_byte, |gas, label| consume_gas(ctx, gas, label))
 }
 
 /// celestia `ConsumeTxSizeGasDecorator` (v3.13.0): reads the auth params
@@ -76,11 +77,8 @@ pub fn consume_tx_size_gas(ctx: &mut Context<'_>, tx: &Tx, simulate: bool) -> R<
             None => PubKey::sim(),
         };
         let key = pk.amino_bytes()?;
-        let sig_len = 1 + crate::pubkey::uvarint(key.len() as u64).len() + key.len() + 1 + 1 + 64;
-        let mut bytes = sig_len as u64 + 6;
-        if matches!(pk, PubKey::Multisig { .. }) {
-            bytes = bytes.wrapping_mul(params.tx_sig_limit);
-        }
+        let limit = matches!(pk, PubKey::Multisig { .. }).then_some(params.tx_sig_limit);
+        let bytes = simulated_signature_bytes(&key, limit);
         consume_gas_for_tx_size(ctx, bytes, params.tx_size_cost_per_byte)?;
     }
     Ok(())
