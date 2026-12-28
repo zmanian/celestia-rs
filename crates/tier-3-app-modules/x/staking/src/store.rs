@@ -737,19 +737,35 @@ pub fn get_historical_info(
     ctx: &mut Context<'_>,
     height: i64,
 ) -> Result<Option<pb::HistoricalInfo>> {
-    ctx.get(STORE_KEY, &historical_info_key(ctx, height))?
-        .map(|b| decode(&b))
-        .transpose()
+    historical_info_at(ctx, &historical_info_key(ctx, height))
+}
+
+fn historical_info_at(ctx: &mut Context<'_>, key: &[u8]) -> Result<Option<pb::HistoricalInfo>> {
+    ctx.get(STORE_KEY, key)?.map(|b| decode(&b)).transpose()
 }
 
 /// The `HistoricalInfo` key of `height` in the executing SDK's layout.
 #[must_use]
 pub fn historical_info_key(ctx: &Context<'_>, height: i64) -> Vec<u8> {
-    if ctx.is_sdk_v046() {
-        keys::historical_info_v046(height)
-    } else {
-        keys::historical_info(height)
-    }
+    cosmos_sdk_store::staking::historical_info(ctx.sdk_version().store_layout(), height)
+}
+
+/// Remove the expired tail and return the destination for this block.
+/// Read and decode each entry first to preserve keeper errors and gas.
+pub(crate) fn prune_history(ctx: &mut Context<'_>) -> Result<Option<Vec<u8>>> {
+    let keep = historical_entries(ctx)?;
+    cosmos_sdk_store::staking::prune_history(
+        ctx.sdk_version().store_layout(),
+        ctx.header.height,
+        keep,
+        |_, key| {
+            if historical_info_at(ctx, key)?.is_none() {
+                return Ok(false);
+            }
+            ctx.delete(STORE_KEY, key)?;
+            Ok(true)
+        },
+    )
 }
 
 /// `SetValidatorUpdates`.
