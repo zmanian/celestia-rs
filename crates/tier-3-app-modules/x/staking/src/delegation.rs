@@ -217,48 +217,40 @@ pub fn complete_unbonding(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Resu
 
 /// `getBeginInfo`: `(completion time, height, complete now)`.
 fn get_begin_info(ctx: &mut Context<'_>, src: &[u8]) -> Result<(Timestamp, i64, bool)> {
-    if ctx.is_sdk_v046() {
-        return get_begin_info_v046(ctx, src);
-    }
-    // Go returns its named `err` here: `ErrNoValidatorFound` when `Unbond`
-    // has just removed the source validator (unbonded, no shares left), so
-    // the redelegation fails.
-    let v = store::get_validator(ctx, src)?.ok_or_else(errors::no_validator_found)?;
-    let unbonding_time = store::unbonding_time(ctx)?;
-    match v.status {
-        BondStatus::Bonded => Ok((
-            sdk::time::add_duration(&ctx.header.time, &unbonding_time),
-            ctx.header.height,
-            false,
-        )),
-        // Go returns its zero `time.Time` (0001-01-01), which the msg
-        // response and the `redelegate` event carry.
-        BondStatus::Unbonded => Ok((sdk::time::go_zero(), 0, true)),
-        BondStatus::Unbonding => Ok((v.unbonding_time, v.unbonding_height, false)),
-        BondStatus::Unspecified => Err(sdk::error::go_panic("unknown validator status")),
-    }
-}
+    use cosmos_sdk_store::staking::{
+        RedelegationSource as Source, RedelegationTiming as Timing, redelegation_timing,
+    };
 
-/// cosmos-sdk v0.46 `getBeginInfo`: a missing source validator counts as
-/// bonded, and only that case reads the unbonding time parameter.
-fn get_begin_info_v046(ctx: &mut Context<'_>, src: &[u8]) -> Result<(Timestamp, i64, bool)> {
-    let status =
-        store::get_validator(ctx, src)?.map(|v| (v.status, v.unbonding_time, v.unbonding_height));
-    match status {
-        None | Some((BondStatus::Bonded, _, _)) => {
-            let unbonding_time = store::unbonding_time(ctx)?;
-            Ok((
-                sdk::time::add_duration(&ctx.header.time, &unbonding_time),
-                ctx.header.height,
-                false,
-            ))
-        }
-        Some((BondStatus::Unbonded, _, _)) => Ok((sdk::time::go_zero(), 0, true)),
-        Some((BondStatus::Unbonding, time, height)) => Ok((time, height, false)),
-        Some((BondStatus::Unspecified, _, _)) => Err(sdk::error::go_panic(format!(
-            "unknown validator status: {}",
-            "BOND_STATUS_UNSPECIFIED"
-        ))),
+    // Unbond can remove the source when it consumes the last shares.
+    // Read it again before deciding whether the SDK loads the duration.
+    let source = match store::get_validator(ctx, src)? {
+        None => Source::Removed,
+        Some(v) => match v.status {
+            BondStatus::Bonded => Source::Bonded,
+            BondStatus::Unbonded => Source::Unbonded,
+            BondStatus::Unbonding => Source::Unbonding {
+                time: v.unbonding_time,
+                height: v.unbonding_height,
+            },
+            BondStatus::Unspecified => Source::UnknownStatus,
+        },
+    };
+    let time = ctx.header.time;
+    let height = ctx.header.height;
+    let outcome = redelegation_timing(
+        ctx.sdk_version(),
+        source,
+        || store::unbonding_time(ctx),
+        |duration| (sdk::time::add_duration(&time, &duration), height),
+    )?;
+    match outcome {
+        Timing::Queue { time, height } => Ok((time, height, false)),
+        Timing::Immediate => Ok((sdk::time::go_zero(), 0, true)),
+        Timing::MissingValidator => Err(errors::no_validator_found()),
+        Timing::UnknownStatus if ctx.is_sdk_v046() => Err(sdk::error::go_panic(
+            "unknown validator status: BOND_STATUS_UNSPECIFIED",
+        )),
+        Timing::UnknownStatus => Err(sdk::error::go_panic("unknown validator status")),
     }
 }
 
