@@ -125,3 +125,38 @@ fn the_v8_trace_preserves_a_client_identifier_in_the_base() {
         token
     ));
 }
+
+/// The processed values belong to the host, even for a retroactive update.
+#[test]
+fn tendermint_history_keeps_the_tip_and_records_the_host_height() {
+    use tendermint::ConsensusUpdate;
+    let h = |revision_number, revision_height| Height {
+        revision_number,
+        revision_height,
+    };
+    let latest = h(5, 30);
+    let gap = h(5, 20);
+    assert_eq!(
+        tendermint::consensus_update(&latest, &gap, false),
+        ConsensusUpdate::Insert,
+    );
+    assert_eq!(
+        tendermint::consensus_update(&latest, &gap, true),
+        ConsensusUpdate::Duplicate,
+    );
+    assert_eq!(
+        tendermint::consensus_update(&latest, &h(6, 1), false),
+        ConsensusUpdate::Advance,
+    );
+    let [time, height, index] = tendermint::consensus_metadata(&gap, &h(9, 64), 555);
+    assert_eq!(time.0, tendermint::processed_time_key(&gap));
+    assert_eq!(time.1, 555_u64.to_be_bytes());
+    assert_eq!(height.0, tendermint::processed_height_key(&gap));
+    assert_eq!(height.1, b"9-64");
+    assert_eq!(tendermint::height_from_iteration_key(&index.0), Some(gap));
+    assert_eq!(index.1, b"consensusStates/5-20");
+    assert_eq!(
+        tendermint::height_from_iteration_key(b"iterateConsensusStates"),
+        None
+    );
+}
