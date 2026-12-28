@@ -508,3 +508,39 @@ fn staking_hook_pays_legacy_and_accrues_modern_whole_coins() {
     }
     sdk::version::set_app_version(prev);
 }
+
+/// The keeper settles fractional-only commission without asking for an
+/// address. Whole coins reach the destination resolver after accounting.
+#[test]
+fn validator_commission_resolves_the_destination_only_after_accounting() {
+    use sdk::dec_coins::{DecCoin, DecCoins};
+
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [1u8; 20];
+    let coins = |s| {
+        DecCoins(vec![DecCoin::new(
+            "utia",
+            LegacyDec::from_str_go(s).unwrap(),
+        )])
+    };
+    store::set_outstanding(&mut ctx, &op, &coins("8.5")).unwrap();
+    store::set_commission(&mut ctx, &op, &coins("0.5")).unwrap();
+    let paid = crate::keeper::withdraw_validator_commission_with(&mut ctx, &op, |_, _| {
+        Err(sdk::error::go_panic("unexpected destination lookup"))
+    })
+    .unwrap();
+    assert!(paid.is_empty());
+    assert_eq!(store::get_commission(&mut ctx, &op).unwrap(), coins("0.5"));
+    assert_eq!(store::get_outstanding(&mut ctx, &op).unwrap(), coins("8.5"));
+
+    store::set_commission(&mut ctx, &op, &coins("3.25")).unwrap();
+    let error = crate::keeper::withdraw_validator_commission_with(&mut ctx, &op, |ctx, val| {
+        assert_eq!(val, op);
+        assert_eq!(store::get_commission(ctx, val)?, coins("0.25"));
+        assert_eq!(store::get_outstanding(ctx, val)?, coins("5.5"));
+        Err(sdk::error::sdk::unauthorized("rejected destination"))
+    })
+    .unwrap_err();
+    assert!(error.log.contains("rejected destination"));
+}
