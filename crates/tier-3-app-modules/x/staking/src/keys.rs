@@ -114,6 +114,12 @@ pub fn ubd(del: &[u8], val: &[u8]) -> Vec<u8> {
     staking::unbonding(&lp(del), &lp(val))
 }
 
+/// The unbonding record followed by its validator indexes in keeper order.
+#[must_use]
+pub fn unbonding_keys(del: &[u8], val: &[u8]) -> staking::RecordKeys<1> {
+    staking::unbonding_keys(&lp(del), &lp(val))
+}
+
 /// `GetUBDsByValIndexKey`.
 #[must_use]
 pub fn ubds_by_val(val: &[u8]) -> Vec<u8> {
@@ -146,6 +152,12 @@ pub fn reds(del: &[u8]) -> Vec<u8> {
 #[must_use]
 pub fn red(del: &[u8], src: &[u8], dst: &[u8]) -> Vec<u8> {
     staking::redelegation(&lp(del), &lp(src), &lp(dst))
+}
+
+/// The redelegation record followed by its validator indexes in keeper order.
+#[must_use]
+pub fn redelegation_keys(del: &[u8], src: &[u8], dst: &[u8]) -> staking::RecordKeys<2> {
+    staking::redelegation_keys(&lp(del), &lp(src), &lp(dst))
 }
 
 /// `GetREDsFromValSrcIndexKey`.

@@ -462,16 +462,20 @@ pub fn set_ubd(ctx: &mut Context<'_>, u: &UnbondingDelegation) -> Result<()> {
     let del = crate::addr::acc_from_string(&u.delegator_address)?;
     let bz = u.encode();
     let val = crate::addr::val_from_string(&u.validator_address)?;
-    ctx.set(STORE_KEY, keys::ubd(&del, &val), bz)?;
-    ctx.set(STORE_KEY, keys::ubd_by_val(&del, &val), Vec::new())
+    for (key, value) in keys::unbonding_keys(&del, &val).into_writes(bz) {
+        ctx.set(STORE_KEY, key, value)?;
+    }
+    Ok(())
 }
 
 /// `RemoveUnbondingDelegation`.
 pub fn remove_ubd(ctx: &mut Context<'_>, u: &UnbondingDelegation) -> Result<()> {
     let del = crate::addr::acc_from_string(&u.delegator_address)?;
     let val = crate::addr::val_from_string(&u.validator_address)?;
-    ctx.delete(STORE_KEY, &keys::ubd(&del, &val))?;
-    ctx.delete(STORE_KEY, &keys::ubd_by_val(&del, &val))
+    for key in keys::unbonding_keys(&del, &val).into_keys() {
+        ctx.delete(STORE_KEY, &key)?;
+    }
+    Ok(())
 }
 
 /// `GetUnbondingDelegationsFromValidator`.
@@ -523,25 +527,19 @@ fn red_addrs(r: &Redelegation) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
 pub fn set_red(ctx: &mut Context<'_>, r: &Redelegation) -> Result<()> {
     let bz = r.encode();
     let (del, src, dst) = red_addrs(r)?;
-    ctx.set(STORE_KEY, keys::red(&del, &src, &dst), bz)?;
-    ctx.set(
-        STORE_KEY,
-        keys::red_by_val_src(&del, &src, &dst),
-        Vec::new(),
-    )?;
-    ctx.set(
-        STORE_KEY,
-        keys::red_by_val_dst(&del, &src, &dst),
-        Vec::new(),
-    )
+    for (key, value) in keys::redelegation_keys(&del, &src, &dst).into_writes(bz) {
+        ctx.set(STORE_KEY, key, value)?;
+    }
+    Ok(())
 }
 
 /// `RemoveRedelegation`.
 pub fn remove_red(ctx: &mut Context<'_>, r: &Redelegation) -> Result<()> {
     let (del, src, dst) = red_addrs(r)?;
-    ctx.delete(STORE_KEY, &keys::red(&del, &src, &dst))?;
-    ctx.delete(STORE_KEY, &keys::red_by_val_src(&del, &src, &dst))?;
-    ctx.delete(STORE_KEY, &keys::red_by_val_dst(&del, &src, &dst))
+    for key in keys::redelegation_keys(&del, &src, &dst).into_keys() {
+        ctx.delete(STORE_KEY, &key)?;
+    }
+    Ok(())
 }
 
 /// `GetRedelegationsFromSrcValidator`.
