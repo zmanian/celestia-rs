@@ -10,34 +10,8 @@ use serde_json::Value;
 /// as `\ufffd`. Returns a Go form (bytes via `gostr::to_go_bytes`).
 #[must_use]
 pub fn escape_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for r in gostr::runes(s) {
-        let Some(c) = r else {
-            out.push_str("\\ufffd");
-            continue;
-        };
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            // Short escapes since Go 1.22.
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => {
-                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("\\u{:04x}", c as u32));
-            }
-            c => gostr::push_char(&mut out, c),
-        }
-    }
-    out.push('"');
+    let mut out = String::with_capacity(s.len().saturating_add(2));
+    cosmos_sdk_json::json_bytes(&mut out, &gostr::to_go_bytes(s), gostr::push_char);
     out
 }
 
