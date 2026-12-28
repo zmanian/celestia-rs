@@ -402,3 +402,39 @@ fn release_order_matches_the_executing_reward_keeper() {
     }
     sdk::version::set_app_version(previous);
 }
+
+#[test]
+fn historical_reference_limit_matches_celestia() {
+    // Celestia checks the old count and so permits the third reference.
+    let mut stores = store_with_validator();
+    let ctx = &mut Context::new(&mut stores, header(1), ExecMode::Finalize);
+    let op = [1; 20];
+    let history = store::HistoricalRewards {
+        cumulative_reward_ratio: sdk::dec_coins::DecCoins::new(),
+        reference_count: 2,
+    };
+    store::set_historical(ctx, &op, 19, &history).unwrap();
+    crate::keeper::increment_reference_count(ctx, &op, 19).unwrap();
+    assert_eq!(
+        store::get_historical(ctx, &op, 19).unwrap().reference_count,
+        3
+    );
+    let err = crate::keeper::increment_reference_count(ctx, &op, 19).unwrap_err();
+    assert!(err.is_panic());
+    assert!(err.log.contains("reference count should never exceed 2"));
+    for count in [2, 1, 0] {
+        crate::keeper::decrement_reference_count(ctx, &op, 19).unwrap();
+        assert_eq!(
+            store::get_historical(ctx, &op, 19).unwrap().reference_count,
+            count
+        );
+    }
+    assert!(
+        ctx.get(crate::STORE_KEY, &store::historical_key(&op, 19))
+            .unwrap()
+            .is_none()
+    );
+    let err = crate::keeper::decrement_reference_count(ctx, &op, 19).unwrap_err();
+    assert!(err.is_panic());
+    assert!(err.log.contains("cannot set negative reference count"));
+}
