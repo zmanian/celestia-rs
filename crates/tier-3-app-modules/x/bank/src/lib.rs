@@ -55,11 +55,14 @@ fn parse_int(b: &[u8]) -> Result<Amount> {
 ///
 /// Fails if it is neither.
 pub fn parse_balance(b: &[u8]) -> Result<Amount> {
-    use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
-    parse_int(b).or_else(|_| {
-        let coin = PbCoin::decode(b).map_err(|e| errs::logic(e.to_string()))?;
-        Amount::parse(&coin.amount).map_err(math_err)
-    })
+    use cosmos_sdk_coins::bank::{BalanceCodec, BalanceError};
+
+    BalanceCodec::Compatible
+        .decode(b)
+        .map_err(|error| match error {
+            BalanceError::Amount(error) => math_err(error),
+            other => errs::logic(other.to_string()),
+        })
 }
 
 /// Params.
