@@ -1,6 +1,7 @@
 //! Stateless and parameter checks: circuit breaker, extension options,
 //! `ValidateBasic`, timeout height, memo and tx-size gas.
 
+use cosmos_sdk_types::tx::{Phase, Rules};
 use sdk::Context;
 use sdk::error::sdk as errs;
 use sdk::tx::Tx;
@@ -97,38 +98,35 @@ pub fn validate_basic(ctx: &Context<'_>, tx: &Tx) -> R<()> {
     Ok(())
 }
 
+/// Phase for the timeout decorators on a committed header. Simulations
+/// run against the check state. Proposal and execution use their block.
+#[must_use]
+pub fn timeout_phase(ctx: &Context<'_>) -> Phase {
+    if crate::is_check_tx(ctx.mode) {
+        Phase::CheckTx
+    } else {
+        Phase::Deliver
+    }
+}
+
 /// `TxTimeoutHeightDecorator`.
 pub fn timeout_height(ctx: &Context<'_>, tx: &Tx) -> R<()> {
-    let t = tx.body.timeout_height;
-    // uint64(ctx.BlockHeight()) > timeoutHeight
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
-    )]
-    let height = ctx.height() as u64;
-    if t > 0 && height > t {
-        return Err(errs::tx_timeout_height(format!(
-            "block height: {}, timeout height: {t}",
-            ctx.height()
-        ))
-        .into());
+    let rules = Rules::for_sdk(ctx.sdk_version());
+    if let Err(err) = rules.check_height(timeout_phase(ctx), ctx.height(), tx.body.timeout_height) {
+        return Err(errs::tx_timeout_height(err.to_string()).into());
     }
     Ok(())
 }
 
-/// `ValidateMemoDecorator`: memo length in bytes against
-/// `MaxMemoCharacters` (params are only read for a non-empty memo).
+/// `ValidateMemoDecorator` counts Go string bytes. The SDK release
+/// determines whether an empty memo incurs the auth parameter read.
 pub fn validate_memo(ctx: &mut Context<'_>, tx: &Tx) -> R<()> {
-    let len = gostr::go_len(&tx.body.memo) as u64;
-    if len > 0 {
-        let params = x_auth::get_params(ctx)?;
-        if len > params.max_memo_characters {
-            return Err(errs::memo_too_large(format!(
-                "maximum number of characters is {} but received {len} characters",
-                params.max_memo_characters
-            ))
-            .into());
-        }
+    let rules = Rules::for_sdk(ctx.sdk_version());
+    let len = gostr::go_len(&tx.body.memo);
+    if let Some(err) = rules.memo_excess(len, || {
+        x_auth::get_params(ctx).map(|params| params.max_memo_characters)
+    })? {
+        return Err(errs::memo_too_large(err.to_string()).into());
     }
     Ok(())
 }
