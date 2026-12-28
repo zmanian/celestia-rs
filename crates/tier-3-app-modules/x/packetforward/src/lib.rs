@@ -14,18 +14,10 @@ use sdk::{Context, Result};
 pub mod memo;
 pub mod middleware;
 
-/// Module name (sic).
-pub const MODULE_NAME: &str = "packetfowardmiddleware";
-/// Store key (sic).
-pub const STORE_KEY: &str = "packetfowardmiddleware";
+pub use cosmos_sdk_ibc::forward::{MODULE_NAME, STORE_KEY, refund_packet_key};
+
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 3;
-
-/// `RefundPacketKey`: `<channel_id>/<port_id>/<sequence>`.
-#[must_use]
-pub fn refund_packet_key(channel_id: &str, port_id: &str, sequence: u64) -> Vec<u8> {
-    format!("{channel_id}/{port_id}/{sequence}").into_bytes()
-}
 
 /// Stores an in-flight packet under `key`.
 pub fn set_in_flight_packet(ctx: &mut Context<'_>, key: &[u8], p: &InFlightPacket) -> Result<()> {

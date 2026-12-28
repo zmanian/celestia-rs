@@ -6,6 +6,7 @@ use celestia_proto::ibc::applications::transfer::v1::MsgTransfer;
 use celestia_proto::ibc::core::channel::v1::{Counterparty, Order, Packet};
 use celestia_proto::ibc::core::client::v1::Height;
 use celestia_proto::packetforward::v1::InFlightPacket;
+use cosmos_sdk_ibc::forward;
 use prost::Message;
 use sdk::coins::{Amount, Coin};
 use sdk::{Context, Result, SdkError};
@@ -16,8 +17,7 @@ use x_transfer::relay::{self, PacketData};
 use crate::memo::{self, ForwardMetadata, Pfm, Recv};
 use crate::{STORE_KEY, refund_packet_key};
 
-/// `DefaultForwardTransferPacketTimeoutTimestamp`: 10 minutes.
-pub const DEFAULT_FORWARD_TIMEOUT_NS: i64 = 600_000_000_000;
+pub use cosmos_sdk_ibc::forward::DEFAULT_FORWARD_TIMEOUT_NS;
 
 /// `packetforward.IBCMiddleware`.
 #[derive(Debug, Clone)]
@@ -47,12 +47,12 @@ impl<A> PacketForwardMiddleware<A> {
     /// timeout that is not positive).
     #[must_use]
     pub fn timeout_and_retries(&self, md: &ForwardMetadata) -> (i64, u8) {
-        let timeout = if md.timeout <= 0 {
-            self.forward_timeout
-        } else {
-            md.timeout
-        };
-        (timeout, md.retries.unwrap_or(self.retries_on_timeout))
+        forward::timeout_and_retries(
+            md.timeout,
+            md.retries,
+            self.forward_timeout,
+            self.retries_on_timeout,
+        )
     }
 }
 
@@ -158,12 +158,11 @@ fn fixed_error_ack() -> String {
 /// `GetReceiver`: `bech32(address.Hash(ModuleName, "<channel>/<sender>")[:20])`.
 #[must_use]
 pub fn get_receiver(channel: &str, original_sender: &str) -> String {
-    let typ = hash::sha256(crate::MODULE_NAME.as_bytes());
-    let mut pre = typ.to_vec();
-    let sender = format!("{channel}/{original_sender}");
-    pre.extend_from_slice(&gostr::to_go_bytes(&sender));
-    let h = hash::sha256(&pre);
-    sdk::address::to_bech32(sdk::address::prefixes().acc, &h[..20])
+    let bytes = forward::receiver_address(
+        &gostr::to_go_bytes(channel),
+        &gostr::to_go_bytes(original_sender),
+    );
+    sdk::address::to_bech32(sdk::address::prefixes().acc, &bytes)
 }
 
 /// `getDenomForThisChain`.
@@ -208,16 +207,7 @@ pub fn forward_msg_transfer(
         Some(Err(e)) => return Err(sdk::error::sdk::json_marshal(e.clone())),
         None => String::new(),
     };
-    #[expect(
-        clippy::cast_sign_loss,
-        clippy::cast_possible_truncation,
-        reason = "Go uses uint64(ctx.BlockTime().UnixNano()); block times fall in 1970 to 2262"
-    )]
-    let now = x_ibc::lightclients::tendermint::block_time(ctx) as i64 as u64;
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(timeout); the timeout is never negative"
-    )]
+    let now = x_ibc::lightclients::tendermint::block_time(ctx);
     Ok(MsgTransfer {
         source_port: md.port.clone(),
         source_channel: md.channel.clone(),
@@ -225,7 +215,7 @@ pub fn forward_msg_transfer(
         sender: sender.to_owned(),
         receiver: md.receiver.clone(),
         timeout_height: Some(Height::default()),
-        timeout_timestamp: now.wrapping_add(timeout as u64),
+        timeout_timestamp: forward::timeout_timestamp(now, timeout),
         memo,
     })
 }
@@ -234,6 +224,32 @@ pub fn forward_msg_transfer(
 thread_local! {
     /// Every `MsgTransfer` sent to the transfer keeper (tests only).
     static SENT: std::cell::RefCell<Vec<MsgTransfer>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Save the original packet before its receiver and memo are changed.
+/// Retries keep this record and decrement the remaining retry count.
+#[must_use]
+pub fn original_packet(
+    src: &Packet,
+    sender: &str,
+    timeout_ns: u64,
+    retries: u8,
+    nonrefundable: bool,
+) -> InFlightPacket {
+    InFlightPacket {
+        original_sender_address: sender.to_owned(),
+        refund_channel_id: src.destination_channel.clone(),
+        refund_port_id: src.destination_port.clone(),
+        packet_src_channel_id: src.source_channel.clone(),
+        packet_src_port_id: src.source_port.clone(),
+        packet_timeout_timestamp: src.timeout_timestamp,
+        packet_timeout_height: x_ibc::height::to_string(&src.timeout_height.unwrap_or_default()),
+        packet_data: src.data.clone(),
+        refund_sequence: src.sequence,
+        retries_remaining: i32::from(retries),
+        timeout: timeout_ns,
+        nonrefundable,
+    }
 }
 
 /// `ForwardTransferPacket`.
@@ -268,26 +284,13 @@ fn forward_transfer_packet(
             p.retries_remaining -= 1;
             p
         }
-        None => InFlightPacket {
-            packet_data: src.data.clone(),
-            original_sender_address: src_sender.to_owned(),
-            refund_channel_id: src.destination_channel.clone(),
-            refund_port_id: src.destination_port.clone(),
-            refund_sequence: src.sequence,
-            packet_src_port_id: src.source_port.clone(),
-            packet_src_channel_id: src.source_channel.clone(),
-            packet_timeout_timestamp: src.timeout_timestamp,
-            packet_timeout_height: x_ibc::height::to_string(
-                &src.timeout_height.unwrap_or_default(),
-            ),
-            retries_remaining: i32::from(max_retries),
-            #[expect(
-                clippy::cast_sign_loss,
-                reason = "mirrors Go's uint64(timeout); the timeout is never negative"
-            )]
-            timeout: timeout as u64,
+        None => original_packet(
+            src,
+            src_sender,
+            timeout.cast_unsigned(),
+            max_retries,
             nonrefundable,
-        },
+        ),
     };
     let key = refund_packet_key(&md.channel, &md.port, res.sequence);
     ctx.set(STORE_KEY, key, ifp.encode_to_vec())
