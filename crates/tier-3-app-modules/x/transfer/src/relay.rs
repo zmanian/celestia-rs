@@ -93,7 +93,7 @@ pub mod errors {
 use cosmos_sdk_ibc::transfer::{self as ics20, DestinationError, VoucherError};
 pub use cosmos_sdk_ibc::transfer::{
     DENOM_PREFIX, MAX_MEMO_BYTES as MAXIMUM_MEMO_LENGTH,
-    MAX_RECEIVER_BYTES as MAXIMUM_RECEIVER_LENGTH,
+    MAX_RECEIVER_BYTES as MAXIMUM_RECEIVER_LENGTH, SendAction,
 };
 
 // ---------------------------------------------------------------------------
@@ -343,6 +343,29 @@ fn is_unbounded(a: &Amount) -> bool {
         == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
 }
 
+/// Applies the outgoing transfer after the chain's send checks and denomination
+/// resolution. The caller selects the action from its ibc-go version's trace.
+pub fn take_tokens(
+    ctx: &mut Context<'_>,
+    sender: &[u8],
+    token: &Coin,
+    action: SendAction,
+) -> Result<()> {
+    match action {
+        SendAction::Escrow(address) => escrow_token(ctx, sender, &address, token),
+        SendAction::Burn => {
+            let amount = coins(token);
+            x_bank::send_from_account_to_module(ctx, sender, MODULE_NAME, &amount)?;
+            x_bank::burn_coins(ctx, MODULE_NAME, &amount).map_err(|e| {
+                sdk::error::go_panic(format!(
+                    "cannot burn coins after a successful send to a module account: {}",
+                    e.log
+                ))
+            })
+        }
+    }
+}
+
 /// `sendTransfer`: returns the packet sequence.
 #[expect(
     clippy::too_many_arguments,
@@ -377,17 +400,8 @@ pub fn send_transfer(
     if is_unbounded(&token.amount) {
         token.amount = x_bank::get_balance(ctx, sender, &token.denom)?.amount;
     }
-    if sender_chain_is_source(port, chan, &full_denom_path) {
-        escrow_token(ctx, sender, &escrow_address(port, chan), &token)?;
-    } else {
-        x_bank::send_from_account_to_module(ctx, sender, MODULE_NAME, &coins(&token))?;
-        x_bank::burn_coins(ctx, MODULE_NAME, &coins(&token)).map_err(|e| {
-            sdk::error::go_panic(format!(
-                "cannot burn coins after a successful send to a module account: {}",
-                e.log
-            ))
-        })?;
-    }
+    let action = SendAction::from_v8_path(port, chan, &full_denom_path);
+    take_tokens(ctx, sender, &token, action)?;
     let data = PacketData {
         denom: full_denom_path,
         amount: token.amount.to_string(),
