@@ -478,38 +478,18 @@ pub fn remove_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
     ctx.delete(STORE_KEY, &pk)
 }
 
-/// `NextAccountNumber` (`Sequence.Next` via `Item.Get` + `Set`).
+/// `NextAccountNumber` with the active keeper's metered reads.
 pub fn next_account_number(ctx: &mut Context<'_>) -> Result<u64> {
-    let sequence_key = cosmos_sdk_store::auth::next_number_key(ctx.sdk_version());
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: `globalAccountNumber` holds a
-        // `gogotypes.UInt64Value`.
-        let n = ctx
-            .get(STORE_KEY, sequence_key)?
-            .map(|b| protobuf_wkt::UInt64Value::decode(b.as_slice()).map(|v| v.value))
-            .transpose()
-            .map_err(|e| errs::logic(e.to_string()))?
-            .unwrap_or(0);
-        let next = protobuf_wkt::UInt64Value {
-            value: n
-                .checked_add(1)
-                .ok_or_else(|| errs::logic("account number overflow"))?,
-        }
-        .encode_to_vec();
-        ctx.set(STORE_KEY, sequence_key.to_vec(), next)?;
-        return Ok(n);
-    }
-    let n = ctx
-        .get(STORE_KEY, sequence_key)?
-        .map(|b| sdk::codec::decode_u64(&b).ok_or_else(|| errs::logic("bad account number")))
-        .transpose()?
-        .unwrap_or(0);
-    ctx.set(
-        STORE_KEY,
-        sequence_key.to_vec(),
-        (n + 1).to_be_bytes().to_vec(),
-    )?;
-    Ok(n)
+    use cosmos_sdk_store::auth::{self, SequenceError};
+
+    let allocation = auth::next_account_number(ctx.sdk_version(), |key| ctx.get(STORE_KEY, key))
+        .map_err(|error| match error {
+            SequenceError::Read(error) => error,
+            SequenceError::InvalidNumber => errs::logic("bad account number"),
+            SequenceError::Legacy(error) => errs::logic(error.to_string()),
+        })?;
+    ctx.set(STORE_KEY, allocation.key.to_vec(), allocation.value)?;
+    Ok(allocation.number)
 }
 
 /// `NewAccountWithAddress`: a `BaseAccount` with the next account number
@@ -638,6 +618,45 @@ mod tests {
         ms.mount(STORE_KEY, Kind::Iavl)?;
         let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
         f(&mut ctx)
+    }
+
+    // Only the first collections allocation falls back to the protobuf key.
+    #[test]
+    fn account_number_continues_from_the_last_legacy_write() -> Result<()> {
+        with_ctx(|ctx| {
+            let old = b"globalAccountNumber";
+            ctx.set(STORE_KEY, old.to_vec(), vec![8, 37])?;
+            {
+                let _v046 = sdk::version::SdkV046Scope::enter(1);
+                assert_eq!(next_account_number(ctx)?, 37);
+            }
+            assert_eq!(ctx.get(STORE_KEY, old)?, Some(vec![8, 38]));
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, None);
+            assert_eq!(next_account_number(ctx)?, 38);
+            assert_eq!(
+                ctx.get(STORE_KEY, &[2])?,
+                Some(39_u64.to_be_bytes().to_vec())
+            );
+            assert_eq!(next_account_number(ctx)?, 39);
+            assert_eq!(ctx.get(STORE_KEY, old)?, Some(vec![8, 38]));
+            Ok(())
+        })
+    }
+
+    // A malformed counter does not authorize allocation from another key.
+    #[test]
+    fn corrupt_account_numbers_do_not_restart_the_sequence() -> Result<()> {
+        with_ctx(|ctx| {
+            let old = b"globalAccountNumber";
+            ctx.set(STORE_KEY, old.to_vec(), vec![8])?;
+            assert!(next_account_number(ctx).is_err());
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, None);
+            ctx.set(STORE_KEY, old.to_vec(), vec![8, 37])?;
+            ctx.set(STORE_KEY, vec![2], vec![0])?;
+            assert!(next_account_number(ctx).is_err());
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, Some(vec![0]));
+            Ok(())
+        })
     }
 
     /// A stored `BaseAccount` at `addr` whose key is a secp256k1 key under
