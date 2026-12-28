@@ -122,15 +122,30 @@ pub fn get_balance(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<Co
     Ok(Coin::with_amount(denom, amount))
 }
 
-/// `GetAllBalances` (denom order).
-pub fn get_all_balances(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
+/// Visit each balance in raw denomination order. Use the metered
+/// prefix iterator for both streaming queries and `GetAllBalances` so
+/// store charging and legacy amount decoding stay identical.
+pub fn visit_balances(
+    ctx: &mut Context<'_>,
+    addr: &[u8],
+    mut visit: impl FnMut(&[u8], Amount) -> Result<()>,
+) -> Result<()> {
     let prefix = bank::balance_prefix(&sdk::codec::length_prefixed(addr));
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
-    let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
-        let denom = gostr::from_go_bytes(&k[prefix.len()..]).into_owned();
-        out.push(Coin::with_amount(denom, parse_balance(&v)?));
+        visit(&k[prefix.len()..], parse_balance(&v)?)?;
     }
+    Ok(())
+}
+
+/// `GetAllBalances` (denom order).
+pub fn get_all_balances(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
+    let mut out = Vec::new();
+    visit_balances(ctx, addr, |denom, amount| {
+        let denom = gostr::from_go_bytes(denom).into_owned();
+        out.push(Coin::with_amount(denom, amount));
+        Ok(())
+    })?;
     Ok(Coins(out))
 }
 
@@ -779,6 +794,52 @@ pub fn export_genesis(ctx: &mut Context<'_>) -> Result<GenesisState> {
 mod tests {
     use super::*;
     use sdk::{ExecMode, Header, Kind, MultiStore};
+
+    // Mixed balance encodings must stream in order and a failed visit stops iteration.
+    #[test]
+    fn visits_balances_in_store_order_and_propagates_the_first_error() {
+        let mut stores = MultiStore::new();
+        stores.mount(STORE_KEY, Kind::Iavl).unwrap();
+        let ctx = &mut Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+        let account = [8; 20];
+        let first = Coin::new("uatom", 13);
+        let second = Coin::new("utia", 7);
+        ctx.set(
+            STORE_KEY,
+            balance_key(&account, &second.denom),
+            b"7".to_vec(),
+        )
+        .unwrap();
+        ctx.set(
+            STORE_KEY,
+            balance_key(&account, &first.denom),
+            first.to_proto().encode_to_vec(),
+        )
+        .unwrap();
+        ctx.set(STORE_KEY, balance_key(&[9; 20], "uosmo"), b"6".to_vec())
+            .unwrap();
+        let expected = Coins(vec![first, second]);
+        let mut seen = Vec::new();
+        visit_balances(ctx, &account, |denom, value| {
+            seen.push(Coin::with_amount(
+                gostr::from_go_bytes(denom).into_owned(),
+                value,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Coins(seen), expected);
+        assert_eq!(get_all_balances(ctx, &account).unwrap(), expected);
+
+        let mut calls = 0;
+        let error = visit_balances(ctx, &account, |_, _| {
+            calls += 1;
+            Err(errs::invalid_request("stop reading balances"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("stop reading balances"));
+        assert_eq!(calls, 1);
+    }
 
     /// Before cosmos-sdk v0.46 a balance was stored as a whole `Coin`.
     #[test]
