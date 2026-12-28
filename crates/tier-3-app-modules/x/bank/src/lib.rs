@@ -346,13 +346,42 @@ pub fn add_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> 
 
 /// `SendCoins`.
 pub fn send_coins(ctx: &mut Context<'_>, from: &[u8], to: &[u8], amt: &Coins) -> Result<()> {
-    sub_unlocked_coins(ctx, from, amt)?;
-    sdk::frozen::check_send(ctx, from, to)?;
-    add_coins(ctx, to, amt)?;
+    use cosmos_sdk_coins::bank::{self, SendStep};
+    use sdk::version::SdkVersion;
+
+    let sdk = ctx.sdk_version();
+    bank::send_coins(sdk, |step| match step {
+        SendStep::Validate => {
+            if !amt.is_valid() {
+                return Err(errs::invalid_coins("").wrap(amt.to_string()));
+            }
+            Ok(())
+        }
+        SendStep::BlockBeforeSend | SendStep::TrackBeforeSend => Err(errs::invalid_request(
+            "bank hooks require the Osmosis keeper",
+        )),
+        SendStep::Debit => sub_unlocked_coins(ctx, from, amt),
+        SendStep::Restrict => {
+            if matches!(sdk, SdkVersion::Celestia(_)) {
+                sdk::frozen::check_send(ctx, from, to)?;
+            }
+            Ok(())
+        }
+        SendStep::Credit => add_coins(ctx, to, amt),
+        SendStep::EnsureAccount => ensure_account(ctx, to),
+        SendStep::Events => send_events(ctx, from, to, amt),
+    })
+}
+
+fn ensure_account(ctx: &mut Context<'_>, to: &[u8]) -> Result<()> {
     if !x_auth::has_account(ctx, to)? {
         let acc = x_auth::new_account_with_address(ctx, to)?;
         x_auth::set_account(ctx, &acc)?;
     }
+    Ok(())
+}
+
+fn send_events(ctx: &mut Context<'_>, from: &[u8], to: &[u8], amt: &Coins) -> Result<()> {
     let from_s = x_auth::bech32(from)?;
     ctx.events.emit(event(
         "transfer",
@@ -862,6 +891,12 @@ mod tests {
             Amount::from_u64(10)
         );
         assert!(x_auth::has_account(&mut ctx, &b)?);
+        let events = ctx.events.take();
+        let kinds: Vec<_> = events.iter().map(|e| e.r#type.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["coin_spent", "coin_received", "transfer", "message"]
+        );
         let err = send_coins(&mut ctx, &a, &b, &Coins(vec![Coin::new("utia", 1)])).unwrap_err();
         assert_eq!(err.code, 5);
         Ok(())
@@ -925,6 +960,10 @@ mod tests {
                 );
                 if let Err(e) = result {
                     assert_eq!((e.codespace, e.code), ("frozen", 2));
+                    // The SDK checks restrictions after debit. The transaction
+                    // cache owns rollback. This test observes it before rollback.
+                    let left = get_balance(&mut ctx, &from, "utia")?;
+                    assert_eq!(left, Coin::new("utia", 9));
                 }
             }
         }
