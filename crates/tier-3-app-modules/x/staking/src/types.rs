@@ -4,6 +4,7 @@
 //! `Marshal()` text (`LegacyDec` as its scaled integer), while proto3 JSON
 //! carries decimal strings; [`Repr`] selects which form a proto holds.
 
+use cosmos_sdk_store::staking::UnbondingId;
 use std::fmt::Write as _;
 
 use celestia_proto::Any;
@@ -641,10 +642,24 @@ impl UnbondingDelegation {
         balance: &Int,
         id: u64,
     ) -> Result<bool> {
-        if let Some(e) = self.entries.iter_mut().find(|e| {
-            e.creation_height == creation_height
-                && sdk::time::cmp(&e.completion_time, &min_time).is_eq()
-        }) {
+        self.add_entry_for(creation_height, min_time, balance, UnbondingId::Indexed(id))
+    }
+
+    pub(crate) fn add_entry_for(
+        &mut self,
+        creation_height: i64,
+        min_time: Timestamp,
+        balance: &Int,
+        id: UnbondingId,
+    ) -> Result<bool> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| (e.creation_height, sdk::time::to_nanos(&e.completion_time)));
+        if let Some(index) =
+            id.merge_index(creation_height, sdk::time::to_nanos(&min_time), entries)
+        {
+            let e = &mut self.entries[index];
             e.balance = e.balance.checked_add(balance).map_err(math_err)?;
             e.initial_balance = e.initial_balance.checked_add(balance).map_err(math_err)?;
             return Ok(false);
@@ -654,7 +669,7 @@ impl UnbondingDelegation {
             completion_time: min_time,
             initial_balance: balance.clone(),
             balance: balance.clone(),
-            unbonding_id: id,
+            unbonding_id: id.value(),
             unbonding_on_hold_ref_count: 0,
         });
         Ok(true)

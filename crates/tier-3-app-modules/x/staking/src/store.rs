@@ -4,6 +4,7 @@
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::base::v1beta1::IntProto;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
+use cosmos_sdk_store::staking::{UnbondingId, UnbondingKind};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::Timestamp;
@@ -668,32 +669,30 @@ pub fn dequeue_all_mature_red_queue(
 
 // ---- unbonding IDs ----
 
-/// `IncrementUnbondingID`.
+/// Allocate before loading the entry. A merge also consumes an ID.
+pub(crate) fn allocate_unbonding_id(ctx: &mut Context<'_>) -> Result<UnbondingId> {
+    let allocated = UnbondingId::next(ctx.sdk_version().store_layout(), |key| {
+        ctx.get(STORE_KEY, key)
+            .map(|b| b.and_then(|bytes| sdk::codec::decode_u64(&bytes)))
+    })?;
+    if let UnbondingId::Indexed(id) = allocated {
+        ctx.set(
+            STORE_KEY,
+            keys::UNBONDING_ID.to_vec(),
+            id.to_be_bytes().to_vec(),
+        )?;
+    }
+    Ok(allocated)
+}
+
+/// `IncrementUnbondingID`. Legacy keepers have no counter and encode zero.
 pub fn increment_unbonding_id(ctx: &mut Context<'_>) -> Result<u64> {
-    let cur = ctx
-        .get(STORE_KEY, keys::UNBONDING_ID)?
-        .and_then(|b| sdk::codec::decode_u64(&b))
-        .unwrap_or(0);
-    let id = cur + 1;
-    ctx.set(
-        STORE_KEY,
-        keys::UNBONDING_ID.to_vec(),
-        id.to_be_bytes().to_vec(),
-    )?;
-    Ok(id)
+    Ok(allocate_unbonding_id(ctx)?.value())
 }
 
 /// `DeleteUnbondingIndex`.
 pub fn delete_unbonding_index(ctx: &mut Context<'_>, id: u64) -> Result<()> {
     ctx.delete(STORE_KEY, &keys::unbonding_index(id))
-}
-
-fn set_unbonding_type(ctx: &mut Context<'_>, id: u64, ty: u64) -> Result<()> {
-    ctx.set(
-        STORE_KEY,
-        keys::unbonding_type(id),
-        ty.to_be_bytes().to_vec(),
-    )
 }
 
 /// `SetUnbondingDelegationByUnbondingID`.
@@ -704,26 +703,31 @@ pub fn set_ubd_by_unbonding_id(
 ) -> Result<()> {
     let del = crate::addr::acc_from_string(&u.delegator_address)?;
     let val = crate::addr::val_from_string(&u.validator_address)?;
-    ctx.set(STORE_KEY, keys::unbonding_index(id), keys::ubd(&del, &val))?;
-    set_unbonding_type(ctx, id, 1)
+    UnbondingId::Indexed(id).write_indexes(
+        UnbondingKind::Delegation,
+        keys::ubd(&del, &val),
+        |k, v| ctx.set(STORE_KEY, k, v),
+    )
 }
 
 /// `SetRedelegationByUnbondingID`.
 pub fn set_red_by_unbonding_id(ctx: &mut Context<'_>, r: &Redelegation, id: u64) -> Result<()> {
     let (del, src, dst) = red_addrs(r)?;
-    ctx.set(
-        STORE_KEY,
-        keys::unbonding_index(id),
+    UnbondingId::Indexed(id).write_indexes(
+        UnbondingKind::Redelegation,
         keys::red(&del, &src, &dst),
-    )?;
-    set_unbonding_type(ctx, id, 2)
+        |k, v| ctx.set(STORE_KEY, k, v),
+    )
 }
 
 /// `SetValidatorByUnbondingID`.
 pub fn set_validator_by_unbonding_id(ctx: &mut Context<'_>, v: &Validator, id: u64) -> Result<()> {
     let op = v.operator()?;
-    ctx.set(STORE_KEY, keys::unbonding_index(id), keys::validator(&op))?;
-    set_unbonding_type(ctx, id, 3)
+    UnbondingId::Indexed(id).write_indexes(
+        UnbondingKind::Validator,
+        keys::validator(&op),
+        |k, v| ctx.set(STORE_KEY, k, v),
+    )
 }
 
 // ---- historical info / validator updates ----
