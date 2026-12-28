@@ -1,6 +1,7 @@
 //! Stateless and parameter checks: circuit breaker, extension options,
 //! `ValidateBasic`, timeout height, memo and tx-size gas.
 
+use cosmos_sdk_gas::ante::{charge_size, simulated_signature_bytes};
 use cosmos_sdk_types::tx::{Phase, Rules};
 use sdk::Context;
 use sdk::error::sdk as errs;
@@ -137,7 +138,9 @@ pub fn validate_memo(ctx: &mut Context<'_>, tx: &Tx) -> R<()> {
 /// signer info's public key (or the placeholder).
 pub fn consume_tx_size_gas(ctx: &mut Context<'_>, tx: &Tx, simulate: bool) -> R<()> {
     let size = ctx.tx_bytes.len() as u64;
-    consume_gas(ctx, TX_SIZE_COST_PER_BYTE.wrapping_mul(size), "txSize")?;
+    charge_size(size, TX_SIZE_COST_PER_BYTE, |gas, label| {
+        consume_gas(ctx, gas, label)
+    })?;
     if simulate {
         let sigs = txview::signatures_v2(tx)?;
         for sig in &sigs {
@@ -145,23 +148,15 @@ pub fn consume_tx_size_gas(ctx: &mut Context<'_>, tx: &Tx, simulate: bool) -> R<
                 continue;
             }
             let pk = sig.pub_key.clone().unwrap_or_else(PubKey::sim);
-            let mut cost = std_signature_amino_len(&pk)? + 6;
-            // celestia reads the params for every incomplete signature.
+            let key = pk.amino_bytes()?;
+            // Celestia reads the params for every incomplete signature.
             let params = x_auth::get_params(ctx)?;
-            if matches!(pk, PubKey::Multisig { .. }) {
-                cost = cost.wrapping_mul(params.tx_sig_limit);
-            }
-            consume_gas(ctx, TX_SIZE_COST_PER_BYTE.wrapping_mul(cost), "txSize")?;
+            let limit = matches!(pk, PubKey::Multisig { .. }).then_some(params.tx_sig_limit);
+            let bytes = simulated_signature_bytes(&key, limit);
+            charge_size(bytes, TX_SIZE_COST_PER_BYTE, |gas, label| {
+                consume_gas(ctx, gas, label)
+            })?;
         }
     }
     Ok(())
-}
-
-/// Length of `legacy.Cdc.MustMarshal(StdSignature{PubKey: pk, Signature:
-/// [64]byte{}})`: field 1 the amino-encoded key, field 2 the signature.
-fn std_signature_amino_len(pk: &PubKey) -> R<u64> {
-    let key = pk.amino_bytes()?;
-    let mut len = 1 + crate::pubkey::uvarint(key.len() as u64).len() + key.len();
-    len += 1 + 1 + 64;
-    Ok(len as u64)
 }

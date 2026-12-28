@@ -280,8 +280,10 @@ pub(crate) fn signature_nodes(data: Option<&SigData>) -> impl Iterator<Item = Op
     })
 }
 
-/// `isIncompleteSignature` for both versions of the simulation decorator.
-pub(crate) fn is_incomplete(data: Option<&SigData>) -> bool {
+/// Whether the size decorator should simulate a signature. Inspect each
+/// multisig child, including nil entries, using the iterative traversal.
+#[must_use]
+pub fn is_incomplete(data: Option<&SigData>) -> bool {
     signature_nodes(data).any(|node| match node {
         None => true,
         Some(SigData::Single { signature, .. }) => signature.is_empty(),

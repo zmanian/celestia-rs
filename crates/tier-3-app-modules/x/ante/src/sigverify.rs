@@ -1,6 +1,7 @@
 //! Signature decorators (cosmos-sdk `x/auth/ante/sigverify.go`).
 
 use base64::Engine as _;
+use cosmos_sdk_gas::ante::{Key, SignatureCosts, SignatureError, charge_signature};
 use prost::Message;
 use sdk::Context;
 use sdk::error::sdk as errs;
@@ -234,24 +235,25 @@ fn consume_sig_gas(
     data: Option<&SigData>,
     params: &celestia_proto::cosmos::auth::v1beta1::Params,
 ) -> R<()> {
-    match pk {
-        Some(PubKey::Ed25519(_)) => {
-            consume_gas(ctx, params.sig_verify_cost_ed25519, "ante verify: ed25519")?;
-            if crate::is_sdk_v053() {
-                return Ok(());
+    let mut charge = |key| {
+        let costs = SignatureCosts {
+            ed25519: params.sig_verify_cost_ed25519,
+            secp256k1: params.sig_verify_cost_secp256k1,
+        };
+        charge_signature(ctx.sdk_version(), key, costs, |gas, label| {
+            consume_gas(ctx, gas, label)
+        })
+        .map_err(|error| match error {
+            SignatureError::Charge(error) => error,
+            SignatureError::UnsupportedEd25519 => {
+                errs::invalid_pub_key("ED25519 public keys are unsupported").into()
             }
-            Err(errs::invalid_pub_key("ED25519 public keys are unsupported").into())
-        }
-        Some(PubKey::Secp256k1(_)) => consume_gas(
-            ctx,
-            params.sig_verify_cost_secp256k1,
-            "ante verify: secp256k1",
-        ),
-        Some(PubKey::Secp256r1(_)) => consume_gas(
-            ctx,
-            params.sig_verify_cost_secp256k1 / 2,
-            "ante verify: secp256r1",
-        ),
+        })
+    };
+    match pk {
+        Some(PubKey::Ed25519(_)) => charge(Key::Ed25519),
+        Some(PubKey::Secp256k1(_)) => charge(Key::Secp256k1),
+        Some(PubKey::Secp256r1(_)) => charge(Key::Secp256r1),
         Some(PubKey::Multisig { keys, .. }) => {
             let Some(SigData::Multi {
                 bitarray,
