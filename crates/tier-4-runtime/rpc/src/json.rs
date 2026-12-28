@@ -5,8 +5,6 @@
 //! `unexpected end of JSON input`, …) and keeps every value's raw text (for
 //! `json.RawMessage` semantics).
 
-use std::fmt::Write as _;
-
 /// A JSON value to be written exactly as Go would.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum J {
@@ -146,30 +144,7 @@ pub fn quote(s: &str) -> String {
 /// `s` is a Go form (`gostr`, e.g. an event attribute or log decoded from
 /// ABCI): each invalid UTF-8 byte is written as `\ufffd`, as Go does.
 fn quote_into(s: &str, out: &mut String) {
-    out.push('"');
-    for r in gostr::runes(s) {
-        let Some(c) = r else {
-            out.push_str("\\ufffd");
-            continue;
-        };
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    cosmos_sdk_json::json_bytes(out, &gostr::to_go_bytes(s), String::push);
 }
 
 /// Go's lossy view of bytes as a string (invalid UTF-8 → U+FFFD per byte).
@@ -200,36 +175,8 @@ pub fn go_string(b: &[u8]) -> String {
 /// JSON.
 #[must_use]
 pub fn compact(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_str = false;
-    let mut esc = false;
-    for c in raw.chars() {
-        if in_str {
-            match c {
-                '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                    let _ = write!(out, "\\u{:04x}", u32::from(c));
-                }
-                _ => out.push(c),
-            }
-            if esc {
-                esc = false;
-            } else if c == '\\' {
-                esc = true;
-            } else if c == '"' {
-                in_str = false;
-            }
-            continue;
-        }
-        match c {
-            ' ' | '\t' | '\n' | '\r' => {}
-            '"' => {
-                in_str = true;
-                out.push(c);
-            }
-            _ => out.push(c),
-        }
-    }
-    out
+    String::from_utf8(cosmos_sdk_json::compact(raw.as_bytes()))
+        .unwrap_or_else(|err| go_string(err.as_bytes()))
 }
 
 /// A parsed JSON value with its raw text.

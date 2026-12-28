@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+cosmos-sdk-json.workspace = true
 txdecode = { path = "../../txdecode" }
 ibc-types = { path = "../../../tier-1-protocol-types/ibc-types" }
 gostr = { path = "../../../tier-0-primitives/gostr" }
