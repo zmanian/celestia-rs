@@ -219,6 +219,20 @@ fn slash_event_handler_runs_before_the_events_iteration_gas() {
     assert_eq!(ctx.gas.consumed() - start, 630);
 }
 
+// The legacy genesis driver initializes the parameter subspace before staking.
+fn seed_legacy_staking(ctx: &mut Context<'_>) {
+    for (key, value) in [
+        ("UnbondingTime", r#""1000000000000""#),
+        ("MaxValidators", "10"),
+        ("MaxEntries", "7"),
+        ("HistoricalEntries", "0"),
+        ("BondDenom", r#""utia""#),
+        ("MinCommissionRate", r#""0.05""#),
+    ] {
+        x_params::set_raw(ctx, "staking", key.as_bytes(), value.as_bytes().to_vec()).unwrap();
+    }
+}
+
 /// A store with one bonded validator whose operator is `[1; 20]`.
 fn store_with_validator() -> MultiStore {
     let mut m = MultiStore::new();
@@ -226,12 +240,17 @@ fn store_with_validator() -> MultiStore {
         x_staking::STORE_KEY,
         crate::STORE_KEY,
         x_auth::STORE_KEY,
+        x_params::STORE_KEY,
         x_bank::STORE_KEY,
     ] {
         m.mount(s, Kind::Iavl).unwrap();
     }
+    m.mount(x_params::TSTORE_KEY, Kind::Transient).unwrap();
     {
         let mut ctx = Context::new(&mut m, header(0), ExecMode::Finalize);
+        if ctx.is_sdk_v046() {
+            seed_legacy_staking(&mut ctx);
+        }
         crate::init_genesis(
         &mut ctx,
         &serde_json::json!({
@@ -437,4 +456,55 @@ fn historical_reference_limit_matches_celestia() {
     let err = crate::keeper::decrement_reference_count(ctx, &op, 19).unwrap_err();
     assert!(err.is_panic());
     assert!(err.log.contains("cannot set negative reference count"));
+}
+
+#[test]
+fn staking_hook_pays_legacy_and_accrues_modern_whole_coins() {
+    use sdk::dec_coins::DecCoins;
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let prev = sdk::version::app_version();
+    for (version, legacy) in [(3, true), (3, false), (4, false), (9, false), (12, false)] {
+        sdk::version::set_app_version(version);
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(version));
+        let mut m = store_with_validator();
+        let mut ctx = Context::new(&mut m, header(2), ExecMode::Finalize);
+        let op = [1u8; 20];
+        let module = x_auth::get_module_account(&mut ctx, crate::MODULE_NAME)
+            .unwrap()
+            .unwrap();
+        let account = x_auth::Account::Module(module).address().unwrap();
+        let fees = Coin::new("utia", 11);
+        x_bank::set_balance(&mut ctx, &account, &fees).unwrap();
+        let tokens = DecCoins::from_coins(&Coins(vec![fees])).unwrap();
+        let val = x_staking::store::get_validator(&mut ctx, &op)
+            .unwrap()
+            .unwrap();
+        let del = x_staking::store::get_delegation(&mut ctx, &op, &op)
+            .unwrap()
+            .unwrap();
+        crate::keeper::allocate_tokens_to_validator(&mut ctx, &val, &tokens).unwrap();
+        let paid = crate::keeper::withdraw_delegation_rewards(&mut ctx, &val, &del, false).unwrap();
+        let accrued = store::get_user_outstanding(&mut ctx, &op, &op).unwrap();
+        let balance = x_bank::get_balance(&mut ctx, &op, "utia").unwrap().amount;
+        if legacy {
+            assert_eq!(paid.to_string(), "9utia");
+            assert_eq!(balance, Int::from_u64(5_000_009));
+            assert!(accrued.is_none());
+        } else {
+            assert_eq!(paid.to_string(), "0utia");
+            assert_eq!(balance, Int::from_u64(5_000_000));
+            assert_eq!(accrued.unwrap().to_string(), "9utia");
+        }
+        assert_eq!(
+            store::get_fee_pool(&mut ctx).unwrap().amount_of("utia"),
+            LegacyDec::from_str_go("0.9").unwrap()
+        );
+        assert_eq!(
+            store::get_outstanding(&mut ctx, &op)
+                .unwrap()
+                .amount_of("utia"),
+            LegacyDec::from_str_go("1.1").unwrap()
+        );
+    }
+    sdk::version::set_app_version(prev);
 }

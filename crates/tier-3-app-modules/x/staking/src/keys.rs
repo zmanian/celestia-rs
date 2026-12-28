@@ -174,7 +174,7 @@ pub fn red_by_val_dst(del: &[u8], src: &[u8], dst: &[u8]) -> Vec<u8> {
 /// `GetREDsByDelToValDstIndexKey`.
 #[must_use]
 pub fn reds_by_del_to_val_dst(del: &[u8], dst: &[u8]) -> Vec<u8> {
-    cat(REDELEGATION_BY_VAL_DST_INDEX, &[&lp(dst), &lp(del)])
+    staking::receiving_redelegations(&lp(del), &lp(dst))
 }
 
 /// `GetREDKeyFromValSrcIndexKey`.
