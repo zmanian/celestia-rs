@@ -100,11 +100,17 @@ fn non_empty_proof(p: &[u8], log: &str) -> Result<()> {
 
 /// `ValidateBasic` of IBC core messages (`None` for other messages).
 #[must_use]
+pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
+    validate_basic_for(host::IbcGo::V8, msg)
+}
+
+/// Check an IBC message using the selected host's identifier rules.
+#[must_use]
 #[expect(
     clippy::too_many_lines,
     reason = "one ValidateBasic check per IBC core message type"
 )]
-pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
+pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
     let url = msg.type_url.as_str();
     macro_rules! vb {
         ($ty:ty, $f:expr) => {
@@ -119,8 +125,8 @@ pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
     });
     vb!(clpb::MsgUpdateClient, |m: &clpb::MsgUpdateClient| {
         check_signer(&m.signer)?;
-        ClientMessage::from_any(m.client_message.as_ref())?.validate_basic()?;
-        host::client_identifier_validator(&m.client_id)
+        ClientMessage::from_any(m.client_message.as_ref())?.validate_basic_for(ibc)?;
+        host::client_identifier_validator_for(ibc, &m.client_id)
     });
     vb!(clpb::MsgUpgradeClient, |m: &clpb::MsgUpgradeClient| {
         client::validate_upgrade_client(m.client_state.as_ref(), m.consensus_state.as_ref())?;
@@ -135,22 +141,22 @@ pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
             ));
         }
         check_signer(&m.signer)?;
-        host::client_identifier_validator(&m.client_id)
+        host::client_identifier_validator_for(ibc, &m.client_id)
     });
     {
         vb!(
             clpb::MsgSubmitMisbehaviour,
             |m: &clpb::MsgSubmitMisbehaviour| {
                 check_signer(&m.signer)?;
-                ClientMessage::from_any(m.misbehaviour.as_ref())?.validate_basic()?;
-                host::client_identifier_validator(&m.client_id)
+                ClientMessage::from_any(m.misbehaviour.as_ref())?.validate_basic_for(ibc)?;
+                host::client_identifier_validator_for(ibc, &m.client_id)
             }
         );
     }
     vb!(clpb::MsgRecoverClient, |m: &clpb::MsgRecoverClient| {
         check_signer(&m.signer)?;
-        host::client_identifier_validator(&m.subject_client_id)?;
-        host::client_identifier_validator(&m.substitute_client_id)?;
+        host::client_identifier_validator_for(ibc, &m.subject_client_id)?;
+        host::client_identifier_validator_for(ibc, &m.substitute_client_id)?;
         if m.subject_client_id == m.substitute_client_id {
             return Err(clerr::invalid_substitute(
                 "subject and substitute clients must be different",
@@ -187,7 +193,7 @@ pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
                     "localhost connection handshakes are disallowed",
                 ));
             }
-            host::client_identifier_validator(&m.client_id)
+            host::client_identifier_validator_for(ibc, &m.client_id)
                 .map_err(|e| e.wrap("invalid client ID"))?;
             let cp = m.counterparty.clone().unwrap_or_default();
             if !cp.connection_id.is_empty() {
@@ -200,7 +206,7 @@ pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
                     .map_err(|e| e.wrap("basic validation of the provided version failed"))?;
             }
             check_signer(&m.signer)?;
-            connection::validate_counterparty(&cp)
+            connection::validate_counterparty_for(ibc, &cp)
         }
     );
     vb!(
@@ -220,7 +226,7 @@ pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
                     "previous connection identifier must be empty, this field has been deprecated as crossing hellos are no longer supported",
                 ));
             }
-            host::client_identifier_validator(&m.client_id)
+            host::client_identifier_validator_for(ibc, &m.client_id)
                 .map_err(|e| e.wrap("invalid client ID"))?;
             let cp = m.counterparty.clone().unwrap_or_default();
             host::connection_identifier_validator(&cp.connection_id)
@@ -235,7 +241,7 @@ pub fn validate_basic(msg: &Any) -> Option<Result<()>> {
             }
             non_empty_proof(&m.proof_init, "cannot submit an empty proof init")?;
             check_signer(&m.signer)?;
-            connection::validate_counterparty(&cp)
+            connection::validate_counterparty_for(ibc, &cp)
         }
     );
     vb!(
