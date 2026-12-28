@@ -8,7 +8,9 @@ use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as staking;
 use celestia_proto::cosmos::staking::v1beta1::stake_authorization::Policy;
 use celestia_proto::ibc::applications::transfer::v1 as ibc_transfer;
+pub use cosmos_sdk_coins::LIST_GAS_PER_ITERATION;
 use cosmos_sdk_coins::bank::{RemainingLimit, SendDecision};
+use cosmos_sdk_coins::staking::{StakeLimitError, StakeUpdate, ValidatorPolicy};
 use prost::{Message, Name};
 use sdk::address::undefined;
 use sdk::coins::{Coin, Coins};
@@ -16,9 +18,6 @@ use sdk::error::sdk as sdkerr;
 use sdk::{Context, Result, SdkError};
 
 use crate::errors;
-
-/// Gas per allow/deny-list iteration of the bank and staking authorizations.
-pub const LIST_GAS_PER_ITERATION: u64 = 10;
 
 /// A decoded authorization.
 #[derive(Debug, Clone, PartialEq)]
@@ -180,12 +179,6 @@ impl Authorization {
             Self::Transfer(a) => accept_transfer(ctx, a, msg),
         }
     }
-}
-
-fn consume(ctx: &mut Context<'_>, desc: &'static str) -> Result<()> {
-    ctx.gas
-        .consume(LIST_GAS_PER_ITERATION, desc)
-        .map_err(|_| sdkerr::out_of_gas(""))
 }
 
 fn accept_send(ctx: &mut Context<'_>, a: &SendAuthorization, msg: &Any) -> Result<AcceptResponse> {
@@ -437,72 +430,47 @@ fn accept_stake(
         _ => return Err(sdkerr::invalid_request("unknown msg type")),
     };
     let amount = Coin::from_proto(&amount.unwrap_or_default())?;
-    let (allow, deny): (&[String], &[String]) = match &a.policy {
-        Some(Policy::AllowList(v)) => (&v.address, &[]),
-        Some(Policy::DenyList(v)) => (&[], &v.address),
-        None => (&[], &[]),
+    let policy = match &a.policy {
+        Some(Policy::AllowList(v)) => ValidatorPolicy::Allow(&v.address),
+        Some(Policy::DenyList(v)) => ValidatorPolicy::Deny(&v.address),
+        None => ValidatorPolicy::Allow(&[]),
     };
-    let mut exists = false;
-    for v in allow {
-        consume(ctx, "stake authorization")?;
-        if *v == val {
-            exists = true;
-            break;
-        }
-    }
-    for v in deny {
-        consume(ctx, "stake authorization")?;
-        if *v == val {
-            return Err(sdkerr::unauthorized(format!(
-                "cannot delegate/undelegate to {v} validator"
-            )));
-        }
-    }
-    if !allow.is_empty() && !exists {
+    let allowed = policy.permits(&val, |cost| {
+        ctx.gas
+            .consume(cost, "stake authorization")
+            .map_err(|_| sdkerr::out_of_gas(""))
+    })?;
+    if !allowed {
         return Err(sdkerr::unauthorized(format!(
             "cannot delegate/undelegate to {val} validator"
         )));
     }
-    let Some(max) = &a.max_tokens else {
-        return Ok(AcceptResponse {
-            accept: true,
-            delete: false,
-            updated: Some(Authorization::Stake(staking::StakeAuthorization {
-                max_tokens: None,
-                authorization_type: a.authorization_type,
-                policy: a.policy.clone(),
-            })),
-        });
+    let max = a.max_tokens.as_ref().map(Coin::from_proto).transpose()?;
+    let update = StakeUpdate::spend(
+        ctx.sdk_version(),
+        max.as_ref().map(|coin| (coin.denom.as_str(), &coin.amount)),
+        (&amount.denom, &amount.amount),
+    )
+    .map_err(|error| match error {
+        StakeLimitError::Arithmetic(e) => sdk::error::go_panic(e.to_string()),
+        _ => undefined(error.to_string()),
+    })?;
+    let max_tokens = match update {
+        StakeUpdate::Unlimited => None,
+        StakeUpdate::Remaining(left) => Some(Coin::with_amount(amount.denom, left).to_proto()),
+        StakeUpdate::Delete => {
+            return Ok(AcceptResponse {
+                accept: true,
+                delete: true,
+                updated: None,
+            });
+        }
     };
-    let max = Coin::from_proto(max)?;
-    if max.denom != amount.denom {
-        return Err(undefined(format!(
-            "invalid coin denoms: {}, {}",
-            max.denom, amount.denom
-        )));
-    }
-    let left = max
-        .amount
-        .checked_sub(&amount.amount)
-        .map_err(|e| sdk::error::go_panic(e.to_string()))?;
-    if left.is_negative() {
-        return Err(undefined(format!(
-            "negative coin amount: {left}{}",
-            max.denom
-        )));
-    }
-    if left.is_zero() {
-        return Ok(AcceptResponse {
-            accept: true,
-            delete: true,
-            updated: None,
-        });
-    }
     Ok(AcceptResponse {
         accept: true,
         delete: false,
         updated: Some(Authorization::Stake(staking::StakeAuthorization {
-            max_tokens: Some(Coin::with_amount(max.denom, left).to_proto()),
+            max_tokens,
             authorization_type: a.authorization_type,
             policy: a.policy.clone(),
         })),

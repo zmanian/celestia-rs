@@ -5,15 +5,14 @@ pub use cosmos_sdk_store::staking::{
     DELEGATION, DELEGATION_BY_VAL_INDEX, HISTORICAL_INFO, LAST_TOTAL_POWER, LAST_VALIDATOR_POWER,
     PARAMS, REDELEGATION, REDELEGATION_BY_VAL_DST_INDEX, REDELEGATION_BY_VAL_SRC_INDEX,
     REDELEGATION_QUEUE, UNBONDING_DELEGATION, UNBONDING_DELEGATION_BY_VAL_INDEX, UNBONDING_ID,
-    UNBONDING_INDEX, UNBONDING_QUEUE, UNBONDING_TYPE, VALIDATOR_UPDATES, VALIDATORS,
-    VALIDATORS_BY_CONS_ADDR, VALIDATORS_BY_POWER_INDEX, unbonding_index, unbonding_type,
+    UNBONDING_INDEX, UNBONDING_QUEUE, UNBONDING_TYPE, VALIDATOR_QUEUE, VALIDATOR_UPDATES,
+    VALIDATORS, VALIDATORS_BY_CONS_ADDR, VALIDATORS_BY_POWER_INDEX, unbonding_index,
+    unbonding_type,
 };
 use protobuf_wkt::Timestamp;
 use sdk::codec::length_prefixed as lp;
 use sdk::version::StoreLayout;
 
-/// Validator queue.
-pub const VALIDATOR_QUEUE: u8 = 0x43;
 /// Lazy migration cursor for the delegations-by-validator index.
 pub const NEXT_MIGRATE_DELEGATIONS_BY_VALIDATOR_INDEX: &[u8] = &[0x81];
 /// Lazy migration cursor for historical info keys.
@@ -200,29 +199,14 @@ pub fn red_queue(t: &Timestamp) -> Vec<u8> {
 /// `GetValidatorQueueKey`.
 #[must_use]
 pub fn validator_queue(t: &Timestamp, height: i64) -> Vec<u8> {
-    let tb = sdk::time::format_time_bytes(t);
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(height) in the key"
-    )]
-    let h = (height as u64).to_be_bytes();
-    cat(
-        VALIDATOR_QUEUE,
-        &[&(tb.len() as u64).to_be_bytes(), &tb, &h],
-    )
+    staking::validator_queue(&sdk::time::format_time_bytes(t), height)
 }
 
-/// `ParseValidatorQueueKey`: `(time bytes, height)`.
+/// Decode the SDK time bytes and signed height of a validator queue key.
 #[must_use]
 pub fn parse_validator_queue(key: &[u8]) -> Option<(Vec<u8>, i64)> {
-    let len = usize::try_from(u64::from_be_bytes(key.get(1..9)?.try_into().ok()?)).ok()?;
-    let tb = key.get(9..9 + len)?.to_vec();
-    let h = u64::from_be_bytes(key.get(9 + len..)?.try_into().ok()?);
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "mirrors Go's int64 cast of the height in the key"
-    )]
-    Some((tb, h as i64))
+    let entry = staking::ValidatorQueueKey::parse(key)?;
+    Some((entry.time.to_vec(), entry.height))
 }
 
 /// `GetHistoricalInfoKey`.
