@@ -6,11 +6,10 @@
 
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::vesting::v1beta1 as pb;
-use cosmos_sdk_coins::vesting::{Delegated, Release, Schedule};
+use cosmos_sdk_coins::vesting::{Delegated, DelegatedCoins, Release, Schedule};
 use protobuf_wkt::Timestamp;
 use sdk::coins::{Amount, Coin, Coins};
 use sdk::{Result, SdkError};
-use std::collections::BTreeMap;
 
 use crate::Account;
 
@@ -177,36 +176,22 @@ pub fn locked_coins(acc: &Account, now: &Timestamp) -> Result<Option<Coins>> {
 fn track(
     base: &mut pb::BaseVestingAccount,
     amount: &Coins,
-    mut change: impl FnMut(&Delegated, &Coin) -> Result<Delegated>,
+    change: impl FnMut(&Delegated, &Coin) -> Result<Delegated>,
 ) -> Result<()> {
     if amount.is_empty() {
         return Ok(());
     }
     // Decode each collection once. Assemble the two sorted SDK coin sets
     // only after every denomination has passed its balance checks.
-    let mut tracked = BTreeMap::<String, Delegated>::new();
-    for c in coins(&base.delegated_vesting)?.0 {
-        tracked.entry(c.denom).or_default().vesting = c.amount;
-    }
-    for c in coins(&base.delegated_free)?.0 {
-        tracked.entry(c.denom).or_default().free = c.amount;
-    }
-    for coin in amount {
-        let state = tracked.entry(coin.denom.clone()).or_default();
-        *state = change(state, coin)?;
-    }
-    base.delegated_vesting.clear();
-    base.delegated_free.clear();
-    for (denom, state) in tracked {
-        if !state.vesting.is_zero() {
-            base.delegated_vesting
-                .push(Coin::with_amount(&denom, state.vesting).to_proto());
-        }
-        if !state.free.is_zero() {
-            base.delegated_free
-                .push(Coin::with_amount(denom, state.free).to_proto());
-        }
-    }
+    let amounts = |values: Coins| values.0.into_iter().map(|c| (c.denom, c.amount));
+    let tracked = DelegatedCoins::track(
+        amounts(coins(&base.delegated_vesting)?),
+        amounts(coins(&base.delegated_free)?),
+        amount.iter().map(|coin| (coin.denom.as_str(), coin)),
+        change,
+    )?;
+    (base.delegated_vesting, base.delegated_free) =
+        tracked.into_coins(|denom, value| Coin::with_amount(denom, value).to_proto());
     Ok(())
 }
 

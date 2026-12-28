@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use celestia_proto::Any;
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{DEFAULT_POWER_REDUCTION, ExchangeRate, RedemptionError};
+use cosmos_sdk_coins::staking::{ExchangeRate, PowerReduction, RedemptionError};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -73,23 +73,26 @@ pub fn int_str(i: &Int) -> String {
 /// `sdk.DefaultPowerReduction` (10^6).
 #[must_use]
 pub fn power_reduction() -> Int {
-    Int::from_u64(DEFAULT_POWER_REDUCTION)
+    PowerReduction::default().units
 }
 
 /// `sdk.TokensToConsensusPower`.
 pub fn tokens_to_consensus_power(tokens: &Int) -> Result<i64> {
-    tokens
-        .checked_quo(&power_reduction())
-        .map_err(math_err)?
-        .to_i64()
-        .ok_or_else(|| sdk::error::go_panic("Int64() out of bound"))
+    PowerReduction::default()
+        .potential(tokens)
+        .map_err(power_error)
+}
+
+fn power_error(error: math::MathError) -> SdkError {
+    match error {
+        math::MathError::ConversionOutOfRange => sdk::error::go_panic("Int64() out of bound"),
+        other => math_err(other),
+    }
 }
 
 /// `sdk.TokensFromConsensusPower`.
 pub fn tokens_from_consensus_power(power: i64) -> Result<Int> {
-    Int::from_i64(power)
-        .checked_mul(&power_reduction())
-        .map_err(math_err)
+    PowerReduction::default().tokens(power).map_err(math_err)
 }
 
 /// Validator bond status.
@@ -423,11 +426,9 @@ impl Validator {
 
     /// `ConsensusPower`.
     pub fn consensus_power(&self) -> Result<i64> {
-        if self.is_bonded() {
-            self.potential_consensus_power()
-        } else {
-            Ok(0)
-        }
+        PowerReduction::default()
+            .consensus(&self.tokens, self.is_bonded())
+            .map_err(power_error)
     }
 
     /// `PotentialConsensusPower`.
@@ -968,6 +969,22 @@ mod tests {
             crate::addr::cons_to_string(&v.cons_addr().unwrap()).unwrap(),
             "celestiavalcons130ac546luk0yh33fteucdqpzxy575z02jyus7k"
         );
+    }
+
+    // Only the candidate index uses the potential power of an inactive
+    // validator. Its active power stays zero without a narrowing conversion.
+    #[test]
+    fn inactive_validator_skips_power_narrowing() {
+        let mut v = Validator::decode(&validator_bytes()).unwrap();
+        let maximum = tokens_from_consensus_power(i64::MAX).unwrap();
+        assert_eq!(tokens_to_consensus_power(&maximum).unwrap(), i64::MAX);
+        v.tokens = maximum.checked_add(&power_reduction()).unwrap();
+        v.status = BondStatus::Unbonding;
+        assert_eq!(v.consensus_power().unwrap(), 0);
+        let error = v.potential_consensus_power().unwrap_err();
+        assert_eq!(error.log, "Int64() out of bound");
+        v.status = BondStatus::Bonded;
+        assert_eq!(v.consensus_power().unwrap_err().log, error.log);
     }
 
     // Found by `fuzz-diff deliver` (security.md 69): a gov proposal whose
