@@ -36,19 +36,8 @@ pub fn max_tx_size(ctx: &Context<'_>) -> R<()> {
     Ok(())
 }
 
-/// `ValidateMemoDecorator`: reads the auth params for every tx.
-pub fn validate_memo(ctx: &mut Context<'_>, tx: &Tx) -> R<()> {
-    let params = x_auth::get_params(ctx)?;
-    let len = gostr::go_len(&tx.body.memo) as u64;
-    if len > params.max_memo_characters {
-        return Err(errs::memo_too_large(format!(
-            "maximum number of characters is {} but received {len} characters",
-            params.max_memo_characters
-        ))
-        .into());
-    }
-    Ok(())
-}
+// The v0.46 driver selects the eager auth parameter read in the shared check.
+pub use crate::basic::validate_memo;
 
 /// celestia `consumeGasForTxSize`: the auth param `TxSizeCostPerByte` up
 /// to app version 2, the versioned constant (10) from app version 3.
