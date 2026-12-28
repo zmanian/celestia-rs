@@ -595,3 +595,63 @@ fn cancelling_an_unbonding_at_its_deadline_preserves_prior_slashes() {
     );
     assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from_u64(600_000));
 }
+
+// The staking keeper stops at a gap when the retention window shrinks.
+// Equal powers use the consensus keys even when operator order differs.
+#[test]
+fn history_prunes_until_a_gap_and_orders_equal_power_by_consensus_address() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    for n in [1, 2] {
+        fund(&mut ctx, &acc(n), 10_000_000);
+        create(&mut ctx, n, 5_000_000);
+    }
+    assert_eq!(crate::end_block(&mut ctx).unwrap().len(), 2);
+    // Re-create a contiguous expired tail with a gap at height four.
+    // The test genesis keeps three entries at the current height ten.
+    for height in [3, 5, 6, 7, 8] {
+        let key = store::historical_info_key(&ctx, height);
+        ctx.set(
+            crate::STORE_KEY,
+            key,
+            prost::Message::encode_to_vec(&pb::HistoricalInfo::default()),
+        )
+        .unwrap();
+    }
+    let mut ctx = Context::new(ctx.multistore(), header(10, 1_000_010), ExecMode::Finalize);
+    crate::abci::track_historical_info(&mut ctx).unwrap();
+    for height in [3, 8] {
+        assert!(
+            store::get_historical_info(&mut ctx, height)
+                .unwrap()
+                .is_some()
+        );
+    }
+    for height in [4, 5, 6, 7] {
+        assert!(
+            store::get_historical_info(&mut ctx, height)
+                .unwrap()
+                .is_none()
+        );
+    }
+    let info = store::get_historical_info(&mut ctx, 10).unwrap().unwrap();
+    assert_eq!(info.header.unwrap().height, 10);
+    assert_eq!(info.valset.len(), 2);
+    let mut validators = store::get_last_validators(&mut ctx).unwrap();
+    validators.sort_by_key(|v| v.cons_addr().unwrap());
+    assert_eq!(
+        info.valset[0].operator_address,
+        validators[0].to_proto().operator_address
+    );
+    assert_eq!(
+        info.valset[1].operator_address,
+        validators[1].to_proto().operator_address
+    );
+
+    let mut params = store::get_params(&mut ctx).unwrap();
+    params.historical_entries = 0;
+    store::set_params(&mut ctx, &params).unwrap();
+    crate::abci::track_historical_info(&mut ctx).unwrap();
+    assert!(store::get_historical_info(&mut ctx, 10).unwrap().is_none());
+}
