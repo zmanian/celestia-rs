@@ -565,16 +565,13 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
     let amount = Amount::parse(&data.amount).map_err(|_| {
         errors::invalid_amount(&format!("unable to parse transfer amount: {}", data.amount))
     })?;
-    if receiver_chain_is_source(&p.source_port, &p.source_channel, &data.denom) {
-        let prefix = format!("{}/{}/", p.source_port, p.source_channel);
-        let unprefixed = &data.denom[prefix.len()..];
-        let trace = parse_denom_trace(unprefixed);
-        let denom = if trace.path.is_empty() {
-            unprefixed.to_owned()
-        } else {
-            ibc_denom(&trace)
-        };
-        let token = new_coin(&denom, amount)?;
+    let local = cosmos_sdk_ibc::IbcGo::V8.receive_denom(
+        (&p.source_port, &p.source_channel),
+        (&p.destination_port, &p.destination_channel),
+        &data.denom,
+    );
+    if local.action == ics20::ReceiveAction::Unescrow {
+        let token = new_coin(&local.bank_denom(), amount)?;
         if x_bank::is_blocked(&receiver) {
             return Err(ierr::unauthorized(format!(
                 "{} is not allowed to receive funds",
@@ -584,11 +581,10 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
         let escrow = escrow_address(&p.destination_port, &p.destination_channel);
         return unescrow_token(ctx, &escrow, &receiver, &token);
     }
-    let prefixed = format!(
-        "{}/{}/{}",
-        p.destination_port, p.destination_channel, data.denom
-    );
-    let trace = parse_denom_trace(&prefixed);
+    let trace = DenomTrace {
+        path: local.path,
+        base_denom: local.base,
+    };
     let hash = denom_trace_hash(&trace);
     if !has_denom_trace(ctx, &hash)? {
         set_denom_trace(ctx, &trace)?;
