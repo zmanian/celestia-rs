@@ -40,6 +40,7 @@ fn dec(s: &str) -> String {
     reason = "test code: keeps the allocate, withdraw and commission flow in one test"
 )]
 fn allocate_withdraw_rewards_and_commission() {
+    // Allocations reach the delegator and validator through distinct withdrawals.
     x_staking::set_hooks(Arc::new(crate::Hooks));
     let mut m = MultiStore::new();
     for s in [
@@ -343,4 +344,61 @@ fn increment_validator_period_wraps_like_go_uint64() {
             .reference_count,
         1
     );
+}
+
+#[test]
+fn release_order_matches_the_executing_reward_keeper() {
+    // Only the newer keeper retains the old reference when reward addition fails.
+    use sdk::dec_coins::{DecCoin, DecCoins};
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let previous = sdk::version::app_version();
+    for version in [11, 9] {
+        sdk::version::set_app_version(version);
+        let mut m = store_with_validator();
+        let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+        let op = [1u8; 20];
+        let mut validator = x_staking::store::get_validator(&mut ctx, &op)
+            .unwrap()
+            .unwrap();
+        validator.tokens = Int::from_u64(1);
+        // Both decimals are in range. Their sum crosses the SDK bound.
+        let amount = LegacyDec::from_str_go(
+            "57896044618658097711785492504343953926634992332820282019728792003956564819968",
+        )
+        .unwrap();
+        let coins = DecCoins(vec![DecCoin::new("utia", amount)]);
+        store::set_historical(
+            &mut ctx,
+            &op,
+            8,
+            &store::HistoricalRewards {
+                cumulative_reward_ratio: coins.clone(),
+                reference_count: 2,
+            },
+        )
+        .unwrap();
+        store::set_current(
+            &mut ctx,
+            &op,
+            &store::CurrentRewards {
+                rewards: coins,
+                period: 9,
+            },
+        )
+        .unwrap();
+        let err =
+            sdk::error::recover(|| crate::keeper::increment_validator_period(&mut ctx, &validator))
+                .unwrap_err();
+        let old = store::get_historical(&mut ctx, &op, 8).unwrap();
+        assert_eq!(store::get_current(&mut ctx, &op).unwrap().period, 9);
+        if version == 9 {
+            assert!(err.is_panic());
+            assert_eq!(old.reference_count, 1);
+        } else {
+            assert!(!err.is_panic());
+            assert!(err.log.contains("reward ratio overflow"));
+            assert_eq!(old.reference_count, 2);
+        }
+    }
+    sdk::version::set_app_version(previous);
 }
