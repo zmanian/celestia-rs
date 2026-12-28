@@ -998,48 +998,48 @@ fn verify_delay_period_passed(
     delay_time: u64,
     delay_block: u64,
 ) -> Result<()> {
-    if delay_time != 0 {
-        let processed = get_processed_time(ctx, store_client, proof_height)?.ok_or_else(|| {
-            tmerr::processed_time_not_found(format!(
+    use ibc_types::height::parts;
+    use ibc_types::tendermint::{Delay, DelayError};
+
+    #[expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "Go uses uint64(ctx.BlockTime().UnixNano())"
+    )]
+    let now = block_time(ctx) as u64;
+    let delay = Delay {
+        time_nanos: delay_time,
+        blocks: delay_block,
+    };
+    delay
+        .verify(
+            ctx,
+            now,
+            |ctx| get_processed_time(ctx, store_client, proof_height),
+            |ctx| {
+                Ok(get_processed_height(ctx, store_client, proof_height)?
+                    .as_ref()
+                    .map(parts))
+            },
+            |ctx| Ok(parts(&client::get_self_height(ctx)?)),
+        )
+        .map_err(|error| match error {
+            DelayError::Source(error) => error,
+            DelayError::MissingTime => tmerr::processed_time_not_found(format!(
                 "processed time not found for height: {}",
                 height::to_string(proof_height)
-            ))
-        })?;
-        #[expect(
-            clippy::cast_sign_loss,
-            clippy::cast_possible_truncation,
-            reason = "Go uses uint64(ctx.BlockTime().UnixNano()); block times fall in 1970 to 2262"
-        )]
-        let now = block_time(ctx) as u64;
-        let valid = processed.wrapping_add(delay_time);
-        if now < valid {
-            return Err(tmerr::delay_period_not_passed(format!(
-                "cannot verify packet until time: {valid}, current time: {now}"
-            )));
-        }
-    }
-    if delay_block != 0 {
-        let processed =
-            get_processed_height(ctx, store_client, proof_height)?.ok_or_else(|| {
-                tmerr::processed_height_not_found(format!(
-                    "processed height not found for height: {}",
-                    height::to_string(proof_height)
-                ))
-            })?;
-        let current = client::get_self_height(ctx)?;
-        let valid = Height {
-            revision_number: processed.revision_number,
-            revision_height: processed.revision_height.wrapping_add(delay_block),
-        };
-        if height::lt(&current, &valid) {
-            return Err(tmerr::delay_period_not_passed(format!(
-                "cannot verify packet until height: {}, current height: {}",
-                height::to_string(&valid),
-                height::to_string(&current)
-            )));
-        }
-    }
-    Ok(())
+            )),
+            DelayError::MissingHeight => tmerr::processed_height_not_found(format!(
+                "processed height not found for height: {}",
+                height::to_string(proof_height)
+            )),
+            DelayError::Time { current, required } => tmerr::delay_period_not_passed(format!(
+                "cannot verify packet until time: {required}, current time: {current}"
+            )),
+            DelayError::Height { current, required } => tmerr::delay_period_not_passed(format!(
+                "cannot verify packet until height: {required}, current height: {current}"
+            )),
+        })
 }
 
 /// `ClientState.VerifyMembership` (`value = None` for `VerifyNonMembership`).
@@ -1353,6 +1353,35 @@ mod delay_tests {
         ms.mount(crate::STORE_KEY, sdk::Kind::Iavl)
             .expect("mount IBC store");
         (ms, sdk::Header::default())
+    }
+
+    // A failing time check masks height errors until the first valid nanosecond.
+    #[test]
+    fn time_delay_precedes_height_and_accepts_the_exact_boundary() {
+        let (mut ms, mut header) = context();
+        header.time.nanos = 11;
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let proof = Height {
+            revision_number: 1,
+            revision_height: 5,
+        };
+        let id = "07-tendermint-0";
+        verify_delay_period_passed(&mut ctx, id, &proof, 0, 0).unwrap();
+        let missing = verify_delay_period_passed(&mut ctx, id, &proof, 3, 1).unwrap_err();
+        assert!(
+            missing
+                .log
+                .contains("processed time not found for height: 1-5")
+        );
+        set_consensus_metadata_with_values(&mut ctx, id, &proof, &proof, 9).unwrap();
+        let early = verify_delay_period_passed(&mut ctx, id, &proof, 3, 1).unwrap_err();
+        assert!(
+            early
+                .log
+                .contains("cannot verify packet until time: 12, current time: 11")
+        );
+        ctx.header.time.nanos = 12;
+        verify_delay_period_passed(&mut ctx, id, &proof, 3, 0).unwrap();
     }
 
     #[test]

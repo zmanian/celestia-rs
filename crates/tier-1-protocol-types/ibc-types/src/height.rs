@@ -2,7 +2,23 @@
 
 use celestia_proto::ibc::core::client::v1::Height;
 
-pub(super) fn parts(h: &Height) -> cosmos_sdk_ibc::Height {
+pub use cosmos_sdk_ibc::HeightError;
+
+/// Parse a host height with the ICS-02 decimal and separator rules.
+///
+/// # Errors
+/// Returns the first format or component error reported by ibc-go.
+pub fn parse(text: &str) -> Result<Height, HeightError> {
+    let h = text.parse::<cosmos_sdk_ibc::Height>()?;
+    Ok(Height {
+        revision_number: h.revision_number,
+        revision_height: h.revision_height,
+    })
+}
+
+/// Project a protobuf height into the shared client operations.
+#[must_use]
+pub fn parts(h: &Height) -> cosmos_sdk_ibc::Height {
     cosmos_sdk_ibc::Height::new(h.revision_number, h.revision_height)
 }
 
