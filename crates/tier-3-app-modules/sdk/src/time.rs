@@ -158,6 +158,16 @@ pub fn format_rfc3339(ts: &Timestamp) -> String {
 mod tests {
     use super::*;
 
+    // Go's time.Parse accepts both spellings, even though the SDK
+    // always writes a two-digit hour and a decimal point.
+    #[test]
+    fn parses_go_queue_time_spellings_and_writes_canonical_utc() {
+        let t = parse_time_bytes(b"1970-01-01T0:00:00,000000006").unwrap();
+        assert_eq!(t.seconds, 0);
+        assert_eq!(t.nanos, 6);
+        assert_eq!(format_time_bytes(&t), b"1970-01-01T00:00:00.000000006");
+    }
+
     #[test]
     fn sortable_format_matches_go() {
         // 2026-10-13T05:29:15.701265606Z (devnet fibre floor).
@@ -181,6 +191,8 @@ mod tests {
         assert_eq!(parse_time_bytes(b"2026-02-30T00:00:00.000000000"), None);
     }
 
+    // Arithmetic carries over second boundaries and saturates when a
+    // difference is outside the range of a Go time.Duration.
     #[test]
     fn arithmetic() {
         let a = Timestamp {
