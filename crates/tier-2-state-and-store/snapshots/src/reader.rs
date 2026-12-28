@@ -3,11 +3,12 @@
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use cosmos_sdk_snapshots::{chunk_matches, read_chunk as checked_chunk};
 pub use cosmos_sdk_snapshots::{decode_gzip_extension, read_snapshot_file};
 use prost::Message as _;
 
 use super::{
-    CHUNK_SIZE, CURRENT_FORMAT, Error, Item, ItemStream, Result, Snapshot, check_format, proto,
+    CURRENT_FORMAT, Error, Item, ItemStream, Result, Snapshot, check_format, proto,
     read_item_buffered,
 };
 
@@ -90,9 +91,7 @@ impl Snapshot {
             .ok_or_else(|| Error::InvalidMetadata("missing chunk hash".into()))?;
         // A bad payload is retryable at the same index. Only the descriptor
         // lookup above can identify invalid metadata.
-        if !(1..=CHUNK_SIZE).contains(&chunk.len())
-            || hash::sha256(chunk).as_slice() != expected.as_slice()
-        {
+        if !chunk_matches(chunk, expected) {
             return Err(Error::ChunkHashMismatch(index));
         }
         Ok(())
@@ -126,17 +125,6 @@ impl Snapshot {
         snapshot.validate()?;
         Ok(snapshot)
     }
-}
-
-fn checked_chunk(dir: &Path, index: usize, expected: &[u8]) -> io::Result<Vec<u8>> {
-    let bytes = read_snapshot_file(&dir.join(index.to_string()), CHUNK_SIZE)?;
-    if hash::sha256(&bytes).as_slice() != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("chunk {index} hash mismatch"),
-        ));
-    }
-    Ok(bytes)
 }
 
 /// Reads each chunk only after checking it against the descriptor. The final
