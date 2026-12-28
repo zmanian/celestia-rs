@@ -2,53 +2,7 @@
 //! the validity scanner (with its error messages), `RawMessage` splitting
 //! and typed `json.Unmarshal` of scalars.
 
-/// Go `json.Marshal(string)` (HTML-escaped, invalid UTF-8 as `�`).
-pub(crate) fn encode_string(out: &mut Vec<u8>, s: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push(b'"');
-    let mut i = 0;
-    while i < s.len() {
-        let b = s[i];
-        if b < 0x80 {
-            match b {
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                b'"' => out.extend_from_slice(b"\\\""),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x0c => out.extend_from_slice(b"\\f"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                b'<' | b'>' | b'&' | 0..0x20 => {
-                    out.extend_from_slice(b"\\u00");
-                    out.push(HEX[usize::from(b >> 4)]);
-                    out.push(HEX[usize::from(b & 0xf)]);
-                }
-                _ => out.push(b),
-            }
-            i += 1;
-            continue;
-        }
-        match decode_rune(&s[i..]) {
-            None => {
-                out.extend_from_slice(b"\\ufffd");
-                i += 1;
-            }
-            Some((c, n)) => {
-                if c == '\u{2028}' || c == '\u{2029}' {
-                    out.extend_from_slice(if c == '\u{2028}' {
-                        b"\\u2028"
-                    } else {
-                        b"\\u2029"
-                    });
-                } else {
-                    out.extend_from_slice(&s[i..i + n]);
-                }
-                i += n;
-            }
-        }
-    }
-    out.push(b'"');
-}
+pub(crate) use cosmos_sdk_json::encode_string;
 
 /// Go `utf8.DecodeRune` for a valid encoding (`None`: `RuneError`, size 1).
 fn decode_rune(s: &[u8]) -> Option<(char, usize)> {

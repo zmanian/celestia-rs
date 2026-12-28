@@ -200,10 +200,7 @@ fn go_timestamps(v: &str) -> std::borrow::Cow<'_, str> {
 /// An attribute value: Go's jsonpb escaping of `<`, `>`, `&` and of each
 /// invalid UTF-8 byte.
 fn attr_value(json: &str) -> String {
-    let s = json
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('&', "\\u0026");
+    let s = cosmos_sdk_json::escape_encoded(json, cosmos_sdk_json::Escaping::HtmlOnly);
     gostr::json_escape_invalid(&s).into_owned()
 }
 

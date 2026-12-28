@@ -71,43 +71,7 @@ fn marshal_ordered(v: &Value) -> Option<String> {
 /// most), else `raw` without insignificant whitespace (a Go form).
 pub fn compact(raw: &[u8]) -> Result<String, String> {
     gojson::check_valid(raw)?;
-    let mut out = Vec::with_capacity(raw.len());
-    let mut in_str = false;
-    let mut esc = false;
-    let mut i = 0;
-    while i < raw.len() {
-        let c = raw[i];
-        i += 1;
-        if in_str {
-            if esc {
-                esc = false;
-            } else if c == b'\\' {
-                esc = true;
-            } else if c == b'"' {
-                in_str = false;
-            }
-        } else if matches!(c, b' ' | b'\t' | b'\n' | b'\r') {
-            continue;
-        } else if c == b'"' {
-            in_str = true;
-        }
-        match c {
-            b'<' => out.extend_from_slice(b"\\u003c"),
-            b'>' => out.extend_from_slice(b"\\u003e"),
-            b'&' => out.extend_from_slice(b"\\u0026"),
-            // U+2028 / U+2029.
-            0xe2 if raw.get(i) == Some(&0x80) && raw.get(i + 1).is_some_and(|b| b & !1 == 0xa8) => {
-                out.extend_from_slice(if raw[i + 1] == 0xa8 {
-                    b"\\u2028"
-                } else {
-                    b"\\u2029"
-                });
-                i += 2;
-            }
-            c => out.push(c),
-        }
-    }
-    Ok(gostr::from_go_vec(out))
+    Ok(gostr::from_go_vec(cosmos_sdk_json::compact(raw)))
 }
 
 /// `json.Marshal(metadata.Next)` for a `JSONObject` decoded from `v` (a
