@@ -1656,6 +1656,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 
 [[package]]
+name = "cosmos-sdk-gas"
+version = "0.1.0"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=a6d24843d9e4a459f2a59496dd145acf152fe329#a6d24843d9e4a459f2a59496dd145acf152fe329"
+
+[[package]]
 name = "cosmos-sdk-math"
 version = "0.1.0"
 source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=1b67f060b30f3bc439a04b4f634434940bd32c33#1b67f060b30f3bc439a04b4f634434940bd32c33"
@@ -1667,12 +1672,17 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-proofs"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=1b67f060b30f3bc439a04b4f634434940bd32c33#1b67f060b30f3bc439a04b4f634434940bd32c33"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=0e4fe4ddfb247fcc79b5d1654dc54ae76187f292#0e4fe4ddfb247fcc79b5d1654dc54ae76187f292"
 dependencies = [
  "ics23",
  "prost 0.13.5",
  "sha2 0.10.9",
 ]
+
+[[package]]
+name = "cosmos-sdk-signing"
+version = "0.1.0"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=4ef7ab77fe301be18d4b8216bc710310e0c4043c#4ef7ab77fe301be18d4b8216bc710310e0c4043c"
 
 [[package]]
 name = "cosmos-sdk-slashing"
@@ -3878,6 +3888,7 @@ dependencies = [
 name = "kvstore"
 version = "0.0.1"
 dependencies = [
+ "cosmos-sdk-gas",
  "hex",
  "iavl",
  "proptest",
@@ -8976,6 +8987,7 @@ dependencies = [
  "base64 0.23.1",
  "celestia-core-proto",
  "celestia-proto 0.0.1",
+ "cosmos-sdk-signing",
  "crypto",
  "encoding",
  "flate2",
