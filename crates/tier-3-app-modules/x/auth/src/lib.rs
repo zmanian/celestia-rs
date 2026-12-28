@@ -10,7 +10,7 @@ use celestia_proto::Any;
 use celestia_proto::cosmos::auth::v1beta1::{BaseAccount, GenesisState, ModuleAccount, Params};
 use celestia_proto::cosmos::vesting::v1beta1 as vpb;
 use cosmos_sdk_store::auth::{
-    ACCOUNTS as ACCOUNTS_PREFIX, PARAMS as PARAMS_KEY, account_key, number_key,
+    self, ACCOUNTS as ACCOUNTS_PREFIX, PARAMS as PARAMS_KEY, account_key,
 };
 use prost::{Message, Name};
 use sdk::error::sdk as errs;
@@ -387,51 +387,63 @@ pub fn has_account(ctx: &mut Context<'_>, addr: &[u8]) -> Result<bool> {
     ctx.has(STORE_KEY, &account_key(addr))
 }
 
-/// `SetAccount` (`IndexedMap.Set` with the unique account-number index).
+/// The account-number index loads the old record with the same
+/// interface unpacking budget and gas charges as `GetAccount`.
+fn stored_number(ctx: &mut Context<'_>, key: &[u8]) -> Result<Option<u64>> {
+    let Some(old) = ctx.get(STORE_KEY, key)? else {
+        return Ok(None);
+    };
+    Ok(Some(map_get_account(ctx, &old)?.account_number()))
+}
+
+/// `SetAccount` with the active release's index order.
 pub fn set_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
-    let addr = acc.address()?;
-    let pk = account_key(&addr);
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 (celestiaorg fork): the account, then its
-        // number's entry; no lookup of the old value.
-        ctx.set(STORE_KEY, pk, acc.to_any().encode_to_vec())?;
-        return ctx.set(STORE_KEY, number_key(acc.account_number()), addr);
+    let number = acc.account_number();
+    let writes = auth::account_writes(
+        ctx.sdk_version(),
+        acc.address()?,
+        number,
+        acc.to_any().encode_to_vec(),
+        |key| stored_number(ctx, key),
+    )?;
+    for write in writes {
+        match write {
+            auth::Write::Remove(key) => ctx.delete(STORE_KEY, &key)?,
+            auth::Write::Set(key, value) => ctx.set(STORE_KEY, key, value)?,
+            auth::Write::Insert(key, value) => {
+                if ctx.has(STORE_KEY, &key)? {
+                    return Err(sdk::error::go_panic(format!(
+                        "collections: conflict: index uniqueness constrain violation: {number}"
+                    )));
+                }
+                ctx.set(STORE_KEY, key, value)?;
+            }
+        }
     }
-    // Unique.Reference: lazily load the old value and drop its index entry.
-    if let Some(old) = ctx.get(STORE_KEY, &pk)? {
-        let old = map_get_account(ctx, &old)?;
-        ctx.delete(STORE_KEY, &number_key(old.account_number()))?;
-    }
-    let nk = number_key(acc.account_number());
-    if ctx.has(STORE_KEY, &nk)? {
-        return Err(errs::conflict(format!(
-            "index uniqueness constrain violation: {}",
-            acc.account_number()
-        )));
-    }
-    ctx.set(STORE_KEY, nk, addr)?;
-    ctx.set(STORE_KEY, pk, acc.to_any().encode_to_vec())
+    Ok(())
 }
 
 /// `RemoveAccount`.
 pub fn remove_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
     let addr = acc.address()?;
-    let pk = account_key(&addr);
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: both keys of the given account.
-        ctx.delete(STORE_KEY, &pk)?;
-        return ctx.delete(STORE_KEY, &number_key(acc.account_number()));
+    let keys = auth::removal_keys(ctx.sdk_version(), &addr, acc.account_number(), |key| {
+        stored_number(ctx, key)
+    })?;
+    let Some(keys) = keys else {
+        return Err(sdk::error::go_panic(format!(
+            "collections: not found: key '{}' of type <nil>",
+            bech32(&addr)?
+        )));
+    };
+    for key in keys {
+        ctx.delete(STORE_KEY, &key)?;
     }
-    if let Some(old) = ctx.get(STORE_KEY, &pk)? {
-        let old = map_get_account(ctx, &old)?;
-        ctx.delete(STORE_KEY, &number_key(old.account_number()))?;
-    }
-    ctx.delete(STORE_KEY, &pk)
+    Ok(())
 }
 
 /// `NextAccountNumber` with the active keeper's metered reads.
 pub fn next_account_number(ctx: &mut Context<'_>) -> Result<u64> {
-    use cosmos_sdk_store::auth::{self, SequenceError};
+    use cosmos_sdk_store::auth::SequenceError;
 
     let allocation = auth::next_account_number(ctx.sdk_version(), |key| ctx.get(STORE_KEY, key))
         .map_err(|error| match error {
@@ -587,6 +599,48 @@ mod tests {
         ms.mount(STORE_KEY, Kind::Iavl)?;
         let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
         f(&mut ctx)
+    }
+
+    // Collections removes the stored reference even if the caller
+    // supplies a stale number. Repeating the removal fails on Map.Get.
+    #[test]
+    fn account_index_uses_the_stored_number_for_removal() -> Result<()> {
+        with_ctx(|ctx| {
+            let addr = [3; 20];
+            let first = new_account_with_address(ctx, &addr)?;
+            set_account(ctx, &first)?;
+            let mut updated = first.clone();
+            updated.base_mut().account_number = 7;
+            set_account(ctx, &updated)?;
+            let key = cosmos_sdk_store::auth::number_key;
+            assert_eq!(ctx.get(STORE_KEY, &key(0))?, None);
+            assert_eq!(ctx.get(STORE_KEY, &key(7))?, Some(addr.to_vec()));
+            remove_account(ctx, &first)?;
+            assert_eq!(ctx.get(STORE_KEY, &key(7))?, None);
+            let err = remove_account(ctx, &first).expect_err("missing collections account");
+            assert!(err.is_panic());
+            assert!(err.log.contains("collections: not found"));
+            Ok(())
+        })
+    }
+
+    // A second address cannot replace an occupied number. The error
+    // comes from the unique index before the primary write.
+    #[test]
+    fn occupied_account_number_preserves_the_owner() -> Result<()> {
+        with_ctx(|ctx| {
+            let owner = new_account_with_address(ctx, &[7; 20])?;
+            set_account(ctx, &owner)?;
+            let mut other = new_account_with_address(ctx, &[8; 20])?;
+            other.base_mut().account_number = owner.account_number();
+            let err = set_account(ctx, &other).expect_err("occupied index");
+            assert!(err.is_panic());
+            assert!(err.log.contains("index uniqueness"));
+            assert!(get_account(ctx, &[8; 20])?.is_none());
+            let key = cosmos_sdk_store::auth::number_key(owner.account_number());
+            assert_eq!(ctx.get(STORE_KEY, &key)?, Some(vec![7; 20]));
+            Ok(())
+        })
     }
 
     // Only the first collections allocation falls back to the protobuf key.
@@ -801,7 +855,7 @@ mod tests {
             let again = get_module_account(ctx, FEE_COLLECTOR)?.unwrap();
             assert_eq!(m, again);
             assert_eq!(
-                ctx.get(STORE_KEY, &number_key(0))?,
+                ctx.get(STORE_KEY, &auth::number_key(0))?,
                 Some(module_address(FEE_COLLECTOR))
             );
             assert_eq!(next_account_number(ctx)?, 1);
