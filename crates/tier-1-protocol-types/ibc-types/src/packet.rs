@@ -5,16 +5,16 @@ use celestia_proto::ibc::core::channel::v1::Packet;
 /// `CommitPacket`.
 #[must_use]
 pub fn commit_packet(p: &Packet) -> Vec<u8> {
-    let th = p.timeout_height.unwrap_or_default();
-    let mut buf = p.timeout_timestamp.to_be_bytes().to_vec();
-    buf.extend_from_slice(&th.revision_number.to_be_bytes());
-    buf.extend_from_slice(&th.revision_height.to_be_bytes());
-    buf.extend_from_slice(&hash::sha256(&p.data));
-    hash::sha256(&buf).to_vec()
+    let timeout = p
+        .timeout_height
+        .as_ref()
+        .map(crate::height::parts)
+        .unwrap_or_default();
+    cosmos_sdk_ibc::packet::commit_packet(p.timeout_timestamp, timeout, &p.data).to_vec()
 }
 
-/// `CommitAcknowledgement`.
+/// SHA-256 commitment to the original acknowledgement bytes.
 #[must_use]
 pub fn commit_acknowledgement(data: &[u8]) -> Vec<u8> {
-    hash::sha256(data).to_vec()
+    cosmos_sdk_ibc::packet::commit_acknowledgement(data).to_vec()
 }
