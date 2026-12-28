@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
+use cosmos_sdk_store::staking::UnbondingId;
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::{Context, Result};
@@ -210,11 +211,9 @@ pub fn begin_unbonding_validator(ctx: &mut Context<'_>, mut v: Validator) -> Res
             "should not already be unbonded or unbonding",
         ));
     }
-    // cosmos-sdk v0.46 has no unbonding IDs.
-    let id = if ctx.is_sdk_v046() {
-        None
-    } else {
-        Some(store::increment_unbonding_id(ctx)?)
+    let id = match store::allocate_unbonding_id(ctx)? {
+        UnbondingId::Legacy => None,
+        UnbondingId::Indexed(id) => Some(id),
     };
     v.status = BondStatus::Unbonding;
     v.unbonding_time = sdk::time::add_duration(&ctx.header.time, &params.unbonding_time);

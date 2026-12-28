@@ -4,18 +4,14 @@ use cosmos_sdk_store::staking;
 pub use cosmos_sdk_store::staking::{
     DELEGATION, DELEGATION_BY_VAL_INDEX, HISTORICAL_INFO, LAST_TOTAL_POWER, LAST_VALIDATOR_POWER,
     PARAMS, REDELEGATION, REDELEGATION_BY_VAL_DST_INDEX, REDELEGATION_BY_VAL_SRC_INDEX,
-    REDELEGATION_QUEUE, UNBONDING_DELEGATION, UNBONDING_DELEGATION_BY_VAL_INDEX, UNBONDING_INDEX,
-    UNBONDING_QUEUE, VALIDATOR_UPDATES, VALIDATORS, VALIDATORS_BY_CONS_ADDR,
-    VALIDATORS_BY_POWER_INDEX, unbonding_index,
+    REDELEGATION_QUEUE, UNBONDING_DELEGATION, UNBONDING_DELEGATION_BY_VAL_INDEX, UNBONDING_ID,
+    UNBONDING_INDEX, UNBONDING_QUEUE, UNBONDING_TYPE, VALIDATOR_UPDATES, VALIDATORS,
+    VALIDATORS_BY_CONS_ADDR, VALIDATORS_BY_POWER_INDEX, unbonding_index, unbonding_type,
 };
 use protobuf_wkt::Timestamp;
 use sdk::codec::length_prefixed as lp;
 use sdk::version::StoreLayout;
 
-/// Unbonding ID counter.
-pub const UNBONDING_ID: &[u8] = &[0x37];
-/// Unbonding operation type by ID.
-pub const UNBONDING_TYPE: u8 = 0x39;
 /// Validator queue.
 pub const VALIDATOR_QUEUE: u8 = 0x43;
 /// Lazy migration cursor for the delegations-by-validator index.
@@ -239,12 +235,6 @@ pub fn historical_info(height: i64) -> Vec<u8> {
 #[must_use]
 pub fn historical_info_v046(height: i64) -> Vec<u8> {
     staking::historical_info(StoreLayout::Legacy, height)
-}
-
-/// `GetUnbondingTypeKey`.
-#[must_use]
-pub fn unbonding_type(id: u64) -> Vec<u8> {
-    cat(UNBONDING_TYPE, &[&id.to_be_bytes()])
 }
 
 #[cfg(test)]

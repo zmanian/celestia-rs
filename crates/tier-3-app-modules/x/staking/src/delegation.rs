@@ -1,5 +1,6 @@
 //! Delegation flows (`keeper/delegation.go`).
 
+use cosmos_sdk_store::staking::UnbondingId;
 use math::{Int, LegacyDec};
 use protobuf_wkt::Timestamp;
 use sdk::coins::{Coin, Coins};
@@ -7,8 +8,7 @@ use sdk::{Context, Result};
 
 use crate::store;
 use crate::types::{
-    BondStatus, Delegation, RedEntry, Redelegation, UbdEntry, UnbondingDelegation, Validator,
-    math_err,
+    BondStatus, Delegation, RedEntry, Redelegation, UnbondingDelegation, Validator, math_err,
 };
 use crate::validator::{
     add_validator_tokens_and_shares, bonded_tokens_to_not_bonded, jail_validator,
@@ -135,66 +135,23 @@ pub fn set_ubd_entry(
     min_time: Timestamp,
     balance: &Int,
 ) -> Result<UnbondingDelegation> {
-    if ctx.is_sdk_v046() {
-        return set_ubd_entry_v046(ctx, del, val, creation_height, min_time, balance);
-    }
-    let id = store::increment_unbonding_id(ctx)?;
-    let (ubd, is_new) = if let Some(mut u) = store::get_ubd(ctx, del, val)? {
-        let n = u.add_entry(creation_height, min_time, balance, id)?;
-        (u, n)
-    } else {
-        let u = UnbondingDelegation {
-            delegator_address: crate::addr::acc_to_string(del)?,
-            validator_address: crate::addr::val_to_string(val)?,
-            entries: vec![UbdEntry {
-                creation_height,
-                completion_time: min_time,
-                initial_balance: balance.clone(),
-                balance: balance.clone(),
-                unbonding_id: id,
-                unbonding_on_hold_ref_count: 0,
-            }],
-        };
-        (u, true)
-    };
-    store::set_ubd(ctx, &ubd)?;
-    if is_new {
-        store::set_ubd_by_unbonding_id(ctx, &ubd, id)?;
-        // Go logs and ignores hook errors here.
-        let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
-    }
-    Ok(ubd)
-}
-
-/// cosmos-sdk v0.46 `SetUnbondingDelegationEntry`: no unbonding IDs, no
-/// index by ID, no hook; `AddEntry` always appends.
-fn set_ubd_entry_v046(
-    ctx: &mut Context<'_>,
-    del: &[u8],
-    val: &[u8],
-    creation_height: i64,
-    min_time: Timestamp,
-    balance: &Int,
-) -> Result<UnbondingDelegation> {
-    let entry = UbdEntry {
-        creation_height,
-        completion_time: min_time,
-        initial_balance: balance.clone(),
-        balance: balance.clone(),
-        unbonding_id: 0,
-        unbonding_on_hold_ref_count: 0,
-    };
-    let ubd = if let Some(mut u) = store::get_ubd(ctx, del, val)? {
-        u.entries.push(entry);
+    let allocated = store::allocate_unbonding_id(ctx)?;
+    let mut ubd = if let Some(u) = store::get_ubd(ctx, del, val)? {
         u
     } else {
         UnbondingDelegation {
             delegator_address: crate::addr::acc_to_string(del)?,
             validator_address: crate::addr::val_to_string(val)?,
-            entries: vec![entry],
+            entries: Vec::new(),
         }
     };
+    let is_new = ubd.add_entry_for(creation_height, min_time, balance, allocated)?;
     store::set_ubd(ctx, &ubd)?;
+    if let (true, UnbondingId::Indexed(id)) = (is_new, allocated) {
+        store::set_ubd_by_unbonding_id(ctx, &ubd, id)?;
+        // Go logs and ignores hook errors here.
+        let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
+    }
     Ok(ubd)
 }
 
@@ -320,19 +277,13 @@ fn set_red_entry(
     balance: &Int,
     shares_dst: &LegacyDec,
 ) -> Result<Redelegation> {
-    // cosmos-sdk v0.46 has no unbonding IDs, no index by ID and no hook.
-    let v046 = ctx.is_sdk_v046();
-    let id = if v046 {
-        0
-    } else {
-        store::increment_unbonding_id(ctx)?
-    };
+    let allocated = store::allocate_unbonding_id(ctx)?;
     let entry = RedEntry {
         creation_height,
         completion_time: min_time,
         initial_balance: balance.clone(),
         shares_dst: shares_dst.clone(),
-        unbonding_id: id,
+        unbonding_id: allocated.value(),
         unbonding_on_hold_ref_count: 0,
     };
     let red = if let Some(mut r) = store::get_red(ctx, del, src, dst)? {
@@ -347,11 +298,10 @@ fn set_red_entry(
         }
     };
     store::set_red(ctx, &red)?;
-    if v046 {
-        return Ok(red);
+    if let UnbondingId::Indexed(id) = allocated {
+        store::set_red_by_unbonding_id(ctx, &red, id)?;
+        let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
     }
-    store::set_red_by_unbonding_id(ctx, &red, id)?;
-    let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
     Ok(red)
 }
 
