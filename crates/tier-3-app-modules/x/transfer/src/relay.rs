@@ -15,9 +15,9 @@ use x_ibc::errors::{channel as cherr, ibc as ierr, port as porterr};
 use x_ibc::router::{Acknowledgement, IbcModule};
 
 use crate::{
-    DENOM_TRACE_KEY, MODULE_NAME, SCOPED_KEEPER, VERSION, denom_metadata, denom_trace_hash,
-    escrow_address, full_denom_path, get_denom_trace, get_params, get_port,
-    get_total_escrow_for_denom, ibc_denom, set_denom_trace, set_params, set_total_escrow_for_denom,
+    MODULE_NAME, SCOPED_KEEPER, VERSION, denom_metadata, denom_trace_hash, escrow_address,
+    full_denom_path, get_denom_trace, get_params, get_port, get_total_escrow_for_denom, ibc_denom,
+    set_denom_trace, set_params, set_total_escrow_for_denom,
 };
 
 /// `transfer` codespace errors (`types/errors.go`).
@@ -90,12 +90,11 @@ pub mod errors {
     }
 }
 
-/// `MaximumReceiverLength`.
-pub const MAXIMUM_RECEIVER_LENGTH: usize = 2048;
-/// `MaximumMemoLength`.
-pub const MAXIMUM_MEMO_LENGTH: usize = 32768;
-/// Prefix of IBC denoms.
-pub const DENOM_PREFIX: &str = "ibc";
+use cosmos_sdk_ibc::transfer::{self as ics20, DestinationError, VoucherError};
+pub use cosmos_sdk_ibc::transfer::{
+    DENOM_PREFIX, MAX_MEMO_BYTES as MAXIMUM_MEMO_LENGTH,
+    MAX_RECEIVER_BYTES as MAXIMUM_RECEIVER_LENGTH,
+};
 
 // ---------------------------------------------------------------------------
 // Packet data
@@ -220,39 +219,6 @@ pub fn validate_prefixed_denom(denom: &str) -> Result<()> {
     Ok(())
 }
 
-/// `ParseHexHash`: hex, empty or 32 bytes (`ValidateHash`).
-fn parse_hex_hash(s: &str) -> core::result::Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("encoding/hex: odd length hex string".into());
-    }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let b = s.as_bytes();
-    for i in (0..b.len()).step_by(2) {
-        let hv = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        };
-        let (Some(h), Some(l)) = (hv(b[i]), hv(b[i + 1])) else {
-            let bad = if hv(b[i]).is_none() { b[i] } else { b[i + 1] };
-            return Err(format!(
-                "encoding/hex: invalid byte: U+{:04X} {:?}",
-                bad,
-                char::from(bad)
-            ));
-        };
-        out.push((h << 4) | l);
-    }
-    if !out.is_empty() && out.len() != 32 {
-        return Err(format!(
-            "expected size to be 32 bytes, got {} bytes",
-            out.len()
-        ));
-    }
-    Ok(out)
-}
-
 /// `ValidateIBCDenom`.
 pub fn validate_ibc_denom(denom: &str) -> Result<()> {
     if !sdk::coins::is_valid_denom(denom) {
@@ -260,23 +226,12 @@ pub fn validate_ibc_denom(denom: &str) -> Result<()> {
             "invalid denom: {denom}"
         )));
     }
-    let split: Vec<&str> = denom.splitn(2, '/').collect();
-    if denom == DENOM_PREFIX {
-        return Err(errors::invalid_denom_for_transfer(&format!(
-            "denomination should be prefixed with the format 'ibc/{{hash(trace + \"/\" + {denom})}}'"
-        )));
-    }
-    if split.len() == 2 && split[0] == DENOM_PREFIX {
-        if split[1].trim().is_empty() {
-            return Err(errors::invalid_denom_for_transfer(&format!(
-                "denomination should be prefixed with the format 'ibc/{{hash(trace + \"/\" + {denom})}}'"
-            )));
-        }
-        parse_hex_hash(split[1]).map_err(|e| {
-            x_ibc::errors::unregistered(format!("invalid denom trace hash {}: {e}", split[1]))
-        })?;
-    }
-    Ok(())
+    ics20::voucher_hash(denom)
+        .map(|_| ())
+        .map_err(|err| match err {
+            VoucherError::Missing(_) => errors::invalid_denom_for_transfer(&err.to_string()),
+            VoucherError::Invalid(_, _) => x_ibc::errors::unregistered(err.to_string()),
+        })
 }
 
 /// `sdk.NewCoin`: Go panics with `Coin.Validate`'s error on an invalid
@@ -308,14 +263,15 @@ pub fn coins(c: &Coin) -> Coins {
 /// `DenomPathFromHash`.
 pub fn denom_path_from_hash(ctx: &mut Context<'_>, denom: &str) -> Result<String> {
     let hex = &denom[DENOM_PREFIX.len() + 1..];
-    let hash = parse_hex_hash(hex).map_err(|e| errors::invalid_denom_for_transfer(&e))?;
+    let hash = crate::parse_trace_hash(hex)
+        .map_err(|e| errors::invalid_denom_for_transfer(&e.to_string()))?;
     let trace = get_denom_trace(ctx, &hash)?.ok_or_else(|| errors::trace_not_found(hex))?;
     Ok(full_denom_path(&trace))
 }
 
 /// `HasDenomTrace`.
 fn has_denom_trace(ctx: &mut Context<'_>, hash: &[u8]) -> Result<bool> {
-    ctx.has(crate::STORE_KEY, &[DENOM_TRACE_KEY, hash].concat())
+    ctx.has(crate::STORE_KEY, &crate::trace_key(hash))
 }
 
 /// bank `HasDenomMetaData`.
@@ -553,20 +509,16 @@ pub fn validate_msg_transfer(msg: &MsgTransfer) -> Result<()> {
     sdk::address::acc_from_bech32_go_v(&msg.sender).map_err(|e| {
         ierr::invalid_address(format!("string could not be parsed as address: {e}"))
     })?;
-    if msg.receiver.trim().is_empty() {
-        return Err(ierr::invalid_address("missing recipient address"));
-    }
-    // Go's `len`: bytes of the Go string (an invalid UTF-8 byte is one).
-    if gostr::go_len(&msg.receiver) > MAXIMUM_RECEIVER_LENGTH {
-        return Err(ierr::invalid_address(format!(
-            "recipient address must not exceed {MAXIMUM_RECEIVER_LENGTH} bytes"
-        )));
-    }
-    if gostr::go_len(&msg.memo) > MAXIMUM_MEMO_LENGTH {
-        return Err(errors::invalid_memo(&format!(
-            "memo must not exceed {MAXIMUM_MEMO_LENGTH} bytes"
-        )));
-    }
+    ics20::validate_destination(
+        &gostr::to_go_bytes(&msg.receiver),
+        &gostr::to_go_bytes(&msg.memo),
+    )
+    .map_err(|err| match err {
+        DestinationError::MissingReceiver | DestinationError::ReceiverTooLong => {
+            ierr::invalid_address(err.to_string())
+        }
+        DestinationError::MemoTooLong => errors::invalid_memo(&err.to_string()),
+    })?;
     validate_ibc_denom(&token.denom)
 }
 

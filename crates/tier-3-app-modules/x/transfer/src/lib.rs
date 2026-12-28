@@ -90,17 +90,28 @@ pub fn get_params(ctx: &mut Context<'_>) -> Result<Params> {
     Params::decode(bz.as_slice()).map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))
 }
 
+/// Decode a bare query hash using the original Go string bytes.
+pub fn parse_trace_hash(
+    value: &str,
+) -> core::result::Result<Vec<u8>, cosmos_sdk_ibc::transfer::TraceHashError> {
+    cosmos_sdk_ibc::transfer::parse_hex_hash(&gostr::to_go_bytes(value))
+}
+
+/// Key in the active ibc-go v8 trace index.
+#[must_use]
+pub fn trace_key(hash: &[u8]) -> Vec<u8> {
+    cosmos_sdk_ibc::IbcGo::V8.denom_key(hash)
+}
+
 /// `SetDenomTrace`.
 pub fn set_denom_trace(ctx: &mut Context<'_>, t: &DenomTrace) -> Result<()> {
-    let key = [DENOM_TRACE_KEY, &denom_trace_hash(t)].concat();
+    let key = trace_key(&denom_trace_hash(t));
     ctx.set(STORE_KEY, key, t.encode_to_vec())
 }
 
 /// `GetDenomTrace` by trace hash.
 pub fn get_denom_trace(ctx: &mut Context<'_>, hash: &[u8]) -> Result<Option<DenomTrace>> {
-    let bz = ctx
-        .get(STORE_KEY, &[DENOM_TRACE_KEY, hash].concat())?
-        .unwrap_or_default();
+    let bz = ctx.get(STORE_KEY, &trace_key(hash))?.unwrap_or_default();
     if bz.is_empty() {
         return Ok(None);
     }
@@ -435,6 +446,21 @@ mod tests {
             String::from_utf8(d.get_bytes()).unwrap(),
             r#"{"amount":"1000","denom":"utia","memo":"hello","receiver":"\b\u0002\u0010a\f","sender":"s"}"#
         );
+    }
+
+    /// Go reports a trailing invalid digit before the odd-length error.
+    #[test]
+    fn voucher_hash_errors_follow_the_go_decoder() {
+        let result = |raw| relay::validate_ibc_denom(raw).map_err(|err| err.log);
+        assert_eq!(
+            result("ibc/AAz"),
+            Err("invalid denom trace hash AAz: encoding/hex: invalid byte: U+007A 'z'".into()),
+        );
+        assert_eq!(
+            result("ibc/AAa"),
+            Err("invalid denom trace hash AAa: encoding/hex: odd length hex string".into()),
+        );
+        assert!(result(&format!("ibc/{}", "aB".repeat(32))).is_ok());
     }
 
     /// Go sorts the decoded JSON, so invalid bytes become literal U+FFFD.
