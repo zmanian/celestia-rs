@@ -16,7 +16,7 @@ fn panic_err(msg: impl Into<String>) -> SdkError {
 }
 
 fn m<T>(r: math::Result<T>) -> Result<T> {
-    r.map_err(|e| panic_err(e.to_string()))
+    r.map_err(|e| panic_err(e.panic_message()))
 }
 
 /// One decimal coin.

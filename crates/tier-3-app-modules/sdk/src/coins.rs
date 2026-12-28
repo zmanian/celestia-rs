@@ -15,14 +15,14 @@ pub type Amount = math::Int;
 /// Maps a math error to an ABCI error.
 #[must_use]
 pub fn math_err(e: math::MathError) -> crate::SdkError {
-    sdk::invalid_coins(e.to_string())
+    sdk::invalid_coins(e.panic_message())
 }
 
 /// Go's panic from `math.Int.Add` (`Coin.Add`, `Coins.Add`) when a sum
 /// exceeds 256 bits.
 #[must_use]
 pub fn add_panic(e: math::MathError) -> crate::SdkError {
-    crate::error::go_panic(e.to_string())
+    crate::error::go_panic(e.panic_message())
 }
 
 /// One coin.
