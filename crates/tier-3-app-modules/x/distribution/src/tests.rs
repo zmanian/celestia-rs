@@ -627,3 +627,32 @@ fn empty_validator_routes_current_rewards_before_history() {
     assert_eq!(next.period, 10);
     assert_eq!(next.rewards, DecCoins::new());
 }
+
+// Only the later Celestia app defers these fees. Every height records its proposer.
+#[test]
+fn carried_fees_follow_the_celestia_upgrade_without_votes() {
+    let previous = sdk::version::app_version();
+    for (version, height, moved) in [(11, 1, false), (11, 2, true), (12, 2, false)] {
+        sdk::version::set_app_version(version);
+        let mut stores = MultiStore::new();
+        for key in [x_auth::STORE_KEY, x_bank::STORE_KEY, crate::STORE_KEY] {
+            stores.mount(key, Kind::Iavl).unwrap();
+        }
+        let mut block = header(height);
+        block.proposer_address = vec![9; 20];
+        let mut ctx = Context::new(&mut stores, block, ExecMode::Finalize);
+        store::set_fee_pool(&mut ctx, &sdk::dec_coins::DecCoins::new()).unwrap();
+        let collector = x_bank::module_account_addr(&mut ctx, x_auth::FEE_COLLECTOR).unwrap();
+        x_bank::set_balance(&mut ctx, &collector, &Coin::new("utia", 7)).unwrap();
+        crate::begin_block(&mut ctx).unwrap();
+        let left = x_bank::get_all_balances(&mut ctx, &collector).unwrap();
+        assert_eq!(left.is_empty(), moved);
+        let pool = store::get_fee_pool(&mut ctx).unwrap();
+        assert_eq!(
+            pool.amount_of("utia"),
+            LegacyDec::new(if moved { 7 } else { 0 })
+        );
+        assert_eq!(store::get_previous_proposer(&mut ctx).unwrap(), vec![9; 20]);
+    }
+    sdk::version::set_app_version(previous);
+}
