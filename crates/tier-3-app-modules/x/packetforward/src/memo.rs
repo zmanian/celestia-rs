@@ -85,7 +85,7 @@ const fn middleware(pfm: Pfm) -> Middleware {
     .expect("upstream packet forwarding on the Celestia v11 host");
     const FORK: Middleware = Middleware::for_releases(
         PacketForwardVersion::CelestiaV8_2_1,
-        IbcVersion::CelestiaV8_7_3,
+        IbcVersion::CelestiaV8_8_0,
     )
     .expect("forked packet forwarding on the Celestia v12 host");
     match pfm {
@@ -233,7 +233,10 @@ mod tests {
         for (keeper, module) in [
             (GAIA, "cosmos/ibc-go/v10@v10.7.0"),
             (middleware(Pfm::Upstream), "celestiaorg/ibc-go/v8@v8.7.2"),
-            (middleware(Pfm::Fork), "celestiaorg/ibc-go/v8@v8.7.3"),
+            (
+                middleware(Pfm::Fork),
+                "celestiaorg/ibc-go/v8@v8.8.0-celestia",
+            ),
         ] {
             let error = format!("{message}[{module}/modules/core/24-host/validate.go:49]");
             assert_eq!(on_recv_with(memo, keeper), Recv::Error(error));

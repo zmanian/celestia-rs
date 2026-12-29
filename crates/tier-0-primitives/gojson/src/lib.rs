@@ -3,8 +3,8 @@
 //! retain the application adapters below.
 
 pub use cosmos_sdk_json::decode::{
-    Kind, MAX_NESTING_DEPTH, Scanned, UNEXPECTED_END, Value, check_valid, first_value, parse,
-    parse_first, unquote,
+    Kind, MAX_NESTING_DEPTH, Scanned, UNEXPECTED_END, Value, ascii_field_index, check_valid,
+    first_value, parse, parse_first, unquote,
 };
 
 /// Inputs longer than this run [`on_large_stack`] work on its own thread.

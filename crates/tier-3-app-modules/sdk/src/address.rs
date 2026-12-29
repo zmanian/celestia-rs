@@ -107,7 +107,9 @@ pub fn codec_to_bytes(s: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
 /// `bech32.DecodeAndConvert`'s `decoding bech32 failed: ...`, the prefix
 /// check, then `VerifyAddressFormat` (wrapping `unknown address`).
 pub fn acc_from_bech32_go(s: &str) -> Result<Vec<u8>, String> {
-    acc_from_bech32_frames(s).map_err(|(e, _)| e)
+    Codec::Sdk(prefixes().acc)
+        .decode(&gostr::to_go_bytes(s))
+        .map_err(|err| err.to_string())
 }
 
 /// [`acc_from_bech32_go`] as Go's `%v` prints the error: an error built by
@@ -115,30 +117,9 @@ pub fn acc_from_bech32_go(s: &str) -> Result<Vec<u8>, String> {
 /// was created (`cosmossdk.io/errors` `writeSimpleFrame`), i.e. the
 /// executing celestia-app's cosmos-sdk module path and line.
 pub fn acc_from_bech32_go_v(s: &str) -> Result<Vec<u8>, String> {
-    acc_from_bech32_frames(s).map_err(|(e, line)| match line {
-        Some(line) => format!(
-            "{e}{}",
-            crate::version::cosmos_sdk_frame(&format!("types/address.go:{line}"))
-        ),
-        None => e,
-    })
-}
-
-/// `AccAddressFromBech32`: the error text and, for the errors
-/// `VerifyAddressFormat` builds with `errorsmod.Wrap(f)`, its line in
-/// `types/address.go` (the same in celestia-app v10.4.0's and v9.0.8's
-/// cosmos-sdk).
-fn acc_from_bech32_frames(s: &str) -> Result<Vec<u8>, (String, Option<u32>)> {
     Codec::Sdk(prefixes().acc)
         .decode(&gostr::to_go_bytes(s))
-        .map_err(|error| {
-            let line = match error {
-                Error::Empty => Some(173),
-                Error::TooLong(_) => Some(177),
-                Error::Logic(_) | Error::Undefined(_) => None,
-            };
-            (error.to_string(), line)
-        })
+        .map_err(|err| err.sdk_diagnostic(crate::version::sdk_version(0)))
 }
 
 /// The account `address.Codec` with its error's text (`err.Error()`, as

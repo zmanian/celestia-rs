@@ -49,3 +49,18 @@ fn decoder_and_auth_codec_preserve_categories() {
         Err(SdkError::new("undefined", 1, text))
     );
 }
+
+/// The Go SDK update moves both wrapping sites down one line.
+#[test]
+fn v12_uses_the_sdk_codec_address_locations() -> Result<(), encoding::bech32::Error> {
+    let prev = sdk::version::app_version();
+    sdk::version::set_app_version(12);
+    for (size, line) in [(0, 174), (256, 178)] {
+        let address = encoding::bech32::encode("celestia", &vec![1; size])?;
+        let plain = address::acc_from_bech32_go(&address).unwrap_err();
+        let frame = format!(" [celestiaorg/cosmos-sdk@v0.53.11/types/address.go:{line}]");
+        assert_eq!(address::acc_from_bech32_go_v(&address), Err(plain + &frame));
+    }
+    sdk::version::set_app_version(prev);
+    Ok(())
+}

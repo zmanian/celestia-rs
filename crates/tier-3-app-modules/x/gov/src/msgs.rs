@@ -46,10 +46,7 @@ pub fn metadata_title_summary(metadata: &[u8]) -> Option<(String, String)> {
     };
     let (mut title, mut summary, mut ok) = (String::new(), String::new(), true);
     for (k, val) in members {
-        let Some(f) = FIELDS.iter().position(|f| f == k).or_else(|| {
-            let k = gostr::from_go_bytes(k.as_bytes());
-            FIELDS.iter().position(|f| gostr::equal_fold(&k, f))
-        }) else {
+        let Some(f) = gojson::ascii_field_index(k, FIELDS) else {
             continue;
         };
         match (FIELDS[f], &val.kind) {
