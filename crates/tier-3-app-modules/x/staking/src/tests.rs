@@ -1053,3 +1053,62 @@ fn queue_removal_matches_the_executing_sdk() {
         }
     }
 }
+
+// An invalid maximum wins before an absent rate, and key, coin and description checks run earlier.
+#[test]
+fn create_validator_numbers_follow_sdk_order() {
+    let error = |msg: &pb::MsgCreateValidator| {
+        crate::msgs::check_create_fields(msg)
+            .err()
+            .expect("invalid creation fields")
+    };
+    let mut msg = create_msg(1, 10);
+    msg.min_self_delegation.clear();
+    msg.commission = Some(pb::CommissionRates {
+        max_rate: "-1".into(),
+        ..Default::default()
+    });
+    let err = error(&msg);
+    assert_eq!(err.codespace, "staking");
+    assert_eq!(err.code, 9);
+    msg.commission.as_mut().unwrap().max_rate = "1".into();
+    assert!(error(&msg).is_panic());
+    msg.commission = None;
+    assert_eq!(error(&msg).log, "empty commission: invalid request");
+    msg.description = None;
+    assert_eq!(error(&msg).log, "empty description: invalid request");
+    msg.value = None;
+    assert_eq!(
+        error(&msg).log,
+        "invalid delegation amount: invalid request"
+    );
+    msg.pubkey = None;
+    let err = error(&msg);
+    assert_eq!(err.codespace, "staking");
+    assert_eq!(err.code, 39);
+}
+
+// At the cap the existing owner wins. Above it the error prints the declared maximum.
+#[test]
+fn create_validator_reports_the_declared_maximum_before_owner_lookup() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    fund(&mut ctx, &acc(1), 10_000_000);
+    let mut msg = create(&mut ctx, 1, 1_000_000);
+    let rates = msg.commission.as_mut().unwrap();
+    rates.rate = dec_str(&LegacyDec::from_str_go("0.600000000000000001").unwrap());
+    rates.max_rate = dec_str(&LegacyDec::one());
+    let err = crate::handle_create_validator(&mut ctx, &msg).unwrap_err();
+    assert_eq!(err.codespace, "staking");
+    assert_eq!(err.code, 11);
+    assert_eq!(
+        err.log,
+        "cannot set validator commission rate to greater than maximum rate of \
+         0.600000000000000000, proposed 1.000000000000000000: commission cannot be more than the max rate"
+    );
+    msg.commission.as_mut().unwrap().rate = dec_str(&LegacyDec::from_percent(60));
+    let err = crate::handle_create_validator(&mut ctx, &msg).unwrap_err();
+    assert_eq!(err.codespace, "staking");
+    assert_eq!(err.code, 4);
+}
