@@ -656,3 +656,35 @@ fn carried_fees_follow_the_celestia_upgrade_without_votes() {
     }
     sdk::version::set_app_version(previous);
 }
+
+#[test]
+fn absent_vote_still_receives_its_reward() {
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let previous = sdk::version::app_version();
+    for version in [9, 11, 12] {
+        sdk::version::set_app_version(version);
+        let mut stores = store_with_validator();
+        let mut ctx = Context::new(&mut stores, header(2), ExecMode::Finalize);
+        let collector = x_bank::module_account_addr(&mut ctx, x_auth::FEE_COLLECTOR).unwrap();
+        x_bank::set_balance(&mut ctx, &collector, &Coin::new("utia", 7)).unwrap();
+        ctx.vote_infos = vec![VoteInfo {
+            validator: Some(AbciValidator {
+                address: hash::sha256(&[7; 32])[..20].to_vec(),
+                power: 5,
+            }),
+            block_id_flag: 1,
+        }];
+        crate::begin_block(&mut ctx).unwrap();
+        let earned = store::get_outstanding(&mut ctx, &[1; 20]).unwrap();
+        assert_eq!(
+            earned.amount_of("utia"),
+            LegacyDec::from_str_go("6.86").unwrap()
+        );
+        let pool = store::get_fee_pool(&mut ctx).unwrap();
+        assert_eq!(
+            pool.amount_of("utia"),
+            LegacyDec::from_str_go("0.14").unwrap()
+        );
+    }
+    sdk::version::set_app_version(previous);
+}

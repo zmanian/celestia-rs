@@ -3,8 +3,8 @@
 
 use celestia_proto::celestia_core_proto::abci::VoteInfo;
 use cosmos_sdk_coins::distribution::{
-    self as rewards, Allocation, BlockAllocation, CommissionStep, Payment, Settlement, Trigger,
-    WithdrawalError, WithdrawalSource,
+    self as rewards, Allocation, AllocationError, BlockAllocation, CommissionStep, Payment,
+    Settlement, Trigger, WithdrawalError, WithdrawalSource,
 };
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
@@ -537,35 +537,55 @@ pub fn allocate_tokens_to_validator(
     store::set_outstanding(ctx, &val, &outstanding)
 }
 
-/// `AllocateTokens`.
-pub fn allocate_tokens(ctx: &mut Context<'_>, total_power: i64, votes: &[VoteInfo]) -> Result<()> {
+fn collect_fees(ctx: &mut Context<'_>) -> Result<(DecCoins, DecCoins)> {
     let fee_collector = x_auth::get_module_account(ctx, x_auth::FEE_COLLECTOR)?
         .ok_or_else(|| sdk::error::go_panic("fee collector not set"))?;
     let fc_addr = x_auth::Account::Module(fee_collector).address()?;
     let fees_int = x_bank::get_all_balances(ctx, &fc_addr)?;
     let fees = DecCoins::from_coins(&fees_int)?;
     x_bank::send_from_module_to_module(ctx, x_auth::FEE_COLLECTOR, MODULE_NAME, &fees_int)?;
-    let mut pool = store::get_fee_pool(ctx)?;
+    Ok((fees, store::get_fee_pool(ctx)?))
+}
+
+fn distribute_votes(
+    ctx: &mut Context<'_>,
+    allocation: &Allocation,
+    remaining: DecCoins,
+    votes: &[VoteInfo],
+) -> Result<DecCoins> {
+    let powers = votes.iter().map(|vote| match vote.validator.as_ref() {
+        Some(v) => (v.address.as_slice(), v.power),
+        None => (&[][..], 0),
+    });
+    allocation
+        .distribute(
+            ctx,
+            remaining,
+            powers,
+            |ctx, address| {
+                x_staking::store::get_validator_by_cons_addr(ctx, address)?
+                    .ok_or_else(x_staking::errors::no_validator_found)
+            },
+            |ctx, validator, reward| allocate_tokens_to_validator(ctx, &validator, reward),
+        )
+        .map_err(|err| match err {
+            AllocationError::Keeper(error) => error,
+            AllocationError::Math(error) => sdk::error::go_panic(error.to_string()),
+            AllocationError::Subtraction(error) => sdk::error::go_panic(error.panic_message()),
+            AllocationError::NegativeAmount => sdk::error::go_panic("negative coin amount"),
+        })
+}
+
+/// `AllocateTokens`.
+pub fn allocate_tokens(ctx: &mut Context<'_>, total_power: i64, votes: &[VoteInfo]) -> Result<()> {
+    let (fees, mut pool) = collect_fees(ctx)?;
     if total_power == 0 {
         pool = pool.add(&fees)?;
         return store::set_fee_pool(ctx, &pool);
     }
-    let mut remaining = fees.clone();
     let tax = store::get_params(ctx)?.community_tax;
     let allocation = m(Allocation::new(&fees.0, &tax, total_power))?;
-    for vote in votes {
-        let addr = vote
-            .validator
-            .as_ref()
-            .map(|v| v.address.clone())
-            .unwrap_or_default();
-        let power = vote.validator.as_ref().map_or(0, |v| v.power);
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, &addr)?
-            .ok_or_else(x_staking::errors::no_validator_found)?;
-        let reward = DecCoins(m(allocation.reward(power))?);
-        allocate_tokens_to_validator(ctx, &v, &reward)?;
-        remaining = remaining.sub(&reward)?;
-    }
+    let remaining = distribute_votes(ctx, &allocation, fees, votes)?;
     pool = pool.add(&remaining)?;
     store::set_fee_pool(ctx, &pool)
 }
@@ -581,13 +601,7 @@ fn allocate_tokens_v046(
     proposer: &[u8],
     votes: &[VoteInfo],
 ) -> Result<()> {
-    let fee_collector = x_auth::get_module_account(ctx, x_auth::FEE_COLLECTOR)?
-        .ok_or_else(|| sdk::error::go_panic("fee collector not set"))?;
-    let fc_addr = x_auth::Account::Module(fee_collector).address()?;
-    let fees_int = x_bank::get_all_balances(ctx, &fc_addr)?;
-    let fees = DecCoins::from_coins(&fees_int)?;
-    x_bank::send_from_module_to_module(ctx, x_auth::FEE_COLLECTOR, MODULE_NAME, &fees_int)?;
-    let mut pool = store::get_fee_pool(ctx)?;
+    let (fees, mut pool) = collect_fees(ctx)?;
     if total_power == 0 {
         pool = pool.add(&fees)?;
         return store::set_fee_pool(ctx, &pool);
@@ -623,18 +637,7 @@ fn allocate_tokens_v046(
         &proposer_mult,
         total_power,
     ))?;
-    for vote in votes {
-        let (addr, power) = vote
-            .validator
-            .as_ref()
-            .map_or((Vec::new(), 0), |v| (v.address.clone(), v.power));
-        // Go calls a method on the nil validator and panics.
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, &addr)?
-            .ok_or_else(x_staking::errors::no_validator_found)?;
-        let reward = DecCoins(m(allocation.reward(power))?);
-        allocate_tokens_to_validator(ctx, &v, &reward)?;
-        remaining = remaining.sub(&reward)?;
-    }
+    let remaining = distribute_votes(ctx, &allocation, remaining, votes)?;
     pool = pool.add(&remaining)?;
     store::set_fee_pool(ctx, &pool)
 }
