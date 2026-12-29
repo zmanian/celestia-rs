@@ -83,7 +83,7 @@ pub fn tokens_to_consensus_power(tokens: &Int) -> Result<i64> {
         .map_err(power_error)
 }
 
-fn power_error(error: math::MathError) -> SdkError {
+pub(super) fn power_error(error: math::MathError) -> SdkError {
     match error {
         math::MathError::ConversionOutOfRange => sdk::error::go_panic("Int64() out of bound"),
         other => math_err(other),
