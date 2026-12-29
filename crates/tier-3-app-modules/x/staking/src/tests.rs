@@ -924,3 +924,29 @@ fn completion_obeys_the_executing_keepers_index_layout() {
         );
     }
 }
+
+/// Celestia keepers compare the original power bytes, including unknown fields.
+#[test]
+fn last_power_compares_the_record_bytes() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    fund(&mut ctx, &acc(1), 10_000_000);
+    create(&mut ctx, 1, 5_000_000);
+    crate::end_block(&mut ctx).unwrap();
+    let key = crate::keys::last_validator_power(&acc(1));
+    let store = crate::STORE_KEY;
+    let mut previous = ctx.get(store, &key).unwrap().unwrap();
+    assert_eq!(previous, [8, 5]);
+    previous.extend([0x10, 1]);
+    ctx.set(store, key.clone(), previous).unwrap();
+
+    ctx.header.height += 1;
+    let updates = crate::end_block(&mut ctx).unwrap();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].power, 5);
+    assert_eq!(ctx.get(store, &key).unwrap(), Some(vec![8, 5]));
+
+    ctx.header.height += 1;
+    assert!(crate::end_block(&mut ctx).unwrap().is_empty());
+}

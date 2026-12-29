@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
+use cosmos_sdk_coins::staking::{LastPower, PowerUpdates};
 use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, ValidatorQueueKey};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
@@ -230,14 +231,17 @@ pub fn apply_and_return_validator_set_updates(
 ) -> Result<Vec<ValidatorUpdate>> {
     let params = get_params(ctx)?;
     let max = params.max_validators as usize;
-    let mut total_power = Int::zero();
+    let sdk = ctx.sdk_version();
+    let mut powers = PowerUpdates::default();
     let mut from_bonded = Int::zero();
     let mut to_bonded = Int::zero();
 
     // getLastValidatorsByAddr
-    let mut last: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut last = BTreeMap::new();
     for (k, v) in store::collect_prefix(ctx, &[keys::LAST_VALIDATOR_POWER])? {
-        last.insert(keys::address_from_key(&k), v);
+        let power =
+            LastPower::from_store(sdk, v).map_err(|e| sdk::error::go_panic(e.to_string()))?;
+        last.insert(keys::address_from_key(&k), power);
     }
 
     let mut updates = Vec::new();
@@ -267,16 +271,15 @@ pub fn apply_and_return_validator_set_updates(
             }
         }
         let new_power = v.consensus_power()?;
-        let new_bytes = store::int64_value(new_power);
-        if last.get(&op) != Some(&new_bytes) {
+        let previous = last.remove(&op);
+        if let Some(encoded) = powers
+            .select(previous.as_ref(), new_power)
+            .map_err(math_err)?
+        {
             updates.push(v.abci_update()?);
-            store::set_last_validator_power(ctx, &op, new_power)?;
+            ctx.set(STORE_KEY, keys::last_validator_power(&op), encoded)?;
         }
-        last.remove(&op);
         count += 1;
-        total_power = total_power
-            .checked_add(&Int::from_i64(new_power))
-            .map_err(math_err)?;
     }
 
     // sortNoLongerBonded: BTreeMap keys are already in byte order.
@@ -292,6 +295,7 @@ pub fn apply_and_return_validator_set_updates(
         from_bonded = from_bonded.checked_add(&v.tokens).map_err(math_err)?;
         store::delete_last_validator_power(ctx, &op)?;
         updates.push(v.abci_update_zero()?);
+        powers.removed();
     }
 
     if to_bonded > from_bonded {
@@ -300,7 +304,7 @@ pub fn apply_and_return_validator_set_updates(
         bonded_tokens_to_not_bonded(ctx, &from_bonded.checked_sub(&to_bonded).map_err(math_err)?)?;
     }
 
-    if !updates.is_empty() {
+    if let Some(total_power) = powers.finish() {
         store::set_last_total_power(ctx, &total_power)?;
     }
     store::set_validator_updates(ctx, &updates)?;
