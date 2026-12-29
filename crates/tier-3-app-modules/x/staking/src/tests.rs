@@ -989,3 +989,34 @@ fn validator_replacement_nets_complete_token_balances() {
     ctx.header.height += 1;
     assert!(crate::end_block(&mut ctx).unwrap().is_empty());
 }
+
+// v0.46 keeps distinct spellings. Later keepers compare the decoded
+// operator bytes and delete the time and height key with its last address.
+#[test]
+fn queue_removal_matches_the_executing_sdk() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    fund(&mut ctx, &acc(1), 10_000_000);
+    create(&mut ctx, 1, 5_000_000);
+    let val = store::must_get_validator(&mut ctx, &acc(1)).unwrap();
+    let operator = val.operator_address.clone();
+    let upper = operator.to_ascii_uppercase();
+    let time = &val.unbonding_time;
+    let height = val.unbonding_height;
+    for legacy in [true, false] {
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(3));
+        let batch = vec![upper.clone(), operator.clone(), operator.clone()];
+        store::set_unbonding_validators_queue(&mut ctx, time, height, batch).unwrap();
+        store::delete_validator_queue(&mut ctx, &val).unwrap();
+        let left = store::get_unbonding_validators(&mut ctx, time, height).unwrap();
+        let key = crate::keys::validator_queue(time, height);
+        if legacy {
+            assert_eq!(left.as_slice(), std::slice::from_ref(&upper));
+            assert!(ctx.has(crate::STORE_KEY, &key).unwrap());
+        } else {
+            assert!(left.is_empty());
+            assert!(!ctx.has(crate::STORE_KEY, &key).unwrap());
+        }
+    }
+}

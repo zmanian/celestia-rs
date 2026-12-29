@@ -371,3 +371,37 @@ fn liveness_check_wraps_like_go_int64() {
     let ev: Vec<_> = c.events.events().iter().map(|e| e.r#type.clone()).collect();
     assert_eq!(ev, ["liveness"]);
 }
+
+#[test]
+fn rebond_updates_only_the_start_height() {
+    use x_staking::StakingHooks as _;
+
+    let mut stores = MultiStore::new();
+    stores.mount(STORE_KEY, Kind::Iavl).unwrap();
+    let cons = [7; 20];
+    let operator = [8; 20];
+    let mut ctx = Context::new(&mut stores, header(21, 1500), ExecMode::Finalize);
+    Hooks
+        .after_validator_bonded(&mut ctx, &cons, &operator)
+        .unwrap();
+    let mut info = get_signing_info(&mut ctx, &cons).unwrap().unwrap();
+    assert_eq!(info.address, cons_to_string(&cons).unwrap());
+    assert_eq!(info.start_height, 21);
+    assert_eq!(info.jailed_until, sdk::time::unix_epoch());
+    info.address = "stored".into();
+    info.index_offset = 37;
+    info.missed_blocks_counter = 3;
+    info.tombstoned = true;
+    info.jailed_until = Timestamp {
+        seconds: 1600,
+        nanos: 4,
+    };
+    set_signing_info(&mut ctx, &cons, &info).unwrap();
+
+    let mut ctx = Context::new(&mut stores, header(49, 1560), ExecMode::Finalize);
+    Hooks
+        .after_validator_bonded(&mut ctx, &cons, &operator)
+        .unwrap();
+    info.start_height = 49;
+    assert_eq!(get_signing_info(&mut ctx, &cons).unwrap(), Some(info));
+}

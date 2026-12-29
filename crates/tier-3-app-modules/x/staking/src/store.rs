@@ -4,6 +4,7 @@
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::base::v1beta1::IntProto;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
+use cosmos_sdk_coins::staking::ValidatorQueue;
 use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, UnbondingKind};
 use math::{Int, LegacyDec};
 use prost::Message;
@@ -361,13 +362,11 @@ pub fn insert_unbonding_validator_queue(ctx: &mut Context<'_>, v: &Validator) ->
 /// `DeleteValidatorQueue`.
 pub fn delete_validator_queue(ctx: &mut Context<'_>, v: &Validator) -> Result<()> {
     let addrs = get_unbonding_validators(ctx, &v.unbonding_time, v.unbonding_height)?;
-    let deleting = v.operator()?;
-    let mut keep = Vec::new();
-    for a in addrs {
-        if crate::addr::val_from_string(&a)? != deleting {
-            keep.push(a);
-        }
-    }
+    let keep = ValidatorQueue::for_sdk(ctx.sdk_version()).remove_operator(
+        addrs,
+        &v.operator_address,
+        crate::addr::val_from_string,
+    )?;
     if keep.is_empty() {
         return ctx.delete(
             STORE_KEY,

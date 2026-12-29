@@ -263,58 +263,32 @@ pub fn set_params(ctx: &mut Context<'_>, p: &Params) -> Result<()> {
 
 // ---- signing info ----
 
-/// `ValidatorSigningInfo`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SigningInfo {
-    /// Consensus address (bech32).
-    pub address: String,
-    /// Start height.
-    pub start_height: i64,
-    /// Index offset into the signed blocks window.
-    pub index_offset: i64,
-    /// Jailed until.
-    pub jailed_until: Timestamp,
-    /// Tombstoned.
-    pub tombstoned: bool,
-    /// Missed blocks counter.
-    pub missed_blocks_counter: i64,
-}
+/// `ValidatorSigningInfo` using the chain's protobuf timestamp.
+pub type SigningInfo = cosmos_sdk_slashing::SigningInfo<Timestamp>;
 
-impl SigningInfo {
-    fn from_proto(p: &pb::ValidatorSigningInfo) -> Self {
-        Self {
-            address: p.address.clone(),
-            start_height: p.start_height,
-            index_offset: p.index_offset,
-            jailed_until: p.jailed_until.unwrap_or_else(sdk::time::go_zero),
-            tombstoned: p.tombstoned,
-            missed_blocks_counter: p.missed_blocks_counter,
-        }
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        pb::ValidatorSigningInfo {
-            address: self.address.clone(),
-            start_height: self.start_height,
-            index_offset: self.index_offset,
-            jailed_until: Some(self.jailed_until),
-            tombstoned: self.tombstoned,
-            missed_blocks_counter: self.missed_blocks_counter,
-        }
-        .encode_to_vec()
+// Go reads an absent non-nullable timestamp as year one. Keep that
+// decoding rule separate from the Unix epoch assigned on a first bond.
+fn signing_info_from_proto(p: pb::ValidatorSigningInfo) -> SigningInfo {
+    SigningInfo {
+        address: p.address,
+        start_height: p.start_height,
+        index_offset: p.index_offset,
+        jailed_until: p.jailed_until.unwrap_or_else(sdk::time::go_zero),
+        tombstoned: p.tombstoned,
+        missed_blocks_counter: p.missed_blocks_counter,
     }
 }
 
 /// `GetValidatorSigningInfo` (`None` for `ErrNoSigningInfoFound`).
 pub fn get_signing_info(ctx: &mut Context<'_>, cons: &[u8]) -> Result<Option<SigningInfo>> {
     ctx.get(STORE_KEY, &signing_info_key(cons))?
-        .map(|b| Ok(SigningInfo::from_proto(&decode(&b)?)))
+        .map(|b| Ok(signing_info_from_proto(decode(&b)?)))
         .transpose()
 }
 
 /// `SetValidatorSigningInfo`.
 pub fn set_signing_info(ctx: &mut Context<'_>, cons: &[u8], info: &SigningInfo) -> Result<()> {
-    ctx.set(STORE_KEY, signing_info_key(cons), info.encode())
+    ctx.set(STORE_KEY, signing_info_key(cons), info.encode_to_vec())
 }
 
 // ---- missed blocks bitmap ----
@@ -408,7 +382,6 @@ pub fn handle_validator_signature(
         .position(window, height, info.start_height, info.index_offset)
         .ok_or_else(|| sdk::error::go_panic("integer divide by zero"))?;
     let index = vote.index;
-    info.index_offset = vote.next_offset;
     let previous = get_missed_block(ctx, cons, index)
         .map_err(|e| e.wrap("failed to get the validator's bitmap value"))?;
     let missed = block_id_flag == BLOCK_ID_FLAG_ABSENT;
@@ -416,7 +389,7 @@ pub fn handle_validator_signature(
     if update.write_vote {
         set_missed_block(ctx, cons, index, missed)?;
     }
-    info.missed_blocks_counter = update.counter;
+    info.record_vote(vote, update);
     let min_signed = get_params(ctx)?.min_signed_per_window_blocks()?;
     let cons_str = cons_to_string(cons)?;
     if missed {
@@ -458,8 +431,7 @@ pub fn handle_validator_signature(
             let _ = x_staking::jail(ctx, cons);
             let jail = get_params(ctx)?.downtime_jail_duration;
             info.jailed_until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.missed_blocks_counter = 0;
-            info.index_offset = 0;
+            info.reset_misses();
             delete_missed_block_bitmap(ctx, cons)?;
         }
     }
@@ -562,14 +534,13 @@ fn v046_handle_validator_signature(
         .position(window, height, info.start_height, info.index_offset)
         .ok_or_else(|| errs::logic("integer divide by zero"))?;
     let index = vote.index;
-    info.index_offset = vote.next_offset;
     let previous = v046_missed_block(ctx, cons, index)?;
     let missed = !signed;
     let update = MissedBlocks::BitArray.record(info.missed_blocks_counter, previous, missed);
     if update.write_vote {
         v046_set_missed_block(ctx, cons, index, missed)?;
     }
-    info.missed_blocks_counter = update.counter;
+    info.record_vote(vote, update);
     let min_signed = v046_min_signed_per_window(ctx)?;
     if missed {
         ctx.events.emit(event(
@@ -612,8 +583,7 @@ fn v046_handle_validator_signature(
                     .map_err(|e| errs::logic(e.to_string()))?,
             };
             info.jailed_until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.missed_blocks_counter = 0;
-            info.index_offset = 0;
+            info.reset_misses();
             v046_clear_missed_blocks(ctx, cons)?;
             // The log line's `SlashFractionDowntime(ctx).String()` argument
             // is evaluated (a metered read) whatever the log level.
@@ -732,20 +702,12 @@ impl x_staking::StakingHooks for Hooks {
         _val: &[u8],
     ) -> Result<()> {
         let height = ctx.header.height;
-        let info = match get_signing_info(ctx, cons)? {
-            Some(mut i) => {
-                i.start_height = height;
-                i
-            }
-            None => SigningInfo {
-                address: cons_to_string(cons)?,
-                start_height: height,
-                index_offset: 0,
-                jailed_until: sdk::time::unix_epoch(),
-                tombstoned: false,
-                missed_blocks_counter: 0,
-            },
-        };
+        let info = SigningInfo::after_bond(
+            get_signing_info(ctx, cons)?,
+            height,
+            sdk::time::unix_epoch(),
+            || cons_to_string(cons),
+        )?;
         set_signing_info(ctx, cons, &info)
     }
 
@@ -848,7 +810,7 @@ pub fn init_genesis(ctx: &mut Context<'_>, genesis: &serde_json::Value) -> Resul
     }
     for si in &gs.signing_infos {
         let cons = cons_from_string(&si.address)?;
-        let info = SigningInfo::from_proto(&si.validator_signing_info.clone().unwrap_or_default());
+        let info = signing_info_from_proto(si.validator_signing_info.clone().unwrap_or_default());
         set_signing_info(ctx, &cons, &info)?;
     }
     for mb in &gs.missed_blocks {
