@@ -430,8 +430,8 @@ pub fn handle_validator_signature(
             // Go ignores the error of `sk.Jail` here.
             let _ = x_staking::jail(ctx, cons);
             let jail = get_params(ctx)?.downtime_jail_duration;
-            info.jailed_until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.reset_misses();
+            let until = sdk::time::add_duration(&ctx.header.time, &jail);
+            info.after_downtime(missed_blocks, until);
             delete_missed_block_bitmap(ctx, cons)?;
         }
     }
@@ -582,8 +582,8 @@ fn v046_handle_validator_signature(
                 nanos: i32::try_from(jail % 1_000_000_000)
                     .map_err(|e| errs::logic(e.to_string()))?,
             };
-            info.jailed_until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.reset_misses();
+            let until = sdk::time::add_duration(&ctx.header.time, &jail);
+            info.after_downtime(MissedBlocks::BitArray, until);
             v046_clear_missed_blocks(ctx, cons)?;
             // The log line's `SlashFractionDowntime(ctx).String()` argument
             // is evaluated (a metered read) whatever the log level.
