@@ -2,6 +2,7 @@
 //! `AllowedMsgAllowance`.
 
 use celestia_proto::Any;
+use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::feegrant::v1beta1::{
     AllowedMsgAllowance, BasicAllowance, Grant, PeriodicAllowance,
 };
@@ -14,7 +15,9 @@ use sdk::{Context, Result};
 use crate::errors;
 
 pub use cosmos_sdk_coins::feegrant::MSG_CHECK_GAS;
-use cosmos_sdk_coins::feegrant::{all_message_types_allowed, period_denoms_covered};
+use cosmos_sdk_coins::feegrant::{
+    Basic, Decision, Limit, Periodic, all_message_types_allowed, period_denoms_covered,
+};
 
 /// A decoded fee allowance.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,21 +34,41 @@ fn decode<M: Message + Default>(bz: &[u8]) -> Result<M> {
     M::decode(bz).map_err(|e| sdkerr::unpack_any(e.to_string()))
 }
 
-/// Coins as stored (no sanitizing).
-fn coins(cs: &[celestia_proto::cosmos::base::v1beta1::Coin]) -> Result<Coins> {
-    Coins::from_proto(cs)
-}
-
-/// `Coins.SafeSub(fee...)`: `(a - fee, any negative)` with zeros removed.
-fn safe_sub(a: &Coins, fee: &Coins) -> Result<(Coins, bool)> {
-    let sanitized = sdk::coins::new_coins_go(&fee.to_proto())?;
+/// Keep the original parse order. The SDK sanitizes only the subtrahend.
+fn subtract(limit: &[PbCoin], payment: &[PbCoin]) -> Result<(Vec<PbCoin>, bool)> {
+    let limit = Coins::from_proto(limit)?;
+    let payment = Coins::from_proto(payment)?;
+    let sanitized = sdk::coins::new_coins_go(&payment.to_proto())?;
     let neg: Vec<Coin> = sanitized
         .iter()
         .map(|c| Coin::with_amount(c.denom.clone(), c.amount.neg()))
         .collect();
-    let d = a.add(&Coins(neg))?;
-    let n = d.iter().any(|c| c.amount.is_negative());
-    Ok((d, n))
+    let left = limit.add(&Coins(neg))?;
+    let exceeded = left.iter().any(|c| c.amount.is_negative());
+    Ok((left.to_proto(), exceeded))
+}
+
+fn basic(grant: &mut BasicAllowance) -> Basic<'_, PbCoin> {
+    // An absent repeated protobuf field decodes as an empty Vec.
+    let finite = !grant.spend_limit.is_empty();
+    Basic {
+        expiration_ns: grant.expiration.as_ref().map(sdk::time::to_nanos),
+        spend_limit: finite.then_some(&mut grant.spend_limit),
+    }
+}
+
+fn decision(result: Decision) -> std::result::Result<bool, (bool, sdk::SdkError)> {
+    let label = |limit| match limit {
+        Limit::Basic => "basic allowance",
+        Limit::Absolute => "absolute limit",
+        Limit::Period => "period limit",
+    };
+    match result {
+        Decision::Keep => Ok(false),
+        Decision::Remove => Ok(true),
+        Decision::Expired(limit) => Err((true, errors::fee_limit_expired().wrap(label(limit)))),
+        Decision::Exceeded(limit) => Err((false, errors::fee_limit_exceeded().wrap(label(limit)))),
+    }
 }
 
 /// `Coins.IsValid()` on the coins as Go decoded them (`Err`: the panic of
@@ -245,54 +268,31 @@ impl Allowance {
         fee: &Coins,
         msgs: &[Any],
     ) -> std::result::Result<bool, (bool, sdk::SdkError)> {
-        let now = ctx.header.time;
+        let now_ns = sdk::time::to_nanos(&ctx.header.time);
         let err = |e: sdk::SdkError| (false, e);
         match self {
             Self::Basic(a) => {
-                if a.expiration
-                    .as_ref()
-                    .is_some_and(|e| sdk::time::before(e, &now))
-                {
-                    return Err((true, errors::fee_limit_expired().wrap("basic allowance")));
-                }
-                if a.spend_limit.is_empty() {
-                    return Ok(false);
-                }
-                let lim = coins(&a.spend_limit).map_err(err)?;
-                let (left, neg) = safe_sub(&lim, fee).map_err(err)?;
-                if neg {
-                    return Err((false, errors::fee_limit_exceeded().wrap("basic allowance")));
-                }
-                a.spend_limit = left.to_proto();
-                Ok(left.is_empty())
+                let result = basic(a)
+                    .accept(now_ns, &fee.to_proto(), subtract)
+                    .map_err(err)?;
+                decision(result)
             }
             Self::Periodic(a) => {
-                let basic = a.basic.get_or_insert_with(BasicAllowance::default);
-                if basic
-                    .expiration
-                    .as_ref()
-                    .is_some_and(|e| sdk::time::after(&now, e))
-                {
-                    return Err((true, errors::fee_limit_expired().wrap("absolute limit")));
+                let reset = a.period_reset.unwrap_or_else(sdk::time::go_zero);
+                let reset_ns = sdk::time::to_nanos(&reset);
+                let mut grant = Periodic {
+                    basic: basic(a.basic.get_or_insert_with(BasicAllowance::default)),
+                    period_ns: sdk::time::duration_nanos(&a.period.unwrap_or_default()),
+                    reset_ns,
+                    spend_limit: &a.period_spend_limit,
+                    can_spend: &mut a.period_can_spend,
+                };
+                let result = grant.accept(now_ns, &fee.to_proto(), subtract);
+                // Preserve an absent reset field until the first reset.
+                if grant.reset_ns != reset_ns {
+                    a.period_reset = Some(sdk::time::from_nanos(grant.reset_ns));
                 }
-                try_reset_period(a, &now).map_err(err)?;
-                let pcs = coins(&a.period_can_spend).map_err(err)?;
-                let (left, neg) = safe_sub(&pcs, fee).map_err(err)?;
-                a.period_can_spend = left.to_proto();
-                if neg {
-                    return Err((false, errors::fee_limit_exceeded().wrap("period limit")));
-                }
-                let basic = a.basic.get_or_insert_with(BasicAllowance::default);
-                if basic.spend_limit.is_empty() {
-                    return Ok(false);
-                }
-                let bsl = coins(&basic.spend_limit).map_err(err)?;
-                let (left, neg) = safe_sub(&bsl, fee).map_err(err)?;
-                basic.spend_limit = left.to_proto();
-                if neg {
-                    return Err((false, errors::fee_limit_exceeded().wrap("absolute limit")));
-                }
-                Ok(left.is_empty())
+                decision(result.map_err(err)?)
             }
             Self::AllowedMsg(inner, allowed) => {
                 let permitted = all_message_types_allowed(
@@ -323,33 +323,8 @@ impl Allowance {
     }
 }
 
-/// `PeriodicAllowance.tryResetPeriod`.
-fn try_reset_period(a: &mut PeriodicAllowance, now: &Timestamp) -> Result<()> {
-    let reset = a.period_reset.unwrap_or_else(sdk::time::go_zero);
-    if sdk::time::before(now, &reset) {
-        return Ok(());
-    }
-    let basic = a.basic.clone().unwrap_or_default();
-    let bsl = coins(&basic.spend_limit)?;
-    let (_, neg) = safe_sub(&bsl, &coins(&a.period_spend_limit)?)?;
-    if neg && !bsl.is_empty() {
-        a.period_can_spend.clone_from(&basic.spend_limit);
-    } else {
-        a.period_can_spend.clone_from(&a.period_spend_limit);
-    }
-    let period = a.period.unwrap_or_default();
-    let mut next = sdk::time::add_duration(&reset, &period);
-    if sdk::time::after(now, &next) {
-        next = sdk::time::add_duration(now, &period);
-    }
-    a.period_reset = Some(next);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
-
     use super::*;
 
     fn c(denom: &str, amount: &str) -> PbCoin {
