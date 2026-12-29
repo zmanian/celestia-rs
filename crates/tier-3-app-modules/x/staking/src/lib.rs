@@ -42,10 +42,7 @@ pub const STORE_KEY: &str = "staking";
 pub const MODULE_NAME: &str = "staking";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
-/// Bonded tokens pool module account.
-pub const BONDED_POOL: &str = "bonded_tokens_pool";
-/// Not-bonded tokens pool module account.
-pub const NOT_BONDED_POOL: &str = "not_bonded_tokens_pool";
+pub use cosmos_sdk_coins::staking::{BONDED_POOL, NOT_BONDED_POOL};
 /// `sdk.DefaultBondDenom` as set by celestia-app (`appconsts.BondDenom`).
 pub const DEFAULT_BOND_DENOM: &str = "utia";
 

@@ -95,40 +95,7 @@ pub fn tokens_from_consensus_power(power: i64) -> Result<Int> {
     PowerReduction::default().tokens(power).map_err(math_err)
 }
 
-/// Validator bond status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BondStatus {
-    /// `BOND_STATUS_UNSPECIFIED`.
-    Unspecified = 0,
-    /// `BOND_STATUS_UNBONDED`.
-    Unbonded = 1,
-    /// `BOND_STATUS_UNBONDING`.
-    Unbonding = 2,
-    /// `BOND_STATUS_BONDED`.
-    Bonded = 3,
-}
-
-impl BondStatus {
-    fn from_i32(v: i32) -> Self {
-        match v {
-            1 => Self::Unbonded,
-            2 => Self::Unbonding,
-            3 => Self::Bonded,
-            _ => Self::Unspecified,
-        }
-    }
-
-    /// Go `BondStatus.String()`.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unspecified => "BOND_STATUS_UNSPECIFIED",
-            Self::Unbonded => "BOND_STATUS_UNBONDED",
-            Self::Unbonding => "BOND_STATUS_UNBONDING",
-            Self::Bonded => "BOND_STATUS_BONDED",
-        }
-    }
-}
+pub use cosmos_sdk_coins::staking::BondStatus;
 
 /// `Commission`.
 #[derive(Debug, Clone, PartialEq)]

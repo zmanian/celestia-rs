@@ -14,7 +14,7 @@ use crate::validator::{
     add_validator_tokens_and_shares, bonded_tokens_to_not_bonded, jail_validator,
     not_bonded_tokens_to_bonded, remove_validator, remove_validator_tokens_and_shares,
 };
-use crate::{BONDED_POOL, NOT_BONDED_POOL, errors, hooks};
+use crate::{NOT_BONDED_POOL, errors, hooks};
 
 /// `Delegate`: returns the newly issued shares.
 pub fn delegate(
@@ -25,6 +25,8 @@ pub fn delegate(
     v: &Validator,
     subtract_account: bool,
 ) -> Result<LegacyDec> {
+    use cosmos_sdk_coins::staking::{DelegationTransfer as Transfer, delegation_transfer};
+
     if v.invalid_ex_rate() {
         return Err(errors::delegator_share_ex_rate_invalid());
     }
@@ -43,29 +45,17 @@ pub fn delegate(
         d
     };
 
-    if subtract_account {
-        if token_src == BondStatus::Bonded {
-            return Err(sdk::error::go_panic(
-                "delegation token source cannot be bonded",
-            ));
+    let funding = delegation_transfer(token_src, v.status, subtract_account)
+        .map_err(|error| sdk::error::go_panic(error.message()))?;
+    match funding {
+        Transfer::FromAccount(pool) => {
+            let denom = store::bond_denom(ctx)?;
+            let coins = Coins::sanitized(vec![Coin::with_amount(denom, bond_amt.clone())])?;
+            x_bank::delegate_coins_from_account_to_module(ctx, del, pool, &coins)?;
         }
-        let send_name = match v.status {
-            BondStatus::Bonded => BONDED_POOL,
-            BondStatus::Unbonding | BondStatus::Unbonded => NOT_BONDED_POOL,
-            BondStatus::Unspecified => {
-                return Err(sdk::error::go_panic("invalid validator status"));
-            }
-        };
-        let denom = store::bond_denom(ctx)?;
-        let coins = Coins::sanitized(vec![Coin::with_amount(denom, bond_amt.clone())])?;
-        x_bank::delegate_coins_from_account_to_module(ctx, del, send_name, &coins)?;
-    } else {
-        let src_bonded = token_src == BondStatus::Bonded;
-        match (src_bonded, v.is_bonded()) {
-            (true, true) | (false, false) => {}
-            (false, true) => not_bonded_tokens_to_bonded(ctx, bond_amt)?,
-            (true, false) => bonded_tokens_to_not_bonded(ctx, bond_amt)?,
-        }
+        Transfer::Stay => {}
+        Transfer::Bond => not_bonded_tokens_to_bonded(ctx, bond_amt)?,
+        Transfer::Unbond => bonded_tokens_to_not_bonded(ctx, bond_amt)?,
     }
 
     let (_, new_shares) = add_validator_tokens_and_shares(ctx, v.clone(), bond_amt)?;
