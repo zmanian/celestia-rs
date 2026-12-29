@@ -60,3 +60,116 @@ fn signing_uses_the_executing_sdk_and_preserves_go_strings() {
     assert_eq!(sign(SIGN_MODE_DIRECT_AUX), Some(auxiliary.encode_to_vec()));
     assert_eq!(sign(SIGN_MODE_DIRECT), Some(direct.encode_to_vec()));
 }
+
+/// Tx.GetSigners compares the original fee payer text only in the v0.46
+/// driver. Both drivers preserve first signer order across messages.
+#[test]
+fn signers_apply_the_executing_payer_rule() -> sdk::Result<()> {
+    use celestia_proto::cosmos::bank::v1beta1::MsgSend;
+    use x_ante::txview::signers;
+
+    let first = [2; 20];
+    let second = [1; 20];
+    let payer = x_auth::bech32(&first)?;
+    let mut tx = Tx::default();
+    for sender in [first, second, first] {
+        let msg = MsgSend {
+            from_address: x_auth::bech32(&sender)?,
+            to_address: x_auth::bech32(&[3; 20])?,
+            amount: vec![],
+        };
+        tx.body.messages.push(Any {
+            type_url: "/cosmos.bank.v1beta1.MsgSend".into(),
+            value: msg.encode_to_vec(),
+        });
+    }
+    tx.auth_info.fee = Some(Fee {
+        payer: payer.to_ascii_uppercase(),
+        ..Fee::default()
+    });
+    assert_eq!(signers(&tx)?, [first, second]);
+    {
+        let _legacy = SdkV046Scope::enter(3);
+        assert_eq!(signers(&tx)?, [first, second, first]);
+        tx.auth_info.fee = Some(Fee {
+            payer,
+            ..Fee::default()
+        });
+        assert_eq!(signers(&tx)?, [first, second]);
+    }
+    let third = [3; 20];
+    tx.auth_info.fee = Some(Fee {
+        payer: x_auth::bech32(&third)?,
+        ..Fee::default()
+    });
+    assert_eq!(signers(&tx)?, [first, second, third]);
+    Ok(())
+}
+
+/// A missing fee amount outranks an earlier negative amount. Invalid
+/// payer text outranks an empty signature list. Recheck skips this step.
+#[test]
+fn basic_validation_keeps_error_precedence() {
+    use celestia_proto::cosmos::base::v1beta1::Coin;
+    use sdk::error::sdk as errors;
+    use sdk::{Context, ExecMode, Header, MultiStore};
+    use x_ante::basic::{MAX_GAS_WANTED, validate_basic};
+
+    let mut store = MultiStore::new();
+    let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+    let mut tx = Tx::default();
+    let mut fee = Fee {
+        gas_limit: MAX_GAS_WANTED + 1,
+        payer: "invalid".into(),
+        amount: vec![
+            Coin {
+                denom: "uatom".into(),
+                amount: "-1".into(),
+            },
+            Coin {
+                denom: "uosmo".into(),
+                amount: String::new(),
+            },
+        ],
+        ..Fee::default()
+    };
+    tx.auth_info.fee = Some(fee.clone());
+    let too_much = errors::invalid_request(format!(
+        "invalid gas supplied; {} > {MAX_GAS_WANTED}",
+        fee.gas_limit
+    ));
+    assert_eq!(validate_basic(&ctx, &tx), Err(too_much.into()));
+
+    fee.gas_limit = MAX_GAS_WANTED;
+    tx.auth_info.fee = Some(fee.clone());
+    let nil = errors::insufficient_fee("invalid fee provided: null");
+    assert_eq!(validate_basic(&ctx, &tx), Err(nil.into()));
+
+    fee.amount.truncate(1);
+    tx.auth_info.fee = Some(fee.clone());
+    let negative = errors::insufficient_fee("invalid fee provided: -1uatom");
+    assert_eq!(validate_basic(&ctx, &tx), Err(negative.into()));
+
+    fee.amount.push(Coin {
+        denom: "uosmo".into(),
+        amount: "2".into(),
+    });
+    tx.auth_info.fee = Some(fee.clone());
+    let coins = errors::insufficient_fee("invalid fee provided: -1uatom,2uosmo");
+    assert_eq!(validate_basic(&ctx, &tx), Err(coins.into()));
+
+    fee.amount.clear();
+    tx.auth_info.fee = Some(fee.clone());
+    assert!(matches!(
+        validate_basic(&ctx, &tx),
+        Err(x_ante::Fail::Err(err)) if err.code == 7
+    ));
+    fee.payer.clear();
+    tx.auth_info.fee = Some(fee);
+    assert_eq!(
+        validate_basic(&ctx, &tx),
+        Err(errors::no_signatures("").into())
+    );
+    ctx.mode = ExecMode::ReCheck;
+    assert_eq!(validate_basic(&ctx, &tx), Ok(()));
+}

@@ -176,22 +176,14 @@ pub fn tx_msg_signers(tx: &Tx, i: usize) -> Result<Vec<Vec<u8>>, SdkError> {
 
 /// `Tx.GetSigners`: unique message signers in order, then the fee payer.
 pub fn signers(tx: &Tx) -> Result<Vec<Vec<u8>>, SdkError> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for i in 0..tx.msgs().len() {
-        for s in tx_msg_signers(tx, i)? {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
     let payer = tx.auth_info.fee.as_ref().map_or("", |f| f.payer.as_str());
-    if !payer.is_empty() {
-        let addr = bech32_to_bytes(payer, prefixes().acc)?;
-        if !out.contains(&addr) {
-            out.push(addr);
-        }
-    }
-    Ok(out)
+    cosmos_sdk_signing::transaction_signers(
+        sdk::version::sdk_version(0),
+        (0..tx.msgs().len()).map(|i| tx_msg_signers(tx, i)),
+        payer,
+        x_auth::bech32,
+        |text| bech32_to_bytes(text, prefixes().acc),
+    )
 }
 
 /// `wrapper.FeePayer`.
