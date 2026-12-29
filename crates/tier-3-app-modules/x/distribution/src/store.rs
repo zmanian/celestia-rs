@@ -325,38 +325,18 @@ pub fn get_previous_proposer(ctx: &mut Context<'_>) -> Result<Vec<u8>> {
     Ok(decode::<protobuf_wkt::BytesValue>(&b)?.value.to_vec())
 }
 
-/// `DelegatorStartingInfo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartingInfo {
-    /// Period before the delegation started.
-    pub previous_period: u64,
-    /// Stake at the start.
-    pub stake: LegacyDec,
-    /// Creation height.
-    pub height: u64,
-}
+pub use cosmos_sdk_coins::distribution::StartingInfo;
 
-impl StartingInfo {
-    fn encode(&self) -> Vec<u8> {
-        pb::DelegatorStartingInfo {
-            previous_period: self.previous_period,
-            stake: dec_str(&self.stake),
-            height: self.height,
-        }
-        .encode_to_vec()
-    }
-
-    fn from_proto(p: &pb::DelegatorStartingInfo, json: bool) -> Result<Self> {
-        Ok(Self {
-            previous_period: p.previous_period,
-            stake: if json {
-                LegacyDec::from_str_go(&p.stake).map_err(|e| errs::json_unmarshal(e.to_string()))?
-            } else {
-                wire_dec(&p.stake)?
-            },
-            height: p.height,
-        })
-    }
+fn decode_starting_info(p: &pb::DelegatorStartingInfo, json: bool) -> Result<StartingInfo> {
+    Ok(StartingInfo {
+        previous_period: p.previous_period,
+        stake: if json {
+            LegacyDec::from_str_go(&p.stake).map_err(|e| errs::json_unmarshal(e.to_string()))?
+        } else {
+            wire_dec(&p.stake)?
+        },
+        height: p.height,
+    })
 }
 
 /// `GetDelegatorStartingInfo` (zero value when missing, like Go).
@@ -364,7 +344,7 @@ pub fn get_starting_info(ctx: &mut Context<'_>, val: &[u8], del: &[u8]) -> Resul
     let b = ctx
         .get(STORE_KEY, &starting_info_key(val, del))?
         .unwrap_or_default();
-    StartingInfo::from_proto(&decode(&b)?, false)
+    decode_starting_info(&decode(&b)?, false)
 }
 
 /// `SetDelegatorStartingInfo`.
@@ -379,7 +359,7 @@ pub fn set_starting_info(
 
 /// Starting info from a genesis JSON proto.
 pub fn starting_info_from_json(p: &pb::DelegatorStartingInfo) -> Result<StartingInfo> {
-    StartingInfo::from_proto(p, true)
+    decode_starting_info(p, true)
 }
 
 /// `HasDelegatorStartingInfo`.
