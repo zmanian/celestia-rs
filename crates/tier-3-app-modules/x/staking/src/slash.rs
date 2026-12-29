@@ -1,6 +1,6 @@
 //! Slashing (`keeper/slash.go`).
 
-use cosmos_sdk_coins::staking::{PowerReduction, validator_slash};
+use cosmos_sdk_coins::staking::{PowerReduction, UnbondingSlash, validator_slash};
 use math::{Int, LegacyDec};
 use sdk::{Context, Result};
 
@@ -107,39 +107,26 @@ pub fn slash_unbonding_delegation(
     infraction_height: i64,
     slash_factor: &LegacyDec,
 ) -> Result<Int> {
-    let now = ctx.header.time;
-    let mut total = Int::zero();
-    let mut burned = Int::zero();
+    let mut slash = UnbondingSlash::new(
+        ctx.sdk_version(),
+        infraction_height,
+        sdk::time::to_nanos(&ctx.header.time),
+        slash_factor,
+    );
     for i in 0..ubd.entries.len() {
-        let entry = ubd.entries[i].clone();
-        if entry.creation_height < infraction_height {
-            continue;
-        }
-        if entry.is_mature(&now) && !entry.on_hold() {
-            continue;
-        }
-        let slash_amount = slash_factor
-            .checked_mul_int(&entry.initial_balance)
+        let entry = &ubd.entries[i];
+        let Some(balance) = slash
+            .apply(entry.as_entry(), entry.on_hold())
             .map_err(math_err)?
-            .truncate_int();
-        total = total.checked_add(&slash_amount).map_err(math_err)?;
-        let unbonding_slash = if slash_amount < entry.balance {
-            slash_amount
-        } else {
-            entry.balance.clone()
-        };
-        if unbonding_slash.is_zero() {
+        else {
             continue;
-        }
-        burned = burned.checked_add(&unbonding_slash).map_err(math_err)?;
-        ubd.entries[i].balance = entry
-            .balance
-            .checked_sub(&unbonding_slash)
-            .map_err(math_err)?;
+        };
+        // Each debit rewrites the whole delegation before the next entry.
+        ubd.entries[i].balance = balance;
         store::set_ubd(ctx, &ubd)?;
     }
-    burn_not_bonded_tokens(ctx, &burned)?;
-    Ok(total)
+    burn_not_bonded_tokens(ctx, slash.burned())?;
+    Ok(slash.assessed().clone())
 }
 
 /// `SlashRedelegation`.
