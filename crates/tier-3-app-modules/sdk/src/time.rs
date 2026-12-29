@@ -9,8 +9,9 @@ use protobuf_wkt::{Duration, Timestamp};
 
 use cosmos_sdk_types::time as utc;
 pub use cosmos_sdk_types::time::{
-    DurationError, GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN,
+    DurationError, GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, TimestampError,
     duration_from_proto, go_duration_string, parse_duration, parse_rfc3339_nano,
+    validate_timestamp,
 };
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;

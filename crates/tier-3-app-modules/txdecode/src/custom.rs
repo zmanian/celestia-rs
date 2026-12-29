@@ -148,26 +148,14 @@ fn go_string(kind: &str, secs: i64, nanos: i32) -> String {
 
 /// gogoproto `types.validateTimestamp`.
 pub(crate) fn validate_timestamp(secs: i64, nanos: i32) -> GoResult<()> {
-    let ts = || go_string("timestamppb.Timestamp", secs, nanos);
-    if secs < ZERO_TIME_SECONDS {
-        return Err(GoError::new(format!(
-            "timestamp: {} before 0001-01-01",
-            ts()
-        )));
-    }
-    if secs >= 253_402_300_800 {
-        return Err(GoError::new(format!(
-            "timestamp: {} after 10000-01-01",
-            ts()
-        )));
-    }
-    if !(0..1_000_000_000).contains(&nanos) {
-        return Err(GoError::new(format!(
-            "timestamp: {}: nanos not in range [0, 1e9)",
-            ts()
-        )));
-    }
-    Ok(())
+    sdk::time::validate_timestamp(secs, nanos).map_err(|err| {
+        let value = go_string("timestamppb.Timestamp", secs, nanos);
+        if err == sdk::time::TimestampError::Nanos {
+            GoError::new(format!("timestamp: {value}: {err}"))
+        } else {
+            GoError::new(format!("timestamp: {value} {err}"))
+        }
+    })
 }
 
 /// gogoproto `types.DurationFromProto` (range checks plus the
@@ -211,6 +199,23 @@ mod tests {
         assert_eq!(unmarshal(HEX_ADDRESS, &ok, None).unwrap(), Some(want));
         assert!(unmarshal(HEX_ADDRESS, &ok[..65], None).is_err());
         assert!(unmarshal(HEX_ADDRESS, b"", None).is_err());
+    }
+
+    // Calendar validation precedes subsecond checks in the decoder's error text.
+    #[test]
+    fn timestamp_error_order_and_go_spelling() {
+        for (sec, ns, reason) in [
+            (ZERO_TIME_SECONDS - 1, -1, " before 0001-01-01"),
+            (253_402_300_800, 1_000_000_000, " after 10000-01-01"),
+            (ZERO_TIME_SECONDS, -1, ": nanos not in range [0, 1e9)"),
+            (-1, 1_000_000_000, ": nanos not in range [0, 1e9)"),
+        ] {
+            let value = go_string("timestamppb.Timestamp", sec, ns);
+            let error = validate_timestamp(sec, ns).unwrap_err();
+            assert_eq!(error.0, format!("timestamp: {value}{reason}"));
+        }
+        assert!(validate_timestamp(ZERO_TIME_SECONDS, 0).is_ok());
+        assert!(validate_timestamp(253_402_300_799, 999_999_999).is_ok());
     }
 
     // Go checks field bounds and signs before converting to a signed nanosecond count.
