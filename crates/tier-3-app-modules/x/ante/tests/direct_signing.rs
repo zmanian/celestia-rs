@@ -147,8 +147,16 @@ fn basic_validation_keeps_error_precedence() {
 
     fee.amount.truncate(1);
     tx.auth_info.fee = Some(fee.clone());
-    let negative = errors::insufficient_fee("invalid fee provided");
+    let negative = errors::insufficient_fee("invalid fee provided: -1uatom");
     assert_eq!(validate_basic(&ctx, &tx), Err(negative.into()));
+
+    fee.amount.push(Coin {
+        denom: "uosmo".into(),
+        amount: "2".into(),
+    });
+    tx.auth_info.fee = Some(fee.clone());
+    let coins = errors::insufficient_fee("invalid fee provided: -1uatom,2uosmo");
+    assert_eq!(validate_basic(&ctx, &tx), Err(coins.into()));
 
     fee.amount.clear();
     tx.auth_info.fee = Some(fee.clone());
