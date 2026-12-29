@@ -12,7 +12,7 @@ pub use ibc_types::host::{
     channel_key, client_connections_key, client_store_prefix, connection_key,
     full_client_state_key, full_consensus_state_key, height_string, next_sequence_ack_key,
     next_sequence_recv_key, next_sequence_send_key, packet_acknowledgement_key,
-    packet_commitment_key, packet_receipt_key, port_path,
+    packet_commitment_key, packet_receipt_key, port_path, recv_start_sequence_key,
 };
 
 /// `ErrInvalidID` (`host` codespace, code 2).

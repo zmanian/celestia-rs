@@ -183,7 +183,7 @@ pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
     );
     vb!(clpb::MsgUpdateParams, |m: &clpb::MsgUpdateParams| {
         check_signer(&m.signer)?;
-        client::validate_params(&m.params.clone().unwrap_or_default())
+        client::validate_params_for(ibc, m.params.as_ref().unwrap_or(&clpb::Params::default()))
     });
     vb!(
         copb::MsgConnectionOpenInit,
@@ -1133,7 +1133,7 @@ fn update_client_params(
     m: &clpb::MsgUpdateParams,
 ) -> Result<Any> {
     check_authority(&m.signer)?;
-    client::set_params(ctx, &m.params.clone().unwrap_or_default())?;
+    client::set_params(ctx, m.params.as_ref().unwrap_or(&clpb::Params::default()))?;
     Ok(Any::pack(&clpb::MsgUpdateParamsResponse {}))
 }
 

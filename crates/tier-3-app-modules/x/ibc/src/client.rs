@@ -22,10 +22,7 @@ use crate::lightclients::tendermint as tmc;
 pub const SUB_MODULE_NAME: &str = "client";
 /// `KeyNextClientSequence`.
 pub const KEY_NEXT_CLIENT_SEQUENCE: &[u8] = b"nextClientSequence";
-/// `ParamsKey`.
-pub const PARAMS_KEY: &[u8] = b"clientParams";
-/// `AllowAllClients` wildcard.
-pub const ALLOW_ALL_CLIENTS: &str = "*";
+pub use cosmos_sdk_ibc::client::{ALLOW_ALL_CLIENTS, PARAMS_KEY};
 
 /// `exported.Solomachine`.
 pub const SOLOMACHINE: &str = "06-solomachine";
@@ -89,41 +86,21 @@ fn decode_err(e: impl std::fmt::Display) -> SdkError {
 // Params
 // ---------------------------------------------------------------------------
 
-/// `Params.Validate`: no blank or duplicate client types; the `*` wildcard
-/// must be alone.
+/// Validate new client parameters for the default Celestia host.
 pub fn validate_params(p: &Params) -> Result<()> {
-    let clients = &p.allowed_clients;
-    if clients.iter().any(|c| c == ALLOW_ALL_CLIENTS) && clients.len() > 1 {
-        return Err(crate::errors::unregistered(format!(
-            "allow list must have only one element because the allow all clients wildcard ({ALLOW_ALL_CLIENTS}) is present"
-        )));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for (i, c) in clients.iter().enumerate() {
-        if c.trim().is_empty() {
-            return Err(crate::errors::unregistered(format!(
-                "client type {i} cannot be blank"
-            )));
-        }
-        if !seen.insert(c.as_str()) {
-            return Err(crate::errors::unregistered(format!(
-                "duplicate client type: {c}"
-            )));
-        }
-    }
-    Ok(())
+    validate_params_for(host::DEFAULT_HOST, p)
 }
 
-/// `Params.IsAllowedClient`.
+/// Validate a parameter update using the executing application's release.
+pub fn validate_params_for(ibc: host::IbcGo, p: &Params) -> Result<()> {
+    ibc.validate_clients(&p.allowed_clients)
+        .map_err(|e| crate::errors::unregistered(e.to_string()))
+}
+
+/// Query the stored list without imposing new update rules on old state.
 #[must_use]
 pub fn is_allowed_client(p: &Params, client_type: &str) -> bool {
-    if client_type.trim().is_empty() {
-        return false;
-    }
-    if p.allowed_clients.len() == 1 && p.allowed_clients[0] == ALLOW_ALL_CLIENTS {
-        return true;
-    }
-    p.allowed_clients.iter().any(|c| c == client_type)
+    cosmos_sdk_ibc::client::is_allowed_client(&p.allowed_clients, client_type)
 }
 
 /// `SetParams`.

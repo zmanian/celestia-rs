@@ -13,6 +13,7 @@ pub use cosmos_sdk_ibc::host::{
     client_connections_key, client_store_prefix, connection_key, full_client_state_key,
     is_valid_id, next_sequence_ack_key, next_sequence_recv_key, next_sequence_send_key,
     packet_acknowledgement_key, packet_commitment_key, packet_receipt_key, port_path,
+    recv_start_sequence_key,
 };
 
 /// Canonical IBC height string.
