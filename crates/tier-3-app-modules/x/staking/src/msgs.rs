@@ -7,9 +7,7 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{
-    Cancellation, CancellationError, UnbondingEntry, cancel_unbonding,
-};
+use cosmos_sdk_coins::staking::{Cancellation, CancellationError, cancel_unbonding};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, is_valid_denom};
 use sdk::error::sdk as errs;
@@ -513,12 +511,7 @@ pub fn handle_cancel_unbonding_delegation(
             msg.delegator_address, msg.validator_address
         )));
     };
-    let entries = ubd.entries.iter().map(|entry| UnbondingEntry {
-        creation_height: entry.creation_height,
-        completion_ns: sdk::time::to_nanos(&entry.completion_time),
-        initial_balance: &entry.initial_balance,
-        balance: &entry.balance,
-    });
+    let entries = ubd.entries.iter().map(types::UbdEntry::as_entry);
     let update = cancel_unbonding(
         entries,
         msg.creation_height,

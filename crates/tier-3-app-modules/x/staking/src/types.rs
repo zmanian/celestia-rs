@@ -516,6 +516,15 @@ pub struct UbdEntry {
 }
 
 impl UbdEntry {
+    pub(crate) fn as_entry(&self) -> cosmos_sdk_coins::staking::UnbondingEntry<'_> {
+        cosmos_sdk_coins::staking::UnbondingEntry {
+            creation_height: self.creation_height,
+            completion_ns: sdk::time::to_nanos(&self.completion_time),
+            initial_balance: &self.initial_balance,
+            balance: &self.balance,
+        }
+    }
+
     /// `IsMature`.
     #[must_use]
     pub fn is_mature(&self, now: &Timestamp) -> bool {

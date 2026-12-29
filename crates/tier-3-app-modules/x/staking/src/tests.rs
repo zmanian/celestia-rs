@@ -765,3 +765,43 @@ fn completing_a_validator_keeps_held_peers_and_stored_ids() {
     let pending = store::get_unbonding_validators(&mut ctx, &time, 40).unwrap();
     assert_eq!(pending, vec![first.operator_address]);
 }
+
+// Only the indexed keeper honors a hold when a delegation matures.
+#[test]
+fn slash_at_maturity_uses_the_active_keepers_hold_rules() {
+    use crate::delegation::set_ubd_entry;
+    use crate::slash::slash_unbonding_delegation;
+
+    for legacy in [true, false] {
+        let mut m = ms();
+        m.mount("params", Kind::Iavl).unwrap();
+        let now = header(40, 500);
+        let deadline = now.time;
+        let mut ctx = Context::new(&mut m, now, ExecMode::Finalize);
+        setup(&mut ctx);
+        ctx.set(
+            "params",
+            b"staking/BondDenom".to_vec(),
+            br#""utia""#.to_vec(),
+        )
+        .unwrap();
+        let coins = Coin::new("utia", 7u64);
+        let address = x_auth::module_address(NOT_BONDED_POOL);
+        x_bank::set_balance(&mut ctx, &address, &coins).unwrap();
+        x_bank::set_supply(&mut ctx, &coins).unwrap();
+        let del = acc(1);
+        let val = acc(2);
+        let mut ubd = set_ubd_entry(&mut ctx, &del, &val, 30, deadline, &Int::from(7u64)).unwrap();
+        // Carry the same input into both keepers. Only the indexed keeper
+        // honors a hold. A prior slash reduced the remaining balance to 7.
+        ubd.entries[0].initial_balance = Int::from(11u64);
+        ubd.entries[0].unbonding_on_hold_ref_count = 1;
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(3));
+        let total = slash_unbonding_delegation(&mut ctx, ubd, 30, &LegacyDec::one()).unwrap();
+        let record = store::get_ubd(&mut ctx, &del, &val).unwrap().unwrap();
+        let balance = if legacy { 7u64 } else { 0 };
+        assert_eq!(total, Int::from(if legacy { 0u64 } else { 11 }));
+        assert_eq!(record.entries[0].balance, Int::from(balance));
+        assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from(balance));
+    }
+}
