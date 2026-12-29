@@ -223,70 +223,22 @@ pub fn sub_unlocked_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Re
         return Err(errs::invalid_coins("").wrap(amt.to_string()));
     }
     let locked = locked_coins(ctx, addr)?;
-    if ctx.is_sdk_v046() {
-        return sub_unlocked_coins_v046(ctx, addr, amt, &locked);
-    }
     for coin in amt {
-        let balance = get_balance(ctx, addr, &coin.denom)?;
-        let locked_amt = locked.amount_of(&coin.denom);
-        let spendable = balance.amount.checked_sub(&locked_amt).map_err(math_err)?;
-        if spendable.is_negative() {
-            return Err(errs::insufficient_funds(format!(
-                "locked amount exceeds account balance funds: {locked_amt}{} > {balance}",
-                coin.denom
-            )));
-        }
-        let new_amt = spendable.checked_sub(&coin.amount).map_err(math_err)?;
-        if new_amt.is_negative() {
-            return Err(errs::insufficient_funds(format!(
-                "spendable balance {spendable}{} is smaller than {coin}",
-                coin.denom
-            )));
-        }
-        let new_balance = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
-        set_balance(
-            ctx,
-            addr,
-            &Coin::with_amount(coin.denom.clone(), new_balance),
-        )?;
-    }
-    ctx.events.emit(event(
-        "coin_spent",
-        [
-            ("spender", x_auth::bech32(addr)?),
-            ("amount", amt.to_string()),
-        ],
-    ));
-    Ok(())
-}
+        use cosmos_sdk_coins::bank::{DebitError, debit_unlocked};
 
-/// cosmos-sdk v0.46 `subUnlockedCoins` after `LockedCoins`: the
-/// spendable coin is `balance.Sub(locked)` (a Go panic when negative) and
-/// the error names it.
-fn sub_unlocked_coins_v046(
-    ctx: &mut Context<'_>,
-    addr: &[u8],
-    amt: &Coins,
-    locked: &Coins,
-) -> Result<()> {
-    for coin in amt {
         let balance = get_balance(ctx, addr, &coin.denom)?;
-        let spendable = balance
-            .amount
-            .checked_sub(&locked.amount_of(&coin.denom))
-            .map_err(math_err)?;
-        if spendable.is_negative() {
-            return Err(sdk::error::go_panic(format!(
-                "negative coin amount: {spendable}"
-            )));
-        }
-        if spendable < coin.amount {
-            return Err(errs::insufficient_funds(format!(
-                "{} is smaller than {coin}",
-                Coin::with_amount(coin.denom.clone(), spendable)
-            )));
-        }
-        let new_balance = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
+        let new_balance = debit_unlocked(
+            ctx.sdk_version(),
+            &coin.denom,
+            &balance.amount,
+            &locked.amount_of(&coin.denom),
+            &coin.amount,
+        )
+        .map_err(|error| match error {
+            DebitError::NegativeCoin => sdk::error::go_panic(error.to_string()),
+            DebitError::InsufficientFunds(reason) => errs::insufficient_funds(reason),
+            DebitError::Arithmetic(cause) => math_err(cause),
+        })?;
         set_balance(
             ctx,
             addr,
