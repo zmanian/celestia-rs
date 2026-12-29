@@ -805,3 +805,77 @@ fn slash_at_maturity_uses_the_active_keepers_hold_rules() {
         assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from(balance));
     }
 }
+
+// The pending withdrawal pays part of the modern assessment. The share
+// calculation still uses all twenty original destination shares.
+#[test]
+fn redelegation_slash_charges_the_correct_pools() {
+    for legacy in [true, false] {
+        let mut m = ms();
+        m.mount("params", Kind::Iavl).unwrap();
+        let mut ctx = Context::new(&mut m, header(1, 500), ExecMode::Finalize);
+        setup(&mut ctx);
+        ctx.set(
+            "params",
+            b"staking/BondDenom".to_vec(),
+            br#""utia""#.to_vec(),
+        )
+        .unwrap();
+        fund(&mut ctx, &acc(9), 20);
+        for id in [1, 2] {
+            fund(&mut ctx, &acc(id), 5_000_000);
+            create(&mut ctx, id, 5_000_000);
+        }
+        x_bank::set_supply(&mut ctx, &Coin::new("utia", 10_000_020u64)).unwrap();
+        crate::end_block(&mut ctx).unwrap();
+        let del = x_auth::bech32(&acc(9)).unwrap();
+        let src = crate::addr::val_to_string(&acc(1)).unwrap();
+        let dst = crate::addr::val_to_string(&acc(2)).unwrap();
+        crate::handle_delegate(
+            &mut ctx,
+            &pb::MsgDelegate {
+                delegator_address: del.clone(),
+                validator_address: src.clone(),
+                amount: coin(20),
+            },
+        )
+        .unwrap();
+        crate::handle_begin_redelegate(
+            &mut ctx,
+            &pb::MsgBeginRedelegate {
+                delegator_address: del.clone(),
+                validator_src_address: src,
+                validator_dst_address: dst.clone(),
+                amount: coin(20),
+            },
+        )
+        .unwrap();
+        crate::handle_undelegate(
+            &mut ctx,
+            &pb::MsgUndelegate {
+                delegator_address: del,
+                validator_address: dst,
+                amount: coin(4),
+            },
+        )
+        .unwrap();
+        let source = store::validator(&mut ctx, &acc(1)).unwrap();
+        let red = store::get_red(&mut ctx, &acc(9), &acc(1), &acc(2))
+            .unwrap()
+            .unwrap();
+        let factor = LegacyDec::from_str_go("0.5").unwrap();
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(3));
+        let assessed =
+            crate::slash::slash_redelegation(&mut ctx, &source, red, 1, &factor).unwrap();
+        assert_eq!(assessed, Int::from_u64(10));
+        let pending = store::get_ubd(&mut ctx, &acc(9), &acc(2)).unwrap().unwrap();
+        let remainder = Int::from_u64(if legacy { 4 } else { 0 });
+        assert_eq!(pending.entries[0].balance, remainder);
+        assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), remainder);
+        assert_eq!(pool(&mut ctx, BONDED_POOL), Int::from_u64(10_000_006));
+        let d = store::get_delegation(&mut ctx, &acc(9), &acc(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(d.shares, LegacyDec::new(6));
+    }
+}
