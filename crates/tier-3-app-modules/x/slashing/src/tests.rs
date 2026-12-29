@@ -452,3 +452,48 @@ fn unjail_identifies_the_keeper_for_missing_records() {
     let error = unjail(&mut ctx, &op).unwrap_err();
     assert_eq!((error.codespace, error.code), ("slashing", 6));
 }
+
+#[test]
+fn legacy_downtime_keeps_param_reads_and_clears_vote_keys() {
+    let (mut state, cons) = validator_with_window("4", 1);
+    state.mount(x_params::STORE_KEY, Kind::Iavl).unwrap();
+    state.mount(x_params::TSTORE_KEY, Kind::Transient).unwrap();
+    let _scope = sdk::version::SdkV046Scope::enter(3);
+    let mut ctx = Context::new(&mut state, header(6, 1006), ExecMode::Finalize);
+    assert!(ctx.is_sdk_v046());
+    for (name, value) in [
+        ("SignedBlocksWindow", "4"),
+        ("MinSignedPerWindow", "1.000000000000000000"),
+        ("SlashFractionDowntime", "0.000000000000000000"),
+        ("DowntimeJailDuration", "60000000001"),
+    ] {
+        x_params::set_raw(
+            &mut ctx,
+            "slashing",
+            name.as_bytes(),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap();
+    }
+    v046_set_missed_block(&mut ctx, &cons, 7, true).unwrap();
+    let gas = ctx.gas.consumed();
+    v046_handle_validator_signature(&mut ctx, &cons, 5, false).unwrap();
+    // Includes the duplicate parameter reads and the metered log argument.
+    assert_eq!(ctx.gas.consumed() - gas, 56_641);
+    let info = get_signing_info(&mut ctx, &cons).unwrap().unwrap();
+    assert_eq!(info.jailed_until.seconds, 1066);
+    assert_eq!(info.jailed_until.nanos, 1);
+    assert_eq!(info.index_offset, 0);
+    assert_eq!(info.missed_blocks_counter, 0);
+    for index in [0, 7] {
+        assert!(
+            ctx.get(STORE_KEY, &v046_missed_block_key(&cons, index))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let validator = x_staking::store::get_validator_by_cons_addr(&mut ctx, &cons)
+        .unwrap()
+        .unwrap();
+    assert!(validator.jailed);
+}
