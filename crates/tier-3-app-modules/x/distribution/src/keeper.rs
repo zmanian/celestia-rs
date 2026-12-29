@@ -436,6 +436,37 @@ pub fn withdraw_validator_commission(ctx: &mut Context<'_>, val: &[u8]) -> Resul
     withdraw_validator_commission_with(ctx, val, store::get_withdraw_addr)
 }
 
+/// Run the distribution part of the staking removal hook. The chain
+/// chooses the destination and handles any change routed with the payment.
+pub fn remove_validator_with(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    mut withdraw: impl FnMut(&mut Context<'_>, Coins, DecCoins) -> Result<()>,
+) -> Result<()> {
+    use rewards::RemovalStep;
+
+    let outstanding = store::get_outstanding(ctx, val)?;
+    let commission = store::get_commission(ctx, val)?;
+    let plan = m(rewards::validator_removal(
+        ctx.sdk_version(),
+        &outstanding.0,
+        &commission.0,
+        |denom, amount| Coin::with_amount(denom, amount),
+    ))?
+    .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
+    plan.settle(&sdk::codec::length_prefixed(val), |step| match step {
+        RemovalStep::CommunityPool(coins) => {
+            let pool = store::get_fee_pool(ctx)?.add(&DecCoins(coins))?;
+            store::set_fee_pool(ctx, &pool)
+        }
+        RemovalStep::Withdraw { whole, remainder } => {
+            withdraw(ctx, Coins(whole), DecCoins(remainder))
+        }
+        RemovalStep::Delete(key) => ctx.delete(crate::STORE_KEY, &key),
+        RemovalStep::DeletePrefix(prefix) => store::delete_prefix(ctx, &prefix),
+    })
+}
+
 /// Resolve the chain's withdrawal address only when a payment is due.
 /// Gaia checks whether the chosen destination is still allowed at this step.
 pub fn withdraw_validator_commission_with(
@@ -701,25 +732,12 @@ impl x_staking::StakingHooks for Hooks {
         _cons: &[u8],
         val: &[u8],
     ) -> Result<()> {
-        let mut outstanding = store::get_outstanding(ctx, val)?;
-        let commission = store::get_commission(ctx, val)?;
-        if !commission.is_zero() {
-            outstanding = outstanding.sub(&commission)?;
-            let (coins, remainder) = commission.truncate_decimal()?;
-            let pool = store::get_fee_pool(ctx)?.add(&remainder)?;
-            store::set_fee_pool(ctx, &pool)?;
-            if !coins.is_empty() {
-                let withdraw_addr = store::get_withdraw_addr(ctx, val)?;
-                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &coins)?;
-            }
-        }
-        let pool = store::get_fee_pool(ctx)?.add(&outstanding)?;
-        store::set_fee_pool(ctx, &pool)?;
-        ctx.delete(crate::STORE_KEY, &store::outstanding_key(val))?;
-        ctx.delete(crate::STORE_KEY, &store::commission_key(val))?;
-        store::delete_prefix(ctx, &store::slash_event_prefix(val))?;
-        store::delete_prefix(ctx, &store::historical_prefix(val))?;
-        ctx.delete(crate::STORE_KEY, &store::current_key(val))
+        remove_validator_with(ctx, val, |ctx, whole, remainder| {
+            // Celestia credits change before resolving the withdrawal address.
+            debug_assert!(remainder.is_empty());
+            let to = store::get_withdraw_addr(ctx, val)?;
+            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, &whole)
+        })
     }
 
     fn before_delegation_created(
