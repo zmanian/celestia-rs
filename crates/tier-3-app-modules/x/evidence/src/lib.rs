@@ -14,7 +14,6 @@ use celestia_proto::cosmos::evidence::v1beta1::{
     Equivocation, GenesisState, MsgSubmitEvidence, MsgSubmitEvidenceResponse,
 };
 use prost::{Message, Name};
-use protobuf_wkt::Timestamp;
 use sdk::address::{prefixes, to_bech32};
 use sdk::error::sdk as sdkerr;
 use sdk::{Context, Result, SdkError};
@@ -23,10 +22,9 @@ use sdk::{Context, Result, SdkError};
 pub const STORE_KEY: &str = "evidence";
 /// Module name.
 pub const MODULE_NAME: &str = "evidence";
-/// `DoubleSignJailEndTime` (9999-12-31T23:59:59Z).
-pub const DOUBLE_SIGN_JAIL_END_UNIX: i64 = 253_402_300_799;
-/// `sdk.ValidatorUpdateDelay`.
-pub const VALIDATOR_UPDATE_DELAY: i64 = 1;
+mod keeper;
+pub use cosmos_sdk_slashing::evidence::{DOUBLE_SIGN_JAIL_END_UNIX, VALIDATOR_UPDATE_DELAY};
+pub use keeper::{begin_block, begin_block_with_version, handle_equivocation};
 
 /// `ErrInvalidEvidence`.
 #[must_use]
@@ -58,7 +56,8 @@ fn key(h: &[u8]) -> Vec<u8> {
 pub fn set_evidence(ctx: &mut Context<'_>, e: &Equivocation) -> Result<()> {
     let mut e = e.clone();
     e.time.get_or_insert_with(sdk::time::go_zero);
-    ctx.set(STORE_KEY, key(&hash(&e)), Any::pack(&e).encode_to_vec())
+    let (key, value) = cosmos_sdk_slashing::evidence::record(e.encode_to_vec());
+    ctx.set(STORE_KEY, key, value)
 }
 
 /// `types.FromABCIEvidence`.
@@ -77,86 +76,6 @@ pub fn from_abci(m: &Misbehavior) -> (Equivocation, Vec<u8>) {
         },
         addr,
     )
-}
-
-/// `handleEquivocationEvidence`.
-pub fn handle_equivocation(ctx: &mut Context<'_>, e: &Equivocation, cons: &[u8]) -> Result<()> {
-    let Some(validator) = x_staking::store::get_validator_by_cons_addr(ctx, cons)? else {
-        // App version 9 (cosmossdk.io/x/evidence v0.1.1): `ValidatorByConsAddr`
-        // fails with ErrNoValidatorFound and BeginBlock returns it.
-        let app_version = ctx.consensus_params.version.as_ref().map_or(0, |v| v.app);
-        if sdk::version::release(app_version).sdk_before_v0_52_12() {
-            return Err(sdk::SdkError::new("staking", 3, "validator does not exist"));
-        }
-        // celestia fork v0.1.2 (v10): evidence for a removed validator is
-        // ignored.
-        return Ok(());
-    };
-    if validator.status == x_staking::types::BondStatus::Unbonded {
-        return Ok(());
-    }
-    if !validator.operator_address.is_empty()
-        && ctx
-            .get(x_slashing::STORE_KEY, &x_slashing::addr_pubkey_key(cons))?
-            .is_none()
-    {
-        return Ok(());
-    }
-    let infraction_time = e.time.unwrap_or_default();
-    let age = sdk::time::sub(&ctx.header.time, &infraction_time);
-    let age_blocks = ctx.header.height.saturating_sub(e.height);
-    if let Some(ev) = &ctx.consensus_params.evidence {
-        let max_age = ev.max_age_duration.as_ref().map_or(0, |d| {
-            i64::try_from(sdk::time::duration_nanos(d)).unwrap_or(i64::MAX)
-        });
-        if age > max_age && age_blocks > ev.max_age_num_blocks {
-            return Ok(());
-        }
-    }
-    let Some(info) = x_slashing::get_signing_info(ctx, cons)? else {
-        return Err(sdk::error::go_panic(format!(
-            "expected signing info for validator {} but not found",
-            e.consensus_address
-        )));
-    };
-    if info.tombstoned {
-        return Ok(());
-    }
-    let distribution_height = e.height - VALIDATOR_UPDATE_DELAY;
-    let fraction = x_slashing::get_params(ctx)?.slash_fraction_double_sign;
-    x_slashing::slash_with_reason(
-        ctx,
-        cons,
-        &fraction,
-        e.power,
-        distribution_height,
-        x_slashing::REASON_DOUBLE_SIGN,
-    )?;
-    if !validator.jailed {
-        x_slashing::jail(ctx, cons)?;
-    }
-    x_slashing::jail_until(
-        ctx,
-        cons,
-        &Timestamp {
-            seconds: DOUBLE_SIGN_JAIL_END_UNIX,
-            nanos: 0,
-        },
-    )?;
-    x_slashing::tombstone(ctx, cons)?;
-    set_evidence(ctx, e)
-}
-
-/// `BeginBlocker`.
-pub fn begin_block(ctx: &mut Context<'_>) -> Result<()> {
-    for m in ctx.misbehavior.clone() {
-        // MisbehaviorType: 1 duplicate vote, 2 light client attack.
-        if m.r#type == 1 || m.r#type == 2 {
-            let (e, cons) = from_abci(&m);
-            handle_equivocation(ctx, &e, &cons)?;
-        }
-    }
-    Ok(())
 }
 
 /// `Equivocation.ValidateBasic` (plain errors; unchanged since v0.46).
@@ -330,6 +249,7 @@ pub fn init_genesis_json(ctx: &mut Context<'_>, genesis: &serde_json::Value) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use protobuf_wkt::Timestamp;
     use sdk::{ExecMode, Header, Kind, MultiStore};
 
     fn context_store() -> MultiStore {
@@ -490,3 +410,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod keeper_tests;
