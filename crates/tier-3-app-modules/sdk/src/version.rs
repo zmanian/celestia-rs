@@ -614,9 +614,11 @@ impl Release {
     /// (v7 on). App version 1 keeps v9's.
     #[must_use]
     pub const fn max_commission_rate_pct(&self) -> u32 {
-        match self.cosmos_sdk {
-            CosmosSdk::V0_50Celestia1_29 | CosmosSdk::V0_50Celestia1_31 | CosmosSdk::V0_51_8 => 25,
-            _ => 60,
+        // The release table presents the v9 compatibility default for
+        // legacy rows. The v0.46 driver has its own message handlers.
+        match self.sdk_version().max_commission_rate_pct() {
+            Some(percent) => percent,
+            None => 60,
         }
     }
 

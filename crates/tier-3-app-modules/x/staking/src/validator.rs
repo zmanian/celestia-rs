@@ -108,14 +108,11 @@ pub fn update_validator_commission(
     let mut c = v.commission.clone();
     let block_time = ctx.header.time;
     c.validate_new_rate(new_rate, &block_time)?;
-    let mut min = store::min_commission_rate(ctx)?;
-    if *new_rate < min {
-        if ctx.is_sdk_v046() {
-            // cosmos-sdk v0.46 reads the parameter again for the error
-            // message (`k.MinCommissionRate(ctx)` in `fmt.Errorf`): a
-            // second metered read.
-            min = store::min_commission_rate(ctx)?;
-        }
+    let rejected_minimum =
+        cosmos_sdk_coins::staking::commission_below_minimum(ctx.sdk_version(), new_rate, || {
+            store::min_commission_rate(ctx)
+        })?;
+    if let Some(min) = rejected_minimum {
         return Err(sdk::error::internal(format!(
             "cannot set validator commission to less than minimum rate of {min}"
         )));
