@@ -213,6 +213,29 @@ fn params_wire_matches_fixture() {
     assert_eq!(p.min_signed_per_window_blocks().unwrap(), 10);
 }
 
+/// The keeper rounds ties to even after a wire round trip, including
+/// when the signing window exceeds the exact integer range of f64.
+#[test]
+fn stored_signing_minimum_rounds_exact_halves_to_even() {
+    let mut params = Params {
+        signed_blocks_window: 5,
+        min_signed_per_window: LegacyDec::from_str_go("0.5").unwrap(),
+        downtime_jail_duration: Duration {
+            seconds: 60,
+            nanos: 0,
+        },
+        slash_fraction_double_sign: LegacyDec::one(),
+        slash_fraction_downtime: LegacyDec::zero(),
+    };
+    for (window, count) in [(5, 2), (7, 4), ((1_i64 << 53) + 1, 1_i64 << 52)] {
+        params.signed_blocks_window = window;
+        let wire = pb::Params::decode(params.encode().as_slice()).unwrap();
+        let stored = Params::from_wire(&wire).unwrap();
+        stored.validate_wire(&wire).unwrap();
+        assert_eq!(stored.min_signed_per_window_blocks().unwrap(), count);
+    }
+}
+
 #[test]
 fn params_wire_nil_decimals_match_go_validation_order() {
     let zero = LegacyDec::zero().marshal();

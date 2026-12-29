@@ -8,6 +8,7 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::crypto::{ed25519, secp256k1};
 use celestia_proto::cosmos::slashing::v1beta1 as pb;
+use cosmos_sdk_slashing::params::{Params as SlashingParams, minimum_signed};
 use cosmos_sdk_slashing::{Chunk, MissedBlocks, SigningWindow};
 use cosmos_sdk_store::slashing::{ADDR_PUBKEY, SIGNING_INFO};
 use math::LegacyDec;
@@ -156,76 +157,20 @@ impl Params {
     }
 
     fn validate_inner(&self, nil: [bool; 3]) -> Result<()> {
-        let e = |s: String| Err(sdk::error::internal(s));
-        if self.signed_blocks_window <= 0 {
-            return e(format!(
-                "signed blocks window must be positive: {}",
-                self.signed_blocks_window
-            ));
+        SlashingParams {
+            signed_blocks_window: self.signed_blocks_window,
+            min_signed_per_window: (!nil[0]).then_some(&self.min_signed_per_window),
+            downtime_jail_duration_ns: sdk::time::duration_nanos(&self.downtime_jail_duration),
+            slash_fraction_double_sign: (!nil[1]).then_some(&self.slash_fraction_double_sign),
+            slash_fraction_downtime: (!nil[2]).then_some(&self.slash_fraction_downtime),
         }
-        let one = LegacyDec::one();
-        if nil[0] {
-            return e("min signed per window cannot be nil: <nil>".into());
-        }
-        if self.min_signed_per_window.is_negative() {
-            return e(format!(
-                "min signed per window cannot be negative: {}",
-                self.min_signed_per_window
-            ));
-        }
-        if self.min_signed_per_window > one {
-            return e(format!(
-                "min signed per window too large: {}",
-                self.min_signed_per_window
-            ));
-        }
-        let jail = sdk::time::duration_nanos(&self.downtime_jail_duration);
-        if jail <= 0 {
-            // `%s` of a `time.Duration` (security.md 69).
-            return e(format!(
-                "downtime jail duration must be positive: {}",
-                sdk::time::go_duration_string(jail)
-            ));
-        }
-        if nil[1] {
-            return e("double sign slash fraction cannot be nil: <nil>".into());
-        }
-        if self.slash_fraction_double_sign.is_negative() {
-            return e(format!(
-                "double sign slash fraction cannot be negative: {}",
-                self.slash_fraction_double_sign
-            ));
-        }
-        if self.slash_fraction_double_sign > one {
-            return e(format!(
-                "double sign slash fraction too large: {}",
-                self.slash_fraction_double_sign
-            ));
-        }
-        if nil[2] {
-            return e("downtime slash fraction cannot be nil: <nil>".into());
-        }
-        if self.slash_fraction_downtime.is_negative() {
-            return e(format!(
-                "downtime slash fraction cannot be negative: {}",
-                self.slash_fraction_downtime
-            ));
-        }
-        if self.slash_fraction_downtime > one {
-            return e(format!(
-                "downtime slash fraction too large: {}",
-                self.slash_fraction_downtime
-            ));
-        }
-        Ok(())
+        .validate()
+        .map_err(|err| sdk::error::internal(err.to_string()))
     }
 
     /// `MinSignedPerWindow`.
     pub fn min_signed_per_window_blocks(&self) -> Result<i64> {
-        self.min_signed_per_window
-            .checked_mul_int64(self.signed_blocks_window)
-            .and_then(|d| d.round_int64())
-            .map_err(math_err)
+        minimum_signed(self.signed_blocks_window, &self.min_signed_per_window).map_err(math_err)
     }
 }
 
@@ -489,9 +434,7 @@ fn v046_slash_fraction_downtime(ctx: &mut Context<'_>) -> Result<LegacyDec> {
 fn v046_min_signed_per_window(ctx: &mut Context<'_>) -> Result<i64> {
     let min = x_params::v046::get_dec(ctx, "slashing", "MinSignedPerWindow")?;
     let window = v046_window(ctx)?;
-    min.checked_mul_int64(window)
-        .and_then(|d| d.round_int64())
-        .map_err(math_err)
+    minimum_signed(window, &min).map_err(math_err)
 }
 
 /// cosmos-sdk v0.46 `clearValidatorMissedBlockBitArray`: deletes every
