@@ -10,7 +10,7 @@ use std::fmt::Write as _;
 use celestia_proto::Any;
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{ExchangeError, ExchangeRate, PowerReduction};
+use cosmos_sdk_coins::staking::{Description, ExchangeError, ExchangeRate, PowerReduction};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -852,43 +852,70 @@ impl Params {
     }
 }
 
+pub(crate) fn description_view(d: &pb::Description) -> Description<'_> {
+    Description {
+        moniker: &d.moniker,
+        identity: &d.identity,
+        website: &d.website,
+        security_contact: &d.security_contact,
+        details: &d.details,
+    }
+}
+
 /// `Description.EnsureLength`.
 pub fn ensure_description_length(d: &pb::Description) -> Result<()> {
-    let checks = [
-        ("moniker", gostr::go_len(&d.moniker), 70),
-        ("identity", gostr::go_len(&d.identity), 3000),
-        ("website", gostr::go_len(&d.website), 140),
-        ("security contact", gostr::go_len(&d.security_contact), 140),
-        ("details", gostr::go_len(&d.details), 280),
-    ];
-    for (name, got, max) in checks {
-        if got > max {
-            return Err(errs::invalid_request(format!(
-                "invalid {name} length; got: {got}, max: {max}"
-            )));
-        }
-    }
-    Ok(())
+    description_view(d)
+        .validate(gostr::go_len)
+        .map_err(|e| errs::invalid_request(e.to_string()))
 }
 
 /// `Description.UpdateDescription`.
 pub fn update_description(old: &pb::Description, new: &pb::Description) -> Result<pb::Description> {
-    const KEEP: &str = "[do-not-modify]";
-    let pick = |n: &String, o: &String| if n == KEEP { o.clone() } else { n.clone() };
-    let d = pb::Description {
-        moniker: pick(&new.moniker, &old.moniker),
-        identity: pick(&new.identity, &old.identity),
-        website: pick(&new.website, &old.website),
-        security_contact: pick(&new.security_contact, &old.security_contact),
-        details: pick(&new.details, &old.details),
-    };
-    ensure_description_length(&d)?;
-    Ok(d)
+    let d = description_view(old)
+        .updated(description_view(new), gostr::go_len)
+        .map_err(|e| errs::invalid_request(e.to_string()))?;
+    Ok(pb::Description {
+        moniker: d.moniker.to_owned(),
+        identity: d.identity.to_owned(),
+        website: d.website.to_owned(),
+        security_contact: d.security_contact.to_owned(),
+        details: d.details.to_owned(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Each escaped byte of the retained moniker still counts as one.
+    // The new security contact uses two UTF-8 bytes per character.
+    #[test]
+    fn description_edits_count_the_original_go_bytes() {
+        let old = pb::Description {
+            moniker: gostr::from_go_vec(vec![0xff; 70]),
+            website: "old".into(),
+            ..Default::default()
+        };
+        let mut edit = pb::Description {
+            moniker: "[do-not-modify]".into(),
+            security_contact: "é".repeat(70),
+            ..Default::default()
+        };
+        let changed = update_description(&old, &edit).unwrap();
+        assert_eq!(changed.moniker, old.moniker);
+        assert!(changed.website.is_empty());
+        assert_eq!(changed.security_contact, edit.security_contact);
+
+        edit.security_contact.push('x');
+        let error = update_description(&old, &edit).unwrap_err();
+        assert_eq!(error.code, 18);
+        assert_eq!(error.codespace, "sdk");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid security contact length")
+        );
+    }
 
     // The time check wins even if a rate also exceeds the validator's maximum.
     #[test]

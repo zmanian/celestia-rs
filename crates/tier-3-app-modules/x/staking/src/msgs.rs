@@ -7,7 +7,9 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{Cancellation, CancellationError, cancel_unbonding};
+use cosmos_sdk_coins::staking::{
+    Cancellation, CancellationError, MinimumError, ValidatorEdit, cancel_unbonding,
+};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, is_valid_denom};
 use sdk::error::sdk as errs;
@@ -24,14 +26,14 @@ use crate::validator::update_validator_commission;
 /// `types.MaxCommissionRate` (60%, celestia fork).
 #[must_use]
 pub fn max_commission_rate() -> LegacyDec {
-    LegacyDec::new_with_prec(60, 2).unwrap_or_default()
+    LegacyDec::from_percent(60)
 }
 
 /// `types.MaxCommissionRate` of the release's cosmos-sdk
 /// ([`sdk::version::Release::max_commission_rate_pct`]).
 #[must_use]
 pub fn max_commission_rate_for(release: &sdk::version::Release) -> LegacyDec {
-    LegacyDec::new_with_prec(i64::from(release.max_commission_rate_pct()), 2).unwrap_or_default()
+    LegacyDec::from_percent(release.max_commission_rate_pct())
 }
 
 pub use sdk::version::set_sdk_v053 as set_unlimited_commission;
@@ -39,7 +41,7 @@ pub use sdk::version::set_sdk_v053 as set_unlimited_commission;
 /// The additional commission ceiling of the executing SDK, if present.
 fn commission_limit(ctx: &Context<'_>) -> Option<LegacyDec> {
     let percent = ctx.sdk_version().max_commission_rate_pct()?;
-    Some(LegacyDec::new_with_prec(i64::from(percent), 2).unwrap_or_default())
+    Some(LegacyDec::from_percent(percent))
 }
 
 fn invalid_addr(what: &str, e: &sdk::SdkError) -> sdk::SdkError {
@@ -316,79 +318,91 @@ pub fn handle_edit_validator_wire(
     edit_validator(ctx, msg, (empty_field(raw, 4), empty_field(raw, 3)))
 }
 
+/// Validated description and optional fields shared by the v0.46
+/// driver and the current message server.
+pub struct EditFields<'a> {
+    update: ValidatorEdit,
+    description: &'a pb::Description,
+}
+
+/// Run the stateless checks after validating the operator. The two
+/// flags indicate present but empty minimum and rate custom fields.
+pub fn check_edit_fields(
+    msg: &pb::MsgEditValidator,
+    (nil_min_self, nil_rate): (bool, bool),
+) -> Result<EditFields<'_>> {
+    let description = msg
+        .description
+        .as_ref()
+        .ok_or_else(|| errs::invalid_request("empty description"))?;
+    let fields = ValidatorEdit::validate_basic(
+        types::description_view(description),
+        || {
+            if nil_min_self {
+                return Err(nil_deref());
+            }
+            let raw = &msg.min_self_delegation;
+            (!raw.is_empty()).then(|| wire_int(raw)).transpose()
+        },
+        || {
+            if nil_rate {
+                return Err(nil_deref());
+            }
+            let raw = &msg.commission_rate;
+            (!raw.is_empty()).then(|| wire_dec(raw)).transpose()
+        },
+        errs::invalid_request,
+    )?;
+    Ok(EditFields {
+        update: fields,
+        description,
+    })
+}
+
+/// Apply the keeper changes after the executing version's message checks.
+/// The caller emits events using that version's commission encoding.
+pub fn apply_validator_edit(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    fields: EditFields<'_>,
+) -> Result<Validator> {
+    let EditFields {
+        update: fields,
+        description,
+    } = fields;
+    let mut v = store::validator(ctx, val)?;
+    v.description = types::update_description(&v.description, description)?;
+    if let Some(rate) = &fields.rate {
+        let commission = update_validator_commission(ctx, &v, rate)?;
+        crate::hooks::hooks().before_validator_modified(ctx, val)?;
+        v.commission = commission;
+    }
+    fields
+        .check_minimum(&v.min_self_delegation, &v.tokens)
+        .map_err(|error| match error {
+            MinimumError::NotIncreased => errors::min_self_delegation_decreased(),
+            MinimumError::AboveTokens => errors::self_delegation_below_minimum(),
+        })?;
+    if let Some(minimum) = fields.min_self {
+        v.min_self_delegation = minimum;
+    }
+    store::set_validator(ctx, &v)?;
+    Ok(v)
+}
+
 fn edit_validator(
     ctx: &mut Context<'_>,
     msg: &pb::MsgEditValidator,
     (nil_min_self, nil_rate): (bool, bool),
 ) -> Result<pb::MsgEditValidatorResponse> {
     let val = val_from_string(&msg.validator_address).map_err(|e| invalid_addr("validator", &e))?;
-    let description = msg.description.clone().unwrap_or_default();
-    if description == pb::Description::default() {
-        return Err(errs::invalid_request("empty description"));
-    }
-    // `!msg.MinSelfDelegation.IsPositive()` on a nil value.
-    if nil_min_self {
-        return Err(nil_deref());
-    }
-    let min_self = if msg.min_self_delegation.is_empty() {
-        None
-    } else {
-        Some(wire_int(&msg.min_self_delegation)?)
-    };
-    if let Some(m) = &min_self
-        && !m.is_positive()
-    {
-        return Err(errs::invalid_request(
-            "minimum self delegation must be a positive integer",
-        ));
-    }
-    // `msg.CommissionRate.GT(..)` on a nil value, after the check above.
-    if nil_rate {
-        return Err(nil_deref());
-    }
-    let rate = if msg.commission_rate.is_empty() {
-        None
-    } else {
-        Some(wire_dec(&msg.commission_rate)?)
-    };
-    if let Some(r) = &rate {
-        if *r > LegacyDec::one() || r.is_negative() {
-            return Err(errs::invalid_request(
-                "commission rate must be between 0 and 1 (inclusive)",
-            ));
-        }
-        let min = store::min_commission_rate(ctx)?;
-        if *r < min {
-            return Err(errs::invalid_request(format!(
-                "commission rate cannot be less than the min commission rate {min}"
-            )));
-        }
-        if let Some(max) = commission_limit(ctx)
-            && *r > max
-        {
-            return Err(errs::invalid_request(format!(
-                "commission rate cannot be greater than the max commission rate {max}, proposed: {r}"
-            )));
-        }
-    }
-
-    let mut v = store::validator(ctx, &val)?;
-    v.description = types::update_description(&v.description, &description)?;
-    if let Some(r) = &rate {
-        let c = update_validator_commission(ctx, &v, r)?;
-        crate::hooks::hooks().before_validator_modified(ctx, &val)?;
-        v.commission = c;
-    }
-    if let Some(m) = min_self {
-        if m <= v.min_self_delegation {
-            return Err(errors::min_self_delegation_decreased());
-        }
-        if m > v.tokens {
-            return Err(errors::self_delegation_below_minimum());
-        }
-        v.min_self_delegation = m;
-    }
-    store::set_validator(ctx, &v)?;
+    let fields = check_edit_fields(msg, (nil_min_self, nil_rate))?;
+    fields.update.check_commission(
+        ctx.sdk_version(),
+        || store::min_commission_rate(ctx),
+        errs::invalid_request,
+    )?;
+    let v = apply_validator_edit(ctx, &val, fields)?;
     ctx.events.emit(event(
         "edit_validator",
         [
