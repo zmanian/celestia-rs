@@ -118,19 +118,37 @@ pub struct PacketData {
 impl PacketData {
     /// `ModuleCdc.UnmarshalJSON(bz, &data)` (jsonpb).
     pub fn decode(bz: &[u8]) -> core::result::Result<Self, String> {
-        let f = x_ibc::gojson::decode_string_fields(
-            bz,
-            &["denom", "amount", "sender", "receiver", "memo"],
-        )?;
-        let mut it = f.into_iter();
-        let mut next = || it.next().unwrap_or_default();
-        Ok(Self {
-            denom: next(),
-            amount: next(),
-            sender: next(),
-            receiver: next(),
-            memo: next(),
-        })
+        ics20::decode_module_json(bz)
+            .map(Self::from_json_data)
+            .map_err(|err| Self::json_error(&err))
+    }
+
+    /// Decode before validation. JSON null can clear the v10 message
+    /// interface. A caller decoding into a concrete struct uses its default.
+    pub fn decode_for(
+        host: cosmos_sdk_ibc::IbcGo,
+        bz: &[u8],
+    ) -> core::result::Result<Option<Self>, String> {
+        host.decode_packet_json(bz)
+            .map(|packet| packet.map(Self::from_json_data))
+            .map_err(|err| Self::json_error(&err))
+    }
+
+    fn json_error(error: &ics20::PacketJsonError) -> String {
+        error.go_message(|key| gostr::quote(&gostr::from_go_bytes(key.as_bytes())))
+    }
+
+    fn from_json_data(data: ics20::DecodedPacketData) -> Self {
+        let [denom, amount, sender, receiver, memo] = data
+            .into_fields()
+            .map(|field| gostr::from_go_vec(field.into_bytes()));
+        Self {
+            denom,
+            amount,
+            sender,
+            receiver,
+            memo,
+        }
     }
 
     /// `GetBytes`: sorted proto3 JSON without defaults
