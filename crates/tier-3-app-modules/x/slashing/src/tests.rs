@@ -428,3 +428,27 @@ fn rebond_updates_only_the_start_height() {
     info.start_height = 49;
     assert_eq!(get_signing_info(&mut ctx, &cons).unwrap(), Some(info));
 }
+
+/// A missing validator or self-delegation belongs to slashing in
+/// v0.46. The later staking keeper returns the lookup error itself.
+#[test]
+fn unjail_identifies_the_keeper_for_missing_records() {
+    let (mut stores, _) = validator_with_window("10", 1);
+    let mut ctx = Context::new(&mut stores, header(4, 104), ExecMode::Finalize);
+    let op = [1_u8; 20];
+    let missing = [2_u8; 20];
+    let record = x_staking::store::get_delegation(&mut ctx, &op, &op)
+        .unwrap()
+        .unwrap();
+    x_staking::store::remove_delegation(&mut ctx, &record).unwrap();
+    let error = unjail(&mut ctx, &missing).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("staking", 3));
+    let error = unjail(&mut ctx, &op).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("staking", 19));
+
+    let _scope = sdk::version::SdkV046Scope::enter(1);
+    let error = unjail(&mut ctx, &missing).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("slashing", 2));
+    let error = unjail(&mut ctx, &op).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("slashing", 6));
+}

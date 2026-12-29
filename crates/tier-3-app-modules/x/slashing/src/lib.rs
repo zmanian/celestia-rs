@@ -8,6 +8,7 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::crypto::{ed25519, secp256k1};
 use celestia_proto::cosmos::slashing::v1beta1 as pb;
+use cosmos_sdk_coins::staking::{UnjailError, check_unjail_signing, check_unjail_stake};
 use cosmos_sdk_slashing::params::{Params as SlashingParams, minimum_signed};
 use cosmos_sdk_slashing::{Chunk, MissedBlocks, SigningWindow};
 use cosmos_sdk_store::slashing::{ADDR_PUBKEY, SIGNING_INFO};
@@ -832,27 +833,28 @@ pub fn tombstone(ctx: &mut Context<'_>, cons: &[u8]) -> Result<()> {
     set_signing_info(ctx, cons, &info)
 }
 
-/// `Unjail`.
+fn unjail_error(error: UnjailError) -> SdkError {
+    SdkError::new(error.codespace(), error.code(), error.to_string())
+}
+
+/// `Unjail`. Only a confirmed absence uses the SDK's versioned lookup
+/// error. Preserve keeper errors and read signing info after the stake check.
 pub fn unjail(ctx: &mut Context<'_>, val: &[u8]) -> Result<()> {
-    let v = x_staking::store::validator(ctx, val)?;
+    let sdk = ctx.sdk_version();
+    let v = x_staking::store::get_validator(ctx, val)?
+        .ok_or_else(|| unjail_error(UnjailError::NoValidator(sdk)))?;
     let self_del = x_staking::store::get_delegation(ctx, val, val)?
-        .ok_or_else(x_staking::errors::no_delegation)?;
-    let tokens = v.tokens_from_shares(&self_del.shares)?.truncate_int();
-    if tokens < v.min_self_delegation {
-        return Err(errors::self_delegation_too_low_to_unjail()
-            .wrap(format!("{tokens} less than {}", v.min_self_delegation)));
-    }
-    if !v.jailed {
-        return Err(errors::validator_not_jailed());
-    }
+        .ok_or_else(|| unjail_error(UnjailError::NoSelfDelegation(sdk)))?;
+    let stake = v.tokens_from_shares(&self_del.shares)?;
+    check_unjail_stake(&stake, &v.min_self_delegation, v.jailed).map_err(unjail_error)?;
     let cons = v.cons_addr()?;
     if let Some(info) = get_signing_info(ctx, &cons)? {
-        if info.tombstoned {
-            return Err(errors::validator_jailed());
-        }
-        if sdk::time::before(&ctx.header.time, &info.jailed_until) {
-            return Err(errors::validator_jailed());
-        }
+        check_unjail_signing(
+            info.tombstoned,
+            sdk::time::to_nanos(&ctx.header.time),
+            sdk::time::to_nanos(&info.jailed_until),
+        )
+        .map_err(unjail_error)?;
     }
     x_staking::unjail(ctx, &cons)
 }
