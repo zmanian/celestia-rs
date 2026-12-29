@@ -38,10 +38,10 @@ pub fn max_commission_rate_for(release: &sdk::version::Release) -> LegacyDec {
 
 pub use sdk::version::set_sdk_v053 as set_unlimited_commission;
 
-/// The highest commission rate, if there is a limit below 100%.
+/// The additional commission ceiling of the executing SDK, if present.
 fn commission_limit(ctx: &Context<'_>) -> Option<LegacyDec> {
-    let is_unlimited = ctx.sdk_version() == sdk::version::SdkVersion::UpstreamV0_53_9;
-    (!is_unlimited).then(|| max_commission_rate_for(ctx.release()))
+    let percent = ctx.sdk_version().max_commission_rate_pct()?;
+    Some(LegacyDec::new_with_prec(i64::from(percent), 2).unwrap_or_default())
 }
 
 fn invalid_addr(what: &str, e: &sdk::SdkError) -> sdk::SdkError {

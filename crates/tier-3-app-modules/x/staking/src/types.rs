@@ -110,47 +110,40 @@ pub struct Commission {
     pub update_time: Timestamp,
 }
 
+fn commission_error(error: cosmos_sdk_coins::staking::CommissionError) -> SdkError {
+    use cosmos_sdk_coins::staking::CommissionError as Failure;
+    match error {
+        Failure::Negative => errors::commission_negative(),
+        Failure::AboveOne => errors::commission_huge(),
+        Failure::AboveMaximum => errors::commission_gt_max_rate(),
+        Failure::TooSoon => errors::commission_update_time(),
+        Failure::NegativeChange => errors::commission_change_rate_negative(),
+        Failure::ChangeAboveMaximum => errors::commission_change_rate_gt_max_rate(),
+        Failure::IncreaseTooLarge => errors::commission_gt_max_change_rate(),
+        Failure::Arithmetic(error) => math_err(error),
+    }
+}
+
 impl Commission {
-    /// `CommissionRates.Validate`.
-    pub fn validate_rates(&self) -> Result<()> {
-        let one = LegacyDec::one();
-        if self.max_rate.is_negative() {
-            return Err(errors::commission_negative());
+    fn rates(&self) -> cosmos_sdk_coins::staking::CommissionRates<'_> {
+        cosmos_sdk_coins::staking::CommissionRates {
+            rate: &self.rate,
+            max_rate: &self.max_rate,
+            max_change_rate: &self.max_change_rate,
         }
-        if self.max_rate > one {
-            return Err(errors::commission_huge());
-        }
-        if self.rate.is_negative() {
-            return Err(errors::commission_negative());
-        }
-        if self.rate > self.max_rate {
-            return Err(errors::commission_gt_max_rate());
-        }
-        if self.max_change_rate.is_negative() {
-            return Err(errors::commission_change_rate_negative());
-        }
-        if self.max_change_rate > self.max_rate {
-            return Err(errors::commission_change_rate_gt_max_rate());
-        }
-        Ok(())
     }
 
-    /// `Commission.ValidateNewRate`.
+    /// Validate initial rates in SDK field order.
+    pub fn validate_rates(&self) -> Result<()> {
+        self.rates().validate().map_err(commission_error)
+    }
+
+    /// Validate an edit using the SDK's saturating timestamp subtraction.
     pub fn validate_new_rate(&self, new_rate: &LegacyDec, block_time: &Timestamp) -> Result<()> {
-        const DAY_NANOS: i64 = 24 * 3600 * 1_000_000_000;
-        if sdk::time::sub(block_time, &self.update_time) < DAY_NANOS {
-            return Err(errors::commission_update_time());
-        }
-        if new_rate.is_negative() {
-            return Err(errors::commission_negative());
-        }
-        if *new_rate > self.max_rate {
-            return Err(errors::commission_gt_max_rate());
-        }
-        if new_rate.checked_sub(&self.rate).map_err(math_err)? > self.max_change_rate {
-            return Err(errors::commission_gt_max_change_rate());
-        }
-        Ok(())
+        let elapsed = sdk::time::sub(block_time, &self.update_time);
+        self.rates()
+            .validate_new_rate(new_rate, elapsed)
+            .map_err(commission_error)
     }
 
     fn rates_proto(&self) -> pb::CommissionRates {
@@ -887,6 +880,39 @@ pub fn update_description(old: &pb::Description, new: &pb::Description) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The time check wins even if a rate also exceeds the validator's maximum.
+    #[test]
+    fn commission_updates_preserve_staking_errors_and_the_daily_boundary() {
+        let mut c = Commission {
+            rate: LegacyDec::new_with_prec(10, 2).unwrap(),
+            max_rate: LegacyDec::new_with_prec(30, 2).unwrap(),
+            max_change_rate: LegacyDec::new_with_prec(5, 2).unwrap(),
+            update_time: Timestamp {
+                seconds: 10,
+                nanos: 1,
+            },
+        };
+        let mut day = Timestamp {
+            seconds: 86_410,
+            nanos: 0,
+        };
+        let early = c.validate_new_rate(&LegacyDec::one(), &day).unwrap_err();
+        assert_eq!(early.codespace, "staking");
+        assert_eq!(early.code, 12);
+        day.nanos = 1;
+        let excessive = c.validate_new_rate(&LegacyDec::one(), &day).unwrap_err();
+        assert_eq!(excessive.code, 11);
+        let increase = LegacyDec::new_with_prec(16, 2).unwrap();
+        assert_eq!(c.validate_new_rate(&increase, &day).unwrap_err().code, 15);
+        let allowed = LegacyDec::new_with_prec(15, 2).unwrap();
+        c.validate_new_rate(&allowed, &day).unwrap();
+        c.validate_new_rate(&LegacyDec::zero(), &day).unwrap();
+        c.max_change_rate = LegacyDec::one();
+        assert_eq!(c.validate_rates().unwrap_err().code, 14);
+        c.rate = LegacyDec::one();
+        assert_eq!(c.validate_rates().unwrap_err().code, 11);
+    }
 
     fn validator_bytes() -> Vec<u8> {
         // staking 0x21 value at height 1 of the `empty` devnet scenario.
