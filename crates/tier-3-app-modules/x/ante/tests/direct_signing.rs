@@ -173,3 +173,39 @@ fn basic_validation_keeps_error_precedence() {
     ctx.mode = ExecMode::ReCheck;
     assert_eq!(validate_basic(&ctx, &tx), Ok(()));
 }
+
+/// The fee payer and the signer codec have different registered prefix
+/// errors. Converting raw bytes and formatting an empty account also differ.
+#[test]
+fn address_entry_points_keep_distinct_errors() -> sdk::Result<()> {
+    use sdk::address::prefixes;
+    use x_ante::txview;
+
+    let address = [8; 20];
+    let operator = encoding::bech32::encode(prefixes().valoper, &address)
+        .map_err(|e| x_ante::internal(e.to_string()))?;
+    assert_eq!(
+        txview::bech32_to_bytes(&operator, prefixes().valoper)?,
+        address
+    );
+    assert!(matches!(
+        txview::bech32_to_bytes(&operator, prefixes().acc),
+        Err(e) if e.codespace == "sdk" && e.code == 35
+    ));
+    assert!(matches!(
+        txview::acc_address_from_bech32(&operator),
+        Err(e) if e.codespace == "undefined" && e.code == 1
+    ));
+
+    assert_eq!(txview::bytes_to_bech32(&[]), "");
+    let empty = encoding::bech32::encode(prefixes().acc, &[])
+        .map_err(|e| x_ante::internal(e.to_string()))?;
+    assert!(!empty.is_empty());
+    assert!(matches!(txview::acc_address_from_bech32(&empty), Err(e) if e.code == 9));
+    let longest = [3; txview::MAX_ADDR_LEN];
+    let text = txview::bytes_to_bech32(&longest);
+    assert_eq!(txview::acc_address_from_bech32(&text)?, longest);
+    let too_long = [3; txview::MAX_ADDR_LEN + 1];
+    assert!(matches!(txview::verify_address_format(&too_long), Err(e) if e.code == 9));
+    Ok(())
+}

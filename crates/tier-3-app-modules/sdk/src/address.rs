@@ -96,7 +96,8 @@ pub fn val_codec_to_bytes(s: &str) -> Result<Vec<u8>, SdkError> {
     codec_to_bytes(s, prefixes().valoper)
 }
 
-fn codec_to_bytes(s: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
+/// Decode an x/auth address with the supplied account or validator prefix.
+pub fn codec_to_bytes(s: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
     Codec::Auth(prefix)
         .decode(&gostr::to_go_bytes(s))
         .map_err(address_error)
