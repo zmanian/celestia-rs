@@ -246,6 +246,7 @@ fn slash_burns_and_changes_exchange_rate() {
     let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
     setup(&mut ctx);
     fund(&mut ctx, &acc(1), 10_000_000);
+    x_bank::set_supply(&mut ctx, &Coin::new("utia", 10_000_000)).unwrap();
     create(&mut ctx, 1, 3_000_000);
     crate::end_block(&mut ctx).unwrap();
     let mut ctx = Context::new(ctx.multistore(), header(5, 1_000_050), ExecMode::Finalize);
@@ -260,6 +261,8 @@ fn slash_burns_and_changes_exchange_rate() {
     )
     .unwrap();
     assert_eq!(burned, Int::from_u64(30_000));
+    let supply = x_bank::get_supply(&mut ctx, "utia").unwrap();
+    assert_eq!(supply.amount, Int::from_u64(9_970_000));
     let v = store::validator(&mut ctx, &acc(1)).unwrap();
     assert_eq!(v.tokens, Int::from_u64(2_970_000));
     assert_eq!(pool(&mut ctx, BONDED_POOL), Int::from_u64(2_970_000));
