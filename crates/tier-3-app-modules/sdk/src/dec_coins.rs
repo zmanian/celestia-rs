@@ -24,6 +24,18 @@ fn m<T>(r: math::Result<T>) -> Result<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecCoins(pub Vec<DecCoin>);
 
+impl From<Vec<DecCoin>> for DecCoins {
+    fn from(coins: Vec<DecCoin>) -> Self {
+        Self(coins)
+    }
+}
+
+impl AsRef<[DecCoin]> for DecCoins {
+    fn as_ref(&self) -> &[DecCoin] {
+        &self.0
+    }
+}
+
 impl DecCoins {
     /// Empty set.
     #[must_use]
