@@ -137,21 +137,47 @@ pub fn update_validator_slash_fraction(
     val: &[u8],
     fraction: &LegacyDec,
 ) -> Result<()> {
-    if *fraction > LegacyDec::one() || fraction.is_negative() {
-        return Err(sdk::error::go_panic(format!(
+    let sdk = ctx.sdk_version();
+    let height = ctx.header.height;
+    let mut keeper = ValidatorSlash { ctx, val };
+    rewards::record_slash(sdk, height, fraction, &mut keeper).map_err(|error| match error {
+        rewards::SlashError::Keeper(error) => error,
+        rewards::SlashError::InvalidFraction => sdk::error::go_panic(format!(
             "fraction must be >=0 and <=1, current fraction: {fraction}"
-        )));
+        )),
+    })
+}
+
+struct ValidatorSlash<'a, 'store> {
+    ctx: &'a mut Context<'store>,
+    val: &'a [u8],
+}
+
+impl rewards::SlashKeeper for ValidatorSlash<'_, '_> {
+    type Error = sdk::SdkError;
+
+    fn close_period(&mut self) -> Result<u64> {
+        let validator = staking_validator(self.ctx, self.val)?;
+        increment_validator_period(self.ctx, &validator)
     }
-    let v = staking_validator(ctx, val)?;
-    let new_period = increment_validator_period(ctx, &v)?;
-    // Go ignores this error.
-    let _ = increment_reference_count(ctx, val, new_period);
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
-    )]
-    let height = ctx.header.height as u64;
-    store::set_slash_event(ctx, val, height, new_period, fraction)
+
+    fn retain_period(
+        &mut self,
+        period: u64,
+    ) -> std::result::Result<(), rewards::RetainError<Self::Error>> {
+        increment_reference_count(self.ctx, self.val, period).map_err(|error| {
+            if error.is_panic() {
+                rewards::RetainError::Fatal(error)
+            } else {
+                rewards::RetainError::Returned(error)
+            }
+        })
+    }
+
+    fn write_event(&mut self, height: u64, period: u64, value: Vec<u8>) -> Result<()> {
+        let key = store::slash_event_key(self.val, height, period);
+        self.ctx.set(crate::STORE_KEY, key, value)
+    }
 }
 
 /// `initializeDelegation`.
