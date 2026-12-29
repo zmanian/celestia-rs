@@ -1,6 +1,6 @@
 //! Delegation flows (`keeper/delegation.go`).
 
-use cosmos_sdk_store::staking::UnbondingId;
+use cosmos_sdk_store::staking::{EntryStep, UnbondingId, completion_steps};
 use math::{Int, LegacyDec};
 use protobuf_wkt::Timestamp;
 use sdk::coins::{Coin, Coins};
@@ -176,7 +176,8 @@ pub fn complete_unbonding(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Resu
     let mut balances = Coins::new();
     let now = ctx.header.time;
     let delegator = crate::addr::acc_from_string(&ubd.delegator_address)?;
-    for entry in cosmos_sdk_store::staking::mature_entries(
+    for step in completion_steps(
+        ctx.sdk_version().store_layout(),
         &mut ubd.entries,
         sdk::time::to_nanos(&now),
         |entry| {
@@ -185,8 +186,15 @@ pub fn complete_unbonding(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Resu
                 entry.unbonding_on_hold_ref_count,
             )
         },
+        |entry| entry.unbonding_id,
     ) {
-        store::delete_unbonding_index(ctx, entry.unbonding_id)?;
+        let entry = match step {
+            EntryStep::DeleteIndex(id) => {
+                store::delete_unbonding_index(ctx, id)?;
+                continue;
+            }
+            EntryStep::Settle(entry) => entry,
+        };
         if !entry.balance.is_zero() {
             let amt = Coin::with_amount(denom.clone(), entry.balance);
             x_bank::undelegate_coins_from_module_to_account(
@@ -350,7 +358,8 @@ pub fn complete_redelegation(
     let denom = store::bond_denom(ctx)?;
     let mut balances = Coins::new();
     let now = ctx.header.time;
-    for entry in cosmos_sdk_store::staking::mature_entries(
+    for step in completion_steps(
+        ctx.sdk_version().store_layout(),
         &mut red.entries,
         sdk::time::to_nanos(&now),
         |entry| {
@@ -359,8 +368,15 @@ pub fn complete_redelegation(
                 entry.unbonding_on_hold_ref_count,
             )
         },
+        |entry| entry.unbonding_id,
     ) {
-        store::delete_unbonding_index(ctx, entry.unbonding_id)?;
+        let entry = match step {
+            EntryStep::DeleteIndex(id) => {
+                store::delete_unbonding_index(ctx, id)?;
+                continue;
+            }
+            EntryStep::Settle(entry) => entry,
+        };
         if !entry.initial_balance.is_zero() {
             balances = balances.add(&Coins(vec![Coin::with_amount(
                 denom.clone(),
