@@ -127,20 +127,14 @@ pub fn remove_validator(ctx: &mut Context<'_>, op: &[u8]) -> Result<()> {
     let Some(v) = store::get_validator(ctx, op)? else {
         return Ok(());
     };
-    if !v.is_unbonded() {
-        return Err(errors::bad_remove_validator()
-            .wrap("cannot call RemoveValidator on bonded or unbonding validators"));
-    }
-    if v.tokens.is_positive() {
-        return Err(errors::bad_remove_validator()
-            .wrap("attempting to remove a validator which still contains tokens"));
-    }
+    cosmos_sdk_coins::staking::check_removal(v.status, &v.tokens)
+        .map_err(|reason| errors::bad_remove_validator().wrap(reason.message()))?;
     let cons = v.cons_addr()?;
-    ctx.delete(STORE_KEY, &keys::validator(op))?;
-    ctx.delete(STORE_KEY, &keys::validator_by_cons_addr(&cons))?;
-    ctx.delete(
-        STORE_KEY,
-        &keys::power_index(v.potential_consensus_power()?, op),
+    cosmos_sdk_store::staking::delete_validator(
+        &sdk::codec::length_prefixed(op),
+        &sdk::codec::length_prefixed(&cons),
+        || v.potential_consensus_power(),
+        |key| ctx.delete(STORE_KEY, &key),
     )?;
     let op = v.operator()?;
     // Go logs and ignores hook errors here.

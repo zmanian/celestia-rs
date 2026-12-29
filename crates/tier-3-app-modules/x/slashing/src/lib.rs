@@ -9,6 +9,7 @@ use celestia_proto::Any;
 use celestia_proto::cosmos::crypto::{ed25519, secp256k1};
 use celestia_proto::cosmos::slashing::v1beta1 as pb;
 use cosmos_sdk_slashing::{Chunk, MissedBlocks, SigningWindow};
+use cosmos_sdk_store::slashing::{ADDR_PUBKEY, SIGNING_INFO};
 use math::LegacyDec;
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -27,8 +28,6 @@ pub const CONSENSUS_VERSION: u64 = 4;
 pub use cosmos_sdk_slashing::CHUNK_BITS as MISSED_BLOCK_BITMAP_CHUNK_SIZE;
 
 const PARAMS: &[u8] = &[0x00];
-const SIGNING_INFO: u8 = 0x01;
-const ADDR_PUBKEY: u8 = 0x03;
 const NEXT_MIGRATE_MISSED_BLOCKS: &[u8] = &[0xff];
 
 /// `comet.BlockIDFlagAbsent`.
@@ -62,9 +61,7 @@ slashing_errors! {
 }
 
 fn lp_key(prefix: u8, addr: &[u8]) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&sdk::codec::length_prefixed(addr));
-    k
+    cosmos_sdk_store::address_key(prefix, &sdk::codec::length_prefixed(addr))
 }
 
 /// `ValidatorSigningInfoKey`.

@@ -33,6 +33,7 @@ fn dec(s: &str) -> String {
     reason = "test code: keeps the downtime, jail, slash and unjail flow in one test"
 )]
 fn downtime_jails_slashes_and_unjail_waits() {
+    // Missing the vote threshold burns the slash and blocks an early unjail.
     x_staking::set_hooks(Arc::new(Hooks));
     let mut m = MultiStore::new();
     for s in [
@@ -67,7 +68,10 @@ fn downtime_jails_slashes_and_unjail_waits() {
     let op = vec![1u8; 20];
     let acct = x_auth::new_account_with_address(&mut ctx, &op).unwrap();
     x_auth::set_account(&mut ctx, &acct).unwrap();
-    x_bank::set_balance(&mut ctx, &op, &sdk::coins::Coin::new("utia", 10_000_000)).unwrap();
+    // The downtime slash burns from both the bonded pool and total supply.
+    let initial = sdk::coins::Coin::new("utia", 10_000_000);
+    x_bank::set_balance(&mut ctx, &op, &initial).unwrap();
+    x_bank::set_supply(&mut ctx, &initial).unwrap();
     let pk = ed25519::PubKey { key: vec![7; 32] };
     let valoper = x_staking::addr::val_to_string(&op).unwrap();
     x_staking::handle_create_validator(
@@ -127,6 +131,8 @@ fn downtime_jails_slashes_and_unjail_waits() {
             assert_eq!(ev, ["liveness", "coin_spent", "burn", "slash"]);
             let slash_ev = &c.events.events()[3];
             assert_eq!(slash_ev.attributes[4].value, "50000");
+            let supply = x_bank::get_supply(&mut c, "utia").unwrap();
+            assert_eq!(supply, sdk::coins::Coin::new("utia", 9_950_000));
         }
     }
     let mut ctx = Context::new(ctx.multistore(), header(5, 1005), ExecMode::Finalize);
