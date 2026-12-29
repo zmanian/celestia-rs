@@ -369,7 +369,7 @@ pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
             "cannot submit an empty commitment proof",
         )?;
         check_signer(&m.signer)?;
-        channel::validate_packet(&m.packet.clone().unwrap_or_default())
+        channel::validate_packet_for(ibc, m.packet.as_ref().unwrap_or(&chpb::Packet::default()))
     });
     vb!(chpb::MsgTimeout, |m: &chpb::MsgTimeout| {
         non_empty_proof(
@@ -380,7 +380,7 @@ pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
             return Err(ierr::invalid_sequence("next sequence receive cannot be 0"));
         }
         check_signer(&m.signer)?;
-        channel::validate_packet(&m.packet.clone().unwrap_or_default())
+        channel::validate_packet_for(ibc, m.packet.as_ref().unwrap_or(&chpb::Packet::default()))
     });
     vb!(chpb::MsgTimeoutOnClose, |m: &chpb::MsgTimeoutOnClose| {
         if m.next_sequence_recv == 0 {
@@ -395,7 +395,7 @@ pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
             "cannot submit an empty proof of closed counterparty channel end",
         )?;
         check_signer(&m.signer)?;
-        channel::validate_packet(&m.packet.clone().unwrap_or_default())
+        channel::validate_packet_for(ibc, m.packet.as_ref().unwrap_or(&chpb::Packet::default()))
     });
     vb!(chpb::MsgAcknowledgement, |m: &chpb::MsgAcknowledgement| {
         non_empty_proof(
@@ -406,7 +406,7 @@ pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
             return Err(cherr::invalid_acknowledgement("ack bytes cannot be empty"));
         }
         check_signer(&m.signer)?;
-        channel::validate_packet(&m.packet.clone().unwrap_or_default())
+        channel::validate_packet_for(ibc, m.packet.as_ref().unwrap_or(&chpb::Packet::default()))
     });
     vb!(chpb::MsgUpdateParams, |m: &chpb::MsgUpdateParams| {
         check_signer(&m.authority)?;
