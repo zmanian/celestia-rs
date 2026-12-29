@@ -568,7 +568,7 @@ mod tests {
             authorization_type: 5,
             ..Default::default()
         });
-        for (v, sdk) in [(9, "v0.52.8"), (10, "v0.52.12")] {
+        for (v, sdk) in [(9, "v0.52.8"), (10, "v0.52.12"), (12, "v0.53.11")] {
             sdk::version::set_app_version(v);
             let e = a.msg_type_url().unwrap_err();
             assert!(e.is_panic());

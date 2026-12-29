@@ -106,10 +106,12 @@ fn basic_error(error: BasicError<Fail>, tx: &Tx) -> Fail {
 /// run against the check state. Proposal and execution use their block.
 #[must_use]
 pub fn timeout_phase(ctx: &Context<'_>) -> Phase {
-    if crate::is_check_tx(ctx.mode) {
-        Phase::CheckTx
-    } else {
+    if !crate::is_check_tx(ctx.mode) {
         Phase::Deliver
+    } else if ctx.initial_block {
+        Phase::InitialCheckTx
+    } else {
+        Phase::CheckTx
     }
 }
 

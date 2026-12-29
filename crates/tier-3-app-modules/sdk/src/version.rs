@@ -515,8 +515,8 @@ const RELEASES: [Release; 12] = {
             V10_STORES,
             &["v12"],
             (
-                Sdk::V0_52_12,
-                Ibc::CelestiaV8_7_2,
+                Sdk::V0_53_11,
+                Ibc::CelestiaV8_8_0,
                 Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
@@ -615,7 +615,7 @@ impl Release {
     /// fails BeginBlock, and FinalizeBlock delivers each tx in turn.
     #[must_use]
     pub const fn sdk_before_v0_52_12(&self) -> bool {
-        !matches!(self.cosmos_sdk, CosmosSdk::V0_52_12)
+        !matches!(self.cosmos_sdk, CosmosSdk::V0_52_12 | CosmosSdk::V0_53_11)
     }
 
     /// The release registers the fibre and valaddr modules (celestia-app
@@ -1007,6 +1007,7 @@ mod tests {
             let expected = match version {
                 1 => IbcVersion::CelestiaV6_3_0,
                 4 | 5 => IbcVersion::UpstreamV8_7_0,
+                12 => IbcVersion::CelestiaV8_8_0,
                 _ => IbcVersion::CelestiaV8_7_2,
             };
             assert_eq!(modules.ibc, expected);
@@ -1075,6 +1076,8 @@ mod tests {
         assert_eq!(sdk_version(1), modern);
         set_app_version(10);
         assert_eq!(sdk_version(9), SdkVersion::Celestia(CosmosSdk::V0_52_12));
+        set_app_version(12);
+        assert_eq!(sdk_version(11), SdkVersion::Celestia(CosmosSdk::V0_53_11));
         set_app_version(previous);
     }
 
@@ -1251,12 +1254,8 @@ mod tests {
         assert_eq!(deps(7), ("v0.52.1", Some(Hl::V1_1_0), GoSquare::V3));
         assert_eq!(deps(8), ("v0.52.6", Some(Hl::V1_1_0), GoSquare::V3));
         assert_eq!(deps(9), ("v0.52.8", Some(Hl::V1_1_0), GoSquare::V4Rc4));
-        for v in 10..=12 {
-            assert_eq!(
-                deps(v),
-                ("v0.52.12", Some(Hl::CelestiaV1_3), GoSquare::V4),
-                "v{v}"
-            );
+        for (v, tag) in [(10, "v0.52.12"), (11, "v0.52.12"), (12, "v0.53.11")] {
+            assert_eq!(deps(v), (tag, Some(Hl::CelestiaV1_3), GoSquare::V4), "v{v}");
         }
     }
 
@@ -1274,6 +1273,7 @@ mod tests {
             (7, "v0.52.8"),
             (9, "v0.52.8"),
             (10, "v0.52.12"),
+            (12, "v0.53.11"),
             (13, "v0.52.12"),
         ] {
             set_app_version(v);

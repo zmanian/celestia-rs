@@ -695,17 +695,12 @@ fn allocate_previous_commit(ctx: &mut Context<'_>, votes: &[VoteInfo]) -> Result
 /// Allocate fees when due and record this block's proposer at every height.
 pub fn begin_block(ctx: &mut Context<'_>) -> Result<()> {
     let sdk = ctx.sdk_version();
-    // Celestia's app upgrade carries fees forward without a previous
-    // commit. An upstream SDK using the same app rules still allocates.
-    let carry = matches!(sdk, sdk::version::SdkVersion::Celestia(_))
-        && sdk::version::is_v12(sdk::version::app_version())
-        && ctx.vote_infos.is_empty();
-    match BlockAllocation::for_height(sdk, ctx.header.height) {
+    match BlockAllocation::for_commit(sdk, ctx.header.height, ctx.vote_infos.len()) {
         BlockAllocation::PreviousProposer => {
             let votes = ctx.vote_infos.clone();
             allocate_previous_commit(ctx, &votes)?;
         }
-        BlockAllocation::Voters if !carry => {
+        BlockAllocation::Voters => {
             let votes = ctx.vote_infos.clone();
             let total = votes
                 .iter()
@@ -713,7 +708,7 @@ pub fn begin_block(ctx: &mut Context<'_>) -> Result<()> {
                 .sum();
             allocate_tokens(ctx, total, &votes)?;
         }
-        BlockAllocation::Deferred | BlockAllocation::Voters => {}
+        BlockAllocation::Deferred => {}
     }
     let proposer = ctx.header.proposer_address.clone();
     store::set_previous_proposer(ctx, &proposer)

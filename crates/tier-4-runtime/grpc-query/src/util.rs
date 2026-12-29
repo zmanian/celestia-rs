@@ -3,7 +3,6 @@
 use celestia_proto::cosmos::base::query::v1beta1::PageResponse;
 use prost::Message;
 use sdk::Context;
-use sdk::error::sdk as errs;
 
 use crate::error::{QResult, QueryError, invalid_arg};
 
@@ -20,54 +19,30 @@ pub fn bech32_decode(input: &str) -> Result<(String, Vec<u8>), String> {
     encoding::bech32::decode_and_convert(input)
 }
 
+// A Go decoding failure is a plain query error. The auth prefix and
+// default length checks return registered SDK errors.
+fn address_error(err: sdk::SdkError) -> QueryError {
+    if err.codespace == "undefined" {
+        QueryError::Plain(err.log)
+    } else {
+        QueryError::Sdk(err)
+    }
+}
+
 /// `address.Bech32Codec.StringToBytes` for `prefix`.
 pub fn codec_to_bytes(s: &str, prefix: &str) -> QResult<Vec<u8>> {
-    if s.trim().is_empty() {
-        return Err(QueryError::Plain(
-            "empty address string is not allowed".into(),
-        ));
-    }
-    let (hrp, bz) = bech32_decode(s).map_err(QueryError::Plain)?;
-    if hrp != prefix {
-        return Err(QueryError::Sdk(errs::logic(format!(
-            "hrp does not match bech32 prefix: expected '{prefix}' got '{hrp}'"
-        ))));
-    }
-    verify_address(&bz)?;
-    Ok(bz)
+    sdk::address::codec_to_bytes(s, prefix).map_err(address_error)
 }
 
 /// `sdk.VerifyAddressFormat`.
 pub fn verify_address(bz: &[u8]) -> QResult<()> {
-    if bz.is_empty() {
-        return Err(QueryError::Sdk(errs::unknown_address(
-            "addresses cannot be empty",
-        )));
-    }
-    if bz.len() > 255 {
-        return Err(QueryError::Sdk(errs::unknown_address(
-            "address max length is 255",
-        )));
-    }
-    Ok(())
+    sdk::address::verify_address_format(bz).map_err(QueryError::Sdk)
 }
 
-/// `sdk.AccAddressFromBech32` / `ValAddressFromBech32` (`GetFromBech32`):
-/// plain errors with the legacy messages.
+/// `sdk.AccAddressFromBech32` and `ValAddressFromBech32` keep their
+/// original plain prefix error.
 pub fn from_bech32_legacy(s: &str, prefix: &str) -> QResult<Vec<u8>> {
-    if s.trim().is_empty() {
-        return Err(QueryError::Plain(
-            "empty address string is not allowed".into(),
-        ));
-    }
-    let (hrp, bz) = bech32_decode(s).map_err(QueryError::Plain)?;
-    if hrp != prefix {
-        return Err(QueryError::Plain(format!(
-            "invalid Bech32 prefix; expected {prefix}, got {hrp}"
-        )));
-    }
-    verify_address(&bz)?;
-    Ok(bz)
+    sdk::address::from_bech32(s, prefix).map_err(address_error)
 }
 
 /// Bech32 string of `bz` (`""` for empty input).
@@ -140,6 +115,35 @@ pub fn page(p: PageResponse) -> Option<PageResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Decoding errors remain plain, while verifier and codec errors
+    /// retain their SDK codes and include the actual address length.
+    #[test]
+    fn address_queries_use_the_sdk_codec() -> Result<(), encoding::bech32::Error> {
+        let other = encoding::bech32::encode("other", &[1; 20])?;
+        assert!(matches!(
+            from_bech32_legacy(&other, "cosmos"),
+            Err(QueryError::Plain(_))
+        ));
+        let Err(QueryError::Sdk(prefix)) = codec_to_bytes(&other, "cosmos") else {
+            panic!("expected an auth codec error");
+        };
+        assert_eq!(prefix.code, 35);
+        let oversized = encoding::bech32::encode("cosmos", &[1; 256])?;
+        for decode in [codec_to_bytes, from_bech32_legacy] {
+            assert!(matches!(decode("", "cosmos"), Err(QueryError::Plain(_))));
+            assert!(matches!(decode("abc", "cosmos"), Err(QueryError::Plain(_))));
+            let Err(QueryError::Sdk(error)) = decode(&oversized, "cosmos") else {
+                panic!("expected an SDK address error");
+            };
+            assert_eq!(error.code, 9);
+            assert_eq!(
+                error.log,
+                "address max length is 255, got 256: unknown address"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn bech32_go_errors() {

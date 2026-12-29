@@ -80,6 +80,8 @@ pub struct Context<'a> {
     pub events: EventManager,
     /// Execution mode.
     pub mode: ExecMode,
+    /// Check state initialized by InitChain, before the first commit.
+    pub initial_block: bool,
     /// Consensus params in effect.
     pub consensus_params: ConsensusParams,
     /// Votes of the last commit (`FinalizeBlock.decided_last_commit`).
@@ -109,6 +111,7 @@ impl<'a> Context<'a> {
             gas: GasMeter::infinite(),
             events: EventManager::default(),
             mode,
+            initial_block: false,
             consensus_params: ConsensusParams::default(),
             vote_infos: Vec::new(),
             misbehavior: Vec::new(),
