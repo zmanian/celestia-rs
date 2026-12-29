@@ -7,13 +7,12 @@
 //! through the interface registry.
 
 use celestia_proto::wire_table::{FieldInfo, MessageInfo, ty};
+use cosmos_sdk_signing::body::UnknownFields;
 
 use crate::go_types::go_type_name;
 use crate::gogo::{self, GoError, GoResult};
 use crate::protowire::{self, WireType};
 use crate::registry;
-
-const BIT11_NON_CRITICAL: i64 = 1 << 10;
 
 /// The outcome of [`reject_unknown_fields`].
 pub(crate) struct Rejection {
@@ -33,18 +32,17 @@ pub(crate) fn reject_unknown_fields(
     msg: &'static MessageInfo,
     allow_unknown_non_criticals: bool,
 ) -> Rejection {
-    let mut has = false;
+    let mut unknown = UnknownFields::new(allow_unknown_non_criticals);
     let mut limited = false;
     let result = walk(
         bz,
         msg,
-        allow_unknown_non_criticals,
         protowire::DEFAULT_RECURSION_LIMIT,
-        &mut has,
+        &mut unknown,
         &mut limited,
     );
     Rejection {
-        has_unknown_non_criticals: has,
+        has_unknown_non_criticals: unknown.seen(),
         recursion_limit: limited && result.is_err(),
         result,
     }
@@ -114,9 +112,8 @@ fn is_scalar(f: &FieldInfo) -> bool {
 fn walk(
     mut bz: &[u8],
     msg: &'static MessageInfo,
-    allow: bool,
     recursion_limit: i32,
-    has: &mut bool,
+    unknown: &mut UnknownFields,
     limited: &mut bool,
 ) -> GoResult<()> {
     if bz.is_empty() {
@@ -146,20 +143,12 @@ fn walk(
                     )));
                 }
             }
-        } else {
-            {
-                let critical = tag_num & BIT11_NON_CRITICAL == 0;
-                if !critical {
-                    *has = true;
-                }
-                if critical || !allow {
-                    return Err(GoError::new(format!(
-                        "errUnknownField {:?}: {{TagNum: {tag_num}, WireType:{:?}}}",
-                        go_type_name(msg.name),
-                        wire_type_string(wire_type)
-                    )));
-                }
-            }
+        } else if !unknown.observe(tag_num) {
+            return Err(GoError::new(format!(
+                "errUnknownField {:?}: {{TagNum: {tag_num}, WireType:{:?}}}",
+                go_type_name(msg.name),
+                wire_type_string(wire_type)
+            )));
         }
         bz = &bz[m as usize..];
         let n = protowire::consume_field_value(tag_num, wire_type, bz);
@@ -183,14 +172,7 @@ fn walk(
 
         let nested: &'static MessageInfo = if f.type_name == "google.protobuf.Any" {
             let any_info = gogo::info("google.protobuf.Any")?;
-            walk(
-                field_bytes,
-                any_info,
-                allow,
-                recursion_limit - 1,
-                has,
-                limited,
-            )?;
+            walk(field_bytes, any_info, recursion_limit - 1, unknown, limited)?;
             let any = gogo::unmarshal("google.protobuf.Any", field_bytes)?;
             let type_url = any.bytes(1);
             let resolved = registry::resolve(type_url).ok_or_else(|| {
@@ -200,19 +182,40 @@ fn walk(
                 ))
             })?;
             let value = any.bytes(2).to_vec();
-            walk(&value, resolved, allow, recursion_limit - 1, has, limited)?;
+            walk(&value, resolved, recursion_limit - 1, unknown, limited)?;
             continue;
         } else {
             gogo::info(f.type_name)?
         };
-        walk(
-            field_bytes,
-            nested,
-            allow,
-            recursion_limit - 1,
-            has,
-            limited,
-        )?;
+        walk(field_bytes, nested, recursion_limit - 1, unknown, limited)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Go returns the noncritical flag even when this field or a later one fails.
+    #[test]
+    fn noncritical_flag_survives_a_later_field_failure() {
+        let body = gogo::info("cosmos.tx.v1beta1.TxBody").unwrap();
+        let extra = b"\xe2\x44\x01X";
+        let rejected = reject_unknown_fields(extra, body, false);
+        assert!(rejected.has_unknown_non_criticals);
+        assert!(rejected.result.is_err());
+
+        let permitted = reject_unknown_fields(extra, body, true);
+        assert!(permitted.has_unknown_non_criticals);
+        assert!(permitted.result.is_ok());
+        let later = reject_unknown_fields(b"\xe2\x44\x01X\x30\x01", body, true);
+        assert!(later.has_unknown_non_criticals);
+        assert!(later.result.is_err());
+
+        // The outer messages field contains an Any with an unknown
+        // noncritical tag. The flag propagates through the failed lookup.
+        let nested = reject_unknown_fields(b"\x0a\x04\xe2\x44\x01X", body, true);
+        assert!(nested.has_unknown_non_criticals);
+        assert!(nested.result.is_err());
+    }
 }
