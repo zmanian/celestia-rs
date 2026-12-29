@@ -70,25 +70,32 @@ pub fn initialize_validator(ctx: &mut Context<'_>, val: &[u8]) -> Result<()> {
 pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Result<u64> {
     let val = v.operator()?;
     let rewards = store::get_current(ctx, &val)?;
-    let current = if v.tokens.is_zero() {
-        let mut pool = store::get_fee_pool(ctx)?;
-        let mut outstanding = store::get_outstanding(ctx, &val)?;
-        pool = pool.add(&rewards.rewards)?;
-        outstanding = outstanding.sub(&rewards.rewards)?;
-        store::set_fee_pool(ctx, &pool)?;
-        store::set_outstanding(ctx, &val, &outstanding)?;
-        DecCoins::new()
-    } else {
-        rewards
-            .rewards
-            .quo_dec_truncate(&LegacyDec::from_int(&v.tokens))?
+    let current = match m(rewards::period_increase(&v.tokens, &rewards.rewards.0))? {
+        rewards::PeriodIncrease::PerToken(increase) => increase,
+        rewards::PeriodIncrease::CommunityPool(transfer) => {
+            let pool = store::get_fee_pool(ctx)?;
+            let outstanding = store::get_outstanding(ctx, &val)?;
+            let balances = m(transfer.balances(&pool.0, &outstanding.0))?
+                .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
+            for balance in balances {
+                match balance {
+                    rewards::RewardBalance::CommunityPool(coins) => {
+                        store::set_fee_pool(ctx, &DecCoins(coins))?;
+                    }
+                    rewards::RewardBalance::Outstanding(coins) => {
+                        store::set_outstanding(ctx, &val, &DecCoins(coins))?;
+                    }
+                }
+            }
+            Vec::new()
+        }
     };
     let period = rewards::Period::new(ctx.sdk_version(), rewards.period);
     let historical = store::historical_for_keeper(ctx, &val, period.previous())?;
     // The release callback must run at the SDK's original point because
     // it reads the reference count again and may delete the old key.
     let ratio = period
-        .close(&historical.cumulative_reward_ratio.0, &current.0, |old| {
+        .close(&historical.cumulative_reward_ratio.0, &current, |old| {
             decrement_reference_count(ctx, &val, old)
         })
         .map_err(|error| match error {

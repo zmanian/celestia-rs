@@ -12,8 +12,9 @@
 
 use celestia_proto::capability::v1::Capability;
 use celestia_proto::cosmos::bank::v1beta1::{DenomUnit, Metadata};
-use celestia_proto::cosmos::base::v1beta1::{Coin, IntProto};
+use celestia_proto::cosmos::base::v1beta1::Coin;
 use celestia_proto::ibc::applications::transfer::v1::{DenomTrace, GenesisState, Params};
+use cosmos_sdk_coins::escrow::{self, InvalidAmount};
 use prost::Message;
 use sdk::{Context, Result};
 use x_capability::ScopedKeeper;
@@ -134,50 +135,27 @@ pub fn get_all_denom_traces(ctx: &mut Context<'_>) -> Result<Vec<DenomTrace>> {
     Ok(out)
 }
 
-/// Parses a non-negative `math.Int` decimal string into its canonical
-/// form; `None` for negative values.
-fn canonical_amount(s: &str) -> Result<Option<String>> {
-    let (neg, digits) = match s.strip_prefix('-') {
-        Some(d) => (true, d),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(sdk::error::sdk::invalid_coins(format!(
-            "invalid amount {s}"
-        )));
-    }
-    let trimmed = digits.trim_start_matches('0');
-    let canon = if trimmed.is_empty() { "0" } else { trimmed };
-    if neg && canon != "0" {
-        return Ok(None);
-    }
-    Ok(Some(canon.to_owned()))
-}
-
 /// `SetTotalEscrowForDenom`: zero amounts delete the entry.
 pub fn set_total_escrow_for_denom(ctx: &mut Context<'_>, coin: &Coin) -> Result<()> {
-    let amount = canonical_amount(&coin.amount)?.ok_or_else(|| {
-        sdk::error::sdk::invalid_coins(format!("amount cannot be negative: {}", coin.amount))
+    let value = escrow::record(&coin.amount).map_err(|error| {
+        let message = match error {
+            InvalidAmount::Malformed => format!("invalid amount {}", coin.amount),
+            InvalidAmount::Negative => format!("amount cannot be negative: {}", coin.amount),
+        };
+        sdk::error::sdk::invalid_coins(message)
     })?;
     let key = total_escrow_for_denom_key(&coin.denom);
-    if amount == "0" {
-        return ctx.delete(STORE_KEY, &key);
+    match value {
+        Some(bytes) => ctx.set(STORE_KEY, key, bytes),
+        None => ctx.delete(STORE_KEY, &key),
     }
-    ctx.set(STORE_KEY, key, IntProto { int: amount }.encode_to_vec())
 }
 
 /// `GetTotalEscrowForDenom` (zero when unset).
 pub fn get_total_escrow_for_denom(ctx: &mut Context<'_>, denom: &str) -> Result<Coin> {
-    let bz = ctx
-        .get(STORE_KEY, &total_escrow_for_denom_key(denom))?
-        .unwrap_or_default();
-    let amount = if bz.is_empty() {
-        "0".to_owned()
-    } else {
-        IntProto::decode(bz.as_slice())
-            .map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?
-            .int
-    };
+    let bz = ctx.get(STORE_KEY, &total_escrow_for_denom_key(denom))?;
+    let amount =
+        escrow::total(bz.as_deref()).map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?;
     Ok(Coin {
         denom: denom.to_owned(),
         amount,
@@ -191,9 +169,8 @@ pub fn get_all_total_escrowed(ctx: &mut Context<'_>) -> Result<Vec<Coin>> {
     let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
         let denom = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
-        let amount = IntProto::decode(v.as_slice())
-            .map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?
-            .int;
+        let amount =
+            escrow::decode_entry(&v).map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?;
         out.push(Coin { denom, amount });
     }
     Ok(out)
