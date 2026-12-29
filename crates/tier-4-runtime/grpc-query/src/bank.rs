@@ -206,9 +206,12 @@ fn total_supply(
 
 fn supply_of(ctx: &mut Context<'_>, req: QuerySupplyOfRequest) -> QResult<QuerySupplyOfResponse> {
     validate_denom(&req.denom)?;
-    let amount = ctx
-        .get(STORE, &[SUPPLY, req.denom.as_bytes()].concat())?
-        .map_or_else(|| Ok(Amount::zero()), |b| parse_amount(&b))?;
+    let amount = cosmos_sdk_coins::bank::supply_of(
+        ctx.sdk_version(),
+        req.denom.as_bytes(),
+        |_, key| ctx.get(STORE, key)?.map(|b| parse_amount(&b)).transpose(),
+        |error| QueryError::Plain(error.to_string()),
+    )?;
     Ok(QuerySupplyOfResponse {
         amount: Some(coin(&req.denom, &amount)),
     })
@@ -389,5 +392,33 @@ mod gas_tests {
         };
         assert!(send_enabled(&mut ctx, req).unwrap().send_enabled.is_empty());
         assert_eq!(ctx.gas.consumed_to_limit(), 1_000);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The Celestia SDK has no bank offset. A key in that namespace cannot
+    // change its supply, even if the bytes would fail amount decoding.
+    #[test]
+    fn supply_query_ignores_unrelated_bank_keys() {
+        let mut stores = sdk::MultiStore::new();
+        stores.mount(STORE, sdk::Kind::Iavl).unwrap();
+        let mut ctx = Context::new(&mut stores, sdk::Header::default(), sdk::ExecMode::Finalize);
+        let request = || QuerySupplyOfRequest {
+            denom: "utia".to_owned(),
+        };
+        ctx.set(STORE, b"\x58utia".to_vec(), b"unrelated".to_vec())
+            .unwrap();
+        let missing = supply_of(&mut ctx, request()).unwrap().amount.unwrap();
+        assert_eq!(missing.denom, "utia");
+        assert_eq!(missing.amount, "0");
+        ctx.set(STORE, b"\x00utia".to_vec(), b"75".to_vec())
+            .unwrap();
+        let present = supply_of(&mut ctx, request()).unwrap().amount.unwrap();
+        assert_eq!(present.amount, "75");
+        ctx.set(STORE, b"\x00utia".to_vec(), vec![0xff]).unwrap();
+        assert!(supply_of(&mut ctx, request()).is_err());
     }
 }
