@@ -657,6 +657,7 @@ fn carried_fees_follow_the_celestia_upgrade_without_votes() {
     sdk::version::set_app_version(previous);
 }
 
+// Fees depend on voting power even when the validator missed this vote.
 #[test]
 fn absent_vote_still_receives_its_reward() {
     x_staking::set_hooks(Arc::new(crate::Hooks));
@@ -687,4 +688,58 @@ fn absent_vote_still_receives_its_reward() {
         );
     }
     sdk::version::set_app_version(previous);
+}
+
+// An invalid commission stops before any write. Removing one validator preserves its neighbors.
+#[test]
+fn removal_keeps_other_validators_and_pays_fractional_dust_before_cleanup() {
+    use sdk::dec_coins::{DecCoin, DecCoins};
+    use x_staking::StakingHooks as _;
+
+    let mut m = MultiStore::new();
+    m.mount(crate::STORE_KEY, Kind::Iavl).unwrap();
+    let ctx = &mut Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [1_u8; 20];
+    let other = [2_u8; 20];
+    let coins = |value| {
+        DecCoins(vec![DecCoin::new(
+            "utia",
+            LegacyDec::from_str_go(value).unwrap(),
+        )])
+    };
+    let records = |val: &[u8]| {
+        [
+            store::historical_key(val, 1),
+            store::historical_key(val, 2),
+            store::slash_event_key(val, 3, 1),
+            store::slash_event_key(val, 4, 2),
+            store::current_key(val),
+        ]
+    };
+    for key in records(&op).into_iter().chain(records(&other)) {
+        ctx.set(crate::STORE_KEY, key, [1]).unwrap();
+    }
+    store::set_fee_pool(ctx, &coins("1.25")).unwrap();
+    store::set_outstanding(ctx, &op, &coins("3.75")).unwrap();
+    store::set_commission(ctx, &op, &coins("4")).unwrap();
+    let error = crate::Hooks
+        .after_validator_removed(ctx, &[], &op)
+        .unwrap_err();
+    assert!(error.to_string().contains("negative coin amount"));
+    assert_eq!(store::get_fee_pool(ctx).unwrap(), coins("1.25"));
+    assert_eq!(store::get_outstanding(ctx, &op).unwrap(), coins("3.75"));
+
+    // No bank store is mounted. Fractional commission cannot trigger a send.
+    store::set_commission(ctx, &op, &coins("0.25")).unwrap();
+    crate::Hooks.after_validator_removed(ctx, &[], &op).unwrap();
+    assert_eq!(store::get_fee_pool(ctx).unwrap(), coins("5"));
+    for key in records(&op)
+        .into_iter()
+        .chain([store::commission_key(&op), store::outstanding_key(&op)])
+    {
+        assert!(ctx.get(crate::STORE_KEY, &key).unwrap().is_none());
+    }
+    for key in records(&other) {
+        assert_eq!(ctx.get(crate::STORE_KEY, &key).unwrap(), Some(vec![1]));
+    }
 }
