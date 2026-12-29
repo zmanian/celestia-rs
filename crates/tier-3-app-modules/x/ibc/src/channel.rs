@@ -12,6 +12,7 @@ use sdk::{Context, Result};
 
 use crate::errors::{channel as cherr, client as clerr, connection as conerr, port as porterr};
 use crate::host;
+use cosmos_sdk_ibc::events::{self, Operation, Value};
 
 /// Sub-module name.
 pub const SUB_MODULE_NAME: &str = "channel";
@@ -493,16 +494,10 @@ pub fn state_name(s: i32) -> std::borrow::Cow<'static, str> {
 pub(crate) type Event = celestia_proto::celestia_core_proto::abci::Event;
 
 pub(crate) fn with_message(e: Event) -> [Event; 2] {
-    [e, sdk::event::event("message", [("module", "ibc_channel")])]
-}
-
-fn hex_lower(b: &[u8]) -> String {
-    use std::fmt::Write as _;
-    b.iter()
-        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
-            let _ = write!(s, "{x:02x}");
-            s
-        })
+    [
+        e,
+        sdk::event::event("message", [("module", events::MODULE)]),
+    ]
 }
 
 pub(crate) fn hop(ch: &Channel) -> String {
@@ -533,56 +528,42 @@ fn channel_event(
     with_message(sdk::event::event(ty, attrs))
 }
 
-fn packet_attrs(p: &Packet, data: bool) -> Vec<(&'static str, String)> {
-    let mut attrs = Vec::new();
-    if data {
-        attrs.push(("packet_data", gostr::from_go_bytes(&p.data).into_owned()));
-        attrs.push(("packet_data_hex", hex_lower(&p.data)));
-    }
-    attrs.extend([
-        (
-            "packet_timeout_height",
-            crate::height::to_string(&p.timeout_height.unwrap_or_default()),
-        ),
-        ("packet_timeout_timestamp", p.timeout_timestamp.to_string()),
-        ("packet_sequence", p.sequence.to_string()),
-        ("packet_src_port", p.source_port.clone()),
-        ("packet_src_channel", p.source_channel.clone()),
-        ("packet_dst_port", p.destination_port.clone()),
-        ("packet_dst_channel", p.destination_channel.clone()),
-    ]);
-    attrs
-}
-
-fn emit_packet_event(
-    ctx: &mut Context<'_>,
-    ty: &str,
+/// Build both keeper events before the application decides whether to
+/// publish, cache or discard them. Go strings retain arbitrary data bytes.
+#[must_use]
+pub fn packet_event_for(
+    ibc: host::IbcGo,
+    operation: Operation<'_>,
     p: &Packet,
     ch: &Channel,
-    ack: Option<&[u8]>,
-) {
-    let data = matches!(ty, "send_packet" | "recv_packet" | "write_acknowledgement");
-    let mut attrs = packet_attrs(p, data);
-    if let Some(a) = ack {
-        attrs.push(("packet_ack", gostr::from_go_bytes(a).into_owned()));
-        attrs.push(("packet_ack_hex", hex_lower(a)));
-    }
-    if ty == "timeout_packet" {
-        attrs.push(("connection_id", hop(ch)));
-        attrs.push((
-            "packet_channel_ordering",
-            order_name(ch.ordering).into_owned(),
-        ));
-    } else {
-        attrs.push((
-            "packet_channel_ordering",
-            order_name(ch.ordering).into_owned(),
-        ));
-        attrs.push(("packet_connection", hop(ch)));
-        attrs.push(("connection_id", hop(ch)));
-    }
+) -> [Event; 2] {
+    let ordering = order_name(ch.ordering);
+    let packet = events::Packet {
+        sequence: p.sequence,
+        source_port: &p.source_port,
+        source_channel: &p.source_channel,
+        destination_port: &p.destination_port,
+        destination_channel: &p.destination_channel,
+        data: &p.data,
+        timeout_height: ibc_types::height::parts(&p.timeout_height.unwrap_or_default()),
+        timeout_timestamp: p.timeout_timestamp,
+        ordering: &ordering,
+        connection: ch.connection_hops.first().map_or("", String::as_str),
+    };
+    let attrs = ibc.packet_attributes(operation, &packet);
+    let attrs = attrs.into_iter().map(|(key, value)| {
+        let value = match value {
+            Value::Raw(bytes) => gostr::from_go_bytes(bytes).into_owned(),
+            Value::Text(text) => text.into_owned(),
+        };
+        (key, value)
+    });
+    with_message(sdk::event::event(operation.name(), attrs))
+}
+
+fn emit_packet_event(ctx: &mut Context<'_>, operation: Operation<'_>, p: &Packet, ch: &Channel) {
     ctx.events
-        .emit_all(with_message(sdk::event::event(ty, attrs)));
+        .emit_all(packet_event_for(host::DEFAULT_HOST, operation, p, ch));
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,7 +1115,7 @@ pub fn send_packet(
     let commitment = commit_packet(&packet);
     set_next_sequence_send(ctx, port, chan, seq.wrapping_add(1))?;
     set_packet_commitment(ctx, port, chan, seq, &commitment)?;
-    emit_packet_event(ctx, "send_packet", &packet, &ch, None);
+    emit_packet_event(ctx, Operation::Send, &packet, &ch);
     Ok(seq)
 }
 
@@ -1276,7 +1257,7 @@ pub fn mark_received(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<
 /// The v8 keeper emits the receive event even for a no-op.
 fn apply_replay_protection(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
     let outcome = mark_received(ctx, p, ch)?;
-    emit_packet_event(ctx, "recv_packet", p, ch, None);
+    emit_packet_event(ctx, Operation::Receive, p, ch);
     Ok(outcome)
 }
 
@@ -1323,7 +1304,7 @@ pub fn write_acknowledgement(
         p.sequence,
         &commit_acknowledgement(ack),
     )?;
-    emit_packet_event(ctx, "write_acknowledgement", p, &ch, Some(ack));
+    emit_packet_event(ctx, Operation::WriteAcknowledgement(ack), p, &ch);
     Ok(())
 }
 
@@ -1476,7 +1457,7 @@ pub fn acknowledge_packet(
     connection_open(&conn)?;
     let commitment = get_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
     if commitment.is_empty() {
-        emit_packet_event(ctx, "acknowledge_packet", p, &ch, None);
+        emit_packet_event(ctx, Operation::Acknowledge, p, &ch);
         return Ok(Outcome::NoOp);
     }
     let packet_commitment = commit_packet(p);
@@ -1523,7 +1504,7 @@ pub fn acknowledge_packet(
         set_next_sequence_ack(ctx, &p.source_port, &p.source_channel, next.wrapping_add(1))?;
     }
     delete_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
-    emit_packet_event(ctx, "acknowledge_packet", p, &ch, None);
+    emit_packet_event(ctx, Operation::Acknowledge, p, &ch);
     crate::upgrade::flush_on_ack(ctx, &p.source_port, &p.source_channel, ch)?;
     Ok(Outcome::Done)
 }
@@ -1567,7 +1548,7 @@ pub fn timeout_packet(
     }
     let commitment = get_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
     if commitment.is_empty() {
-        emit_packet_event(ctx, "timeout_packet", p, &ch, None);
+        emit_packet_event(ctx, Operation::Timeout, p, &ch);
         return Ok(Outcome::NoOp);
     }
     let packet_commitment = commit_packet(p);
@@ -1688,7 +1669,7 @@ pub fn timeout_executed(ctx: &mut Context<'_>, cap: &Capability, p: &Packet) -> 
             ],
         )));
     }
-    emit_packet_event(ctx, "timeout_packet", p, &ch, None);
+    emit_packet_event(ctx, Operation::Timeout, p, &ch);
     Ok(())
 }
 
@@ -1735,7 +1716,7 @@ pub fn timeout_on_close(
     let conn = get_connection(ctx, &hop(&ch))?;
     let commitment = get_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
     if commitment.is_empty() {
-        emit_packet_event(ctx, "timeout_packet", p, &ch, None);
+        emit_packet_event(ctx, Operation::Timeout, p, &ch);
         return Ok(Outcome::NoOp);
     }
     let packet_commitment = commit_packet(p);
@@ -1842,9 +1823,17 @@ mod tests {
             data: data.clone(),
             ..Default::default()
         };
-        let attrs = packet_attrs(&p, true);
-        assert_eq!(attrs[0].0, "packet_data");
-        assert_eq!(gostr::to_go_bytes(&attrs[0].1).as_ref(), data.as_slice());
+        let [event, _] = packet_event_for(
+            host::DEFAULT_HOST,
+            Operation::Receive,
+            &p,
+            &Channel::default(),
+        );
+        assert_eq!(event.attributes[0].key, "packet_data");
+        assert_eq!(
+            gostr::to_go_bytes(&event.attributes[0].value).as_ref(),
+            data.as_slice()
+        );
     }
 
     #[test]
