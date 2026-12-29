@@ -14,8 +14,6 @@ pub use cosmos_sdk_types::time::{
     validate_timestamp,
 };
 
-const NANOS_PER_SEC: i128 = 1_000_000_000;
-
 /// Nanoseconds since the Unix epoch.
 #[must_use]
 pub fn to_nanos(ts: &Timestamp) -> i128 {
@@ -26,12 +24,13 @@ pub fn to_nanos(ts: &Timestamp) -> i128 {
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "callers pass nanos built from i64 seconds, so seconds fit i64; nanos is below 1e9"
+    reason = "keep the existing signed Unix seconds conversion after normalization"
 )]
 pub fn from_nanos(n: i128) -> Timestamp {
+    let (seconds, nanos) = utc::split_unix_nanos(n);
     Timestamp {
-        seconds: n.div_euclid(NANOS_PER_SEC) as i64,
-        nanos: n.rem_euclid(NANOS_PER_SEC) as i32,
+        seconds: seconds as i64,
+        nanos,
     }
 }
 
@@ -57,12 +56,8 @@ pub fn add(ts: &Timestamp, d_nanos: i128) -> Timestamp {
 
 /// Go `a.Sub(b)` in nanoseconds: saturates to the `time.Duration` range.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the value is clamped to the i64 range before the cast"
-)]
 pub fn sub(a: &Timestamp, b: &Timestamp) -> i64 {
-    (to_nanos(a) - to_nanos(b)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    utc::saturating_sub((a.seconds, a.nanos), (b.seconds, b.nanos))
 }
 
 /// Go `t.IsZero()` (`0001-01-01T00:00:00Z`).
@@ -201,7 +196,10 @@ mod tests {
             }
         );
         assert_eq!(sub(&b, &a), 200_000_000);
-        assert_eq!(add(&a, -11 * NANOS_PER_SEC).seconds, -1);
+        let before = add(&a, -11_000_000_000);
+        assert_eq!(before.seconds, -1);
+        assert_eq!(before.nanos, 900_000_000);
+        assert_eq!(sub(&a, &before), 11_000_000_000);
         assert_eq!(
             sub(
                 &go_zero(),
