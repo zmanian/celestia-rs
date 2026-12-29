@@ -279,6 +279,23 @@ fn slash_burns_and_changes_exchange_rate() {
     assert_eq!(v.status, BondStatus::Unbonding);
     assert_eq!(v.unbonding_time.seconds, 1_001_050);
     assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from_u64(2_970_000));
+
+    // The charge still uses the power at the infraction. A sub-token
+    // amount leaves the pool alone, then a full slash is capped at the
+    // remaining stake and comes from the not-bonded pool.
+    let tiny = LegacyDec::from_str_go("0.0000001").unwrap();
+    let burned = crate::slash(&mut ctx, &cons, 5, 3, &tiny).unwrap();
+    assert!(burned.is_zero());
+    assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from_u64(2_970_000));
+
+    let burned = crate::slash(&mut ctx, &cons, 5, 3, &LegacyDec::one()).unwrap();
+    assert_eq!(burned, Int::from_u64(2_970_000));
+    let supply = x_bank::get_supply(&mut ctx, "utia").unwrap();
+    assert_eq!(supply.amount, Int::from_u64(7_000_000));
+    assert!(pool(&mut ctx, NOT_BONDED_POOL).is_zero());
+    assert!(pool(&mut ctx, BONDED_POOL).is_zero());
+    let v = store::validator(&mut ctx, &acc(1)).unwrap();
+    assert!(v.tokens.is_zero());
 }
 
 #[test]

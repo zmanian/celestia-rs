@@ -35,20 +35,20 @@ pub fn not_bonded_tokens_to_bonded(ctx: &mut Context<'_>, tokens: &Int) -> Resul
 
 /// `burnBondedTokens`.
 pub fn burn_bonded_tokens(ctx: &mut Context<'_>, amt: &Int) -> Result<()> {
-    if !amt.is_positive() {
-        return Ok(());
-    }
-    let coins = bond_coins(ctx, amt)?;
-    x_bank::burn_coins(ctx, BONDED_POOL, &coins)
+    burn_tokens(ctx, BONDED_POOL, amt)
 }
 
 /// `burnNotBondedTokens`.
 pub fn burn_not_bonded_tokens(ctx: &mut Context<'_>, amt: &Int) -> Result<()> {
+    burn_tokens(ctx, NOT_BONDED_POOL, amt)
+}
+
+pub(super) fn burn_tokens(ctx: &mut Context<'_>, pool: &str, amt: &Int) -> Result<()> {
     if !amt.is_positive() {
         return Ok(());
     }
     let coins = bond_coins(ctx, amt)?;
-    x_bank::burn_coins(ctx, NOT_BONDED_POOL, &coins)
+    x_bank::burn_coins(ctx, pool, &coins)
 }
 
 /// `TotalBondedTokens`.
