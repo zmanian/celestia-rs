@@ -46,22 +46,18 @@ pub fn client_identifier_validator_for(ibc: IbcGo, id: &str) -> Result<(), SdkEr
     validate_identifier(ibc, Identifier::Client, id)
 }
 
-/// ibc-go v8 `IsClientIDFormat` (`modules/core/02-client/types/keys.go`):
-/// `^\w+([\w-]+\w)?-[0-9]{1,20}$`. Go's `\w` is `[0-9A-Za-z_]`. The
-/// client type holds word characters and hyphens, and it starts and ends
-/// with a word character. ibc-go v6, which app versions 1 to 3 use, has
-/// another format.
-#[must_use]
-pub fn is_client_id_format(id: &str) -> bool {
-    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
-    id.rsplit_once('-').is_some_and(|(head, n)| {
-        let head = head.as_bytes();
-        !n.is_empty()
-            && n.len() <= 20
-            && n.bytes().all(|b| b.is_ascii_digit())
-            && head.first().is_some_and(word)
-            && head.last().is_some_and(word)
-            && head.iter().all(|b| word(b) || *b == b'-')
+/// Format-only validation for modern clients. The legacy governance
+/// driver for releases 1 through 3 has a distinct ibc-go v6 grammar.
+pub use cosmos_sdk_ibc::client::is_identifier_format as is_client_id_format;
+
+/// ParseClientIdentifier in ibc-go v8 and v10. Sequence overflow wraps a
+/// Go conversion error, while malformed input has a registered host code.
+pub fn parse_client_identifier(id: &str) -> Result<(&str, u64), SdkError> {
+    use cosmos_sdk_ibc::client::{IdentifierError, parse_identifier};
+
+    parse_identifier(id).map_err(|error| match error {
+        IdentifierError::Format(_) => SdkError::new("host", 2, error.to_string()),
+        IdentifierError::Sequence(_) => crate::errors::unregistered(error.to_string()),
     })
 }
 

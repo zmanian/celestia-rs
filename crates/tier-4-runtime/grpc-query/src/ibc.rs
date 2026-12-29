@@ -413,34 +413,7 @@ fn upgraded_consensus_state(
 
 /// ibc-go v8.7.2 `ParseClientIdentifier`: the client type.
 fn parse_client_type(id: &str) -> Result<String, SdkError> {
-    if id == x_ibc::client::LOCALHOST_CLIENT_ID {
-        return Ok(x_ibc::client::LOCALHOST.to_owned());
-    }
-    if !host::is_client_id_format(id) {
-        return Err(host::err_invalid_id(&format!(
-            "invalid client identifier {id} is not in format: `{{client-type}}-{{N}}`"
-        )));
-    }
-    // The format gives a client type that is not blank, then `-` and 1 to
-    // 20 digits.
-    let (ty, seq) = id.rsplit_once('-').unwrap_or_default();
-    if ty.trim().is_empty() {
-        return Err(host::err_invalid_id(
-            "client identifier must be in format: `{client-type}-{N}` and client type cannot be blank",
-        ));
-    }
-    if seq.parse::<u64>().is_err() {
-        // `errorsmod.Wrap` of a `strconv.NumError` (unregistered:
-        // undefined/1). 20 digits can be past the range of `uint64`.
-        return Err(SdkError::new(
-            "undefined",
-            1,
-            format!(
-                "failed to parse client identifier sequence: strconv.ParseUint: parsing \"{seq}\": value out of range"
-            ),
-        ));
-    }
-    Ok(ty.to_owned())
+    host::parse_client_identifier(id).map(|(kind, _)| kind.to_owned())
 }
 
 fn verify_membership(
