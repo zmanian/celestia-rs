@@ -879,3 +879,48 @@ fn redelegation_slash_charges_the_correct_pools() {
         assert_eq!(d.shares, LegacyDec::new(6));
     }
 }
+
+// A fully slashed entry still completes. Only indexed keepers delete
+// the ID key, even if the counter wrapped to the default integer zero.
+#[test]
+fn completion_obeys_the_executing_keepers_index_layout() {
+    use crate::{STORE_KEY, delegation, keys};
+    for legacy in [true, false] {
+        let mut m = ms();
+        m.mount("params", Kind::Iavl).unwrap();
+        let mut ctx = Context::new(&mut m, header(40, 500), ExecMode::Finalize);
+        setup(&mut ctx);
+        ctx.set(
+            "params",
+            b"staking/BondDenom".to_vec(),
+            br#""utia""#.to_vec(),
+        )
+        .unwrap();
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(3));
+        let del = acc(1);
+        let val = acc(2);
+        let now = ctx.header.time;
+        let key = keys::unbonding_index(0);
+        ctx.set(
+            STORE_KEY,
+            keys::UNBONDING_ID.to_vec(),
+            u64::MAX.to_be_bytes().to_vec(),
+        )
+        .unwrap();
+        let mut entry =
+            delegation::set_ubd_entry(&mut ctx, &del, &val, 1, now, &Int::from(9u64)).unwrap();
+        entry.entries[0].balance = Int::zero();
+        store::set_ubd(&mut ctx, &entry).unwrap();
+        if legacy {
+            ctx.set(STORE_KEY, key.clone(), vec![42]).unwrap();
+        }
+        assert!(ctx.get(STORE_KEY, &key).unwrap().is_some());
+        let paid = delegation::complete_unbonding(&mut ctx, &del, &val).unwrap();
+        assert!(paid.is_empty());
+        assert!(store::get_ubd(&mut ctx, &del, &val).unwrap().is_none());
+        assert_eq!(
+            ctx.get(STORE_KEY, &key).unwrap(),
+            legacy.then_some(vec![42])
+        );
+    }
+}
