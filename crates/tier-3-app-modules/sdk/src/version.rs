@@ -121,6 +121,8 @@ pub struct Release {
     pub cosmos_sdk: CosmosSdk,
     /// Effective ibc-go module, including any Go replacement.
     pub ibc_go: IbcVersion,
+    /// Go module that provides the evidence keeper.
+    pub evidence: EvidenceVersion,
     /// The hyperlane-cosmos the release builds on (`None` before v4).
     pub hyperlane: Option<HyperlaneCosmos>,
     /// The go-square whose square layout the release constructs.
@@ -135,7 +137,7 @@ pub struct Release {
 // Preserve the Celestia-only enum under its existing name. Other modules
 // can select SDK behavior independently of the chain's app version.
 pub use cosmos_sdk_version::{
-    CelestiaSdk as CosmosSdk, IbcVersion, ModuleVersions, SdkVersion, StoreLayout,
+    CelestiaSdk as CosmosSdk, EvidenceVersion, IbcVersion, ModuleVersions, SdkVersion, StoreLayout,
 };
 
 /// The SDK executing this call. Only the explicit legacy driver may opt
@@ -319,13 +321,19 @@ const V10_STORES: &[&str] = &[
 const V046_MEMORY_STORES: &[&str] = &["mem_capability"];
 
 /// Exact module revisions for each release's execution driver.
-type Deps = (CosmosSdk, IbcVersion, Option<HyperlaneCosmos>, GoSquare);
+type Deps = (
+    CosmosSdk,
+    IbcVersion,
+    EvidenceVersion,
+    Option<HyperlaneCosmos>,
+    GoSquare,
+);
 
 const fn entry(
     app_version: u64,
     stores: &'static [&'static str],
     upgrade_handlers: &'static [&'static str],
-    (cosmos_sdk, ibc_go, hyperlane, go_square): Deps,
+    (cosmos_sdk, ibc_go, evidence, hyperlane, go_square): Deps,
 ) -> Release {
     let sdk = SdkVersion::Celestia(cosmos_sdk);
     let sdk_line = match sdk.store_layout() {
@@ -345,6 +353,7 @@ const fn entry(
         upgrade_handlers,
         cosmos_sdk,
         ibc_go,
+        evidence,
         hyperlane,
         go_square,
         // App version 1 executes as itself (the cosmos-sdk v0.46 driver)
@@ -364,6 +373,7 @@ const fn entry(
 /// v9.0.8, then v10, v11 and v12.
 const RELEASES: [Release; 12] = {
     use CosmosSdk as Sdk;
+    use EvidenceVersion as Ev;
     use GoSquare as Sq;
     use HyperlaneCosmos as Hl;
     use IbcVersion as Ibc;
@@ -372,19 +382,37 @@ const RELEASES: [Release; 12] = {
             1,
             V1_STORES,
             &[],
-            (Sdk::V0_46, Ibc::CelestiaV6_3_0, None, Sq::V1),
+            (
+                Sdk::V0_46,
+                Ibc::CelestiaV6_3_0,
+                Ev::EmbeddedV0_46,
+                None,
+                Sq::V1,
+            ),
         ),
         entry(
             2,
             V2_STORES,
             &[],
-            (Sdk::V0_46, Ibc::CelestiaV6_3_0, None, Sq::V1),
+            (
+                Sdk::V0_46,
+                Ibc::CelestiaV6_3_0,
+                Ev::EmbeddedV0_46,
+                None,
+                Sq::V1,
+            ),
         ),
         entry(
             3,
             V2_STORES,
             &[],
-            (Sdk::V0_46, Ibc::CelestiaV6_3_0, None, Sq::V2),
+            (
+                Sdk::V0_46,
+                Ibc::CelestiaV6_3_0,
+                Ev::EmbeddedV0_46,
+                None,
+                Sq::V2,
+            ),
         ),
         entry(
             4,
@@ -393,6 +421,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_50Celestia1_29,
                 Ibc::UpstreamV8_7_0,
+                Ev::UpstreamV0_1_1,
                 Some(Hl::V1_0_1),
                 Sq::V2,
             ),
@@ -404,6 +433,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_50Celestia1_31,
                 Ibc::UpstreamV8_7_0,
+                Ev::UpstreamV0_1_1,
                 Some(Hl::V1_0_1),
                 Sq::V2,
             ),
@@ -412,19 +442,37 @@ const RELEASES: [Release; 12] = {
             6,
             V4_STORES,
             &["v6"],
-            (Sdk::V0_51_8, Ibc::CelestiaV8_7_2, Some(Hl::V1_0_1), Sq::V3),
+            (
+                Sdk::V0_51_8,
+                Ibc::CelestiaV8_7_2,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_0_1),
+                Sq::V3,
+            ),
         ),
         entry(
             7,
             V8_STORES,
             &["v7"],
-            (Sdk::V0_52_1, Ibc::CelestiaV8_7_2, Some(Hl::V1_1_0), Sq::V3),
+            (
+                Sdk::V0_52_1,
+                Ibc::CelestiaV8_7_2,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_1_0),
+                Sq::V3,
+            ),
         ),
         entry(
             8,
             V8_STORES,
             &["v8"],
-            (Sdk::V0_52_6, Ibc::CelestiaV8_7_2, Some(Hl::V1_1_0), Sq::V3),
+            (
+                Sdk::V0_52_6,
+                Ibc::CelestiaV8_7_2,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_1_0),
+                Sq::V3,
+            ),
         ),
         entry(
             9,
@@ -433,6 +481,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_8,
                 Ibc::CelestiaV8_7_2,
+                Ev::UpstreamV0_1_1,
                 Some(Hl::V1_1_0),
                 Sq::V4Rc4,
             ),
@@ -444,6 +493,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_12,
                 Ibc::CelestiaV8_7_2,
+                Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
             ),
@@ -455,6 +505,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_12,
                 Ibc::CelestiaV8_7_2,
+                Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
             ),
@@ -466,6 +517,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_12,
                 Ibc::CelestiaV8_7_2,
+                Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
             ),
@@ -486,6 +538,7 @@ impl Release {
         ModuleVersions {
             sdk: SdkVersion::Celestia(self.cosmos_sdk),
             ibc: self.ibc_go,
+            evidence: self.evidence,
             wasmd: None,
         }
     }
@@ -957,6 +1010,12 @@ mod tests {
                 _ => IbcVersion::CelestiaV8_7_2,
             };
             assert_eq!(modules.ibc, expected);
+            let evidence = match version {
+                1 => EvidenceVersion::EmbeddedV0_46,
+                10..=12 => EvidenceVersion::CelestiaV0_1_2,
+                _ => EvidenceVersion::UpstreamV0_1_1,
+            };
+            assert_eq!(modules.evidence, evidence);
             if matches!(version, 2 | 3 | 7) {
                 assert_eq!(modules, Release::executing(9).modules());
             }
