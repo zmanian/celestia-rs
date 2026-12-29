@@ -561,6 +561,15 @@ mod tests {
     }
 
     #[test]
+    fn next_object_rounds_halfway_numbers_to_even() {
+        let memo = r#"{"n":[1000000000000000.25,-1344988459144.15625]}"#;
+        assert_eq!(
+            unmarshal_next(memo).unwrap().unwrap(),
+            r#"{"n":[1000000000000000.2,-1344988459144.1562]}"#
+        );
+    }
+
+    #[test]
     fn next_primitives() {
         let next = |s: &str| unmarshal_next(s).unwrap();
         assert_eq!(next(r#""{\"a\": [1, 2]}""#).unwrap(), r#"{"a":[1,2]}"#);

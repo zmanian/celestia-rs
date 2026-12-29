@@ -1309,7 +1309,11 @@ fn go_value(value: &gojson::Value, w: &mut String) {
     match &value.kind {
         gojson::Kind::Null => w.push_str("null"),
         gojson::Kind::Bool(b) => w.push_str(if *b { "true" } else { "false" }),
-        gojson::Kind::Number(number) => w.push_str(&go_float(number.parse().unwrap_or_default())),
+        gojson::Kind::Number(number) => {
+            // inline_json checked every number before starting the write.
+            let value = number.parse().unwrap_or_default();
+            w.push_str(&cosmos_sdk_json::float64(value).unwrap_or_default());
+        }
         gojson::Kind::String(s) => string(w, s),
         gojson::Kind::Array(values) => {
             w.push('[');
@@ -1339,41 +1343,6 @@ fn go_value(value: &gojson::Value, w: &mut String) {
             w.push('}');
         }
     }
-}
-
-/// `encoding/json`'s `floatEncoder`: the shortest digits, with an exponent
-/// for very small and very large numbers.
-fn go_float(number: f64) -> String {
-    let magnitude = number.abs();
-    let shortest = format!("{number:e}");
-    let text = if magnitude == 0.0 || (1e-6..1e21).contains(&magnitude) {
-        number.to_string()
-    } else if magnitude < 1.0 {
-        shortest.clone()
-    } else {
-        shortest.replace('e', "e+")
-    };
-    // If the number is halfway between two shortest forms, Go rounds to the
-    // even digit and Rust rounds up. A given precision rounds as Go does.
-    let mantissa = shortest.split('e').next().unwrap_or_default();
-    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
-    let even = format!("{number:.*e}", digits.saturating_sub(1));
-    if even == shortest || even.parse() != Ok(number) {
-        return text;
-    }
-    // Both forms have the same length and exponent: replace the digits only.
-    let mut even = even.chars().filter(char::is_ascii_digit).take(digits);
-    let mut started = false;
-    text.chars()
-        .map(|c| {
-            started |= matches!(c, '1'..='9');
-            if started && c.is_ascii_digit() {
-                even.next().unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect()
 }
 
 /// Go `encoding/json` string encoding (HTML-safe escaping, `\b`/`\f`
