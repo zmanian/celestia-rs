@@ -1,8 +1,8 @@
 //! Slashing (`keeper/slash.go`).
 
 use cosmos_sdk_coins::staking::{
-    BurnError, PowerReduction, RedelegationEntry, RedelegationSlash, UnbondingSlash,
-    validator_slash,
+    BurnError, PowerReduction, RedelegationEntry, RedelegationSlash, SlashCharge, SlashError,
+    SlashKeeper, UnbondingSlash,
 };
 use math::{Int, LegacyDec};
 use sdk::{Context, Result};
@@ -21,86 +21,123 @@ pub fn slash(
     power: i64,
     slash_factor: &LegacyDec,
 ) -> Result<Int> {
-    if ctx.is_sdk_v046() {
-        return slash_v046(ctx, cons, infraction_height, power, slash_factor);
-    }
+    let legacy = ctx.is_sdk_v046();
+    let failure = |text: String| {
+        if legacy {
+            sdk::error::go_panic(text)
+        } else {
+            sdk::error::internal(text)
+        }
+    };
     if slash_factor.is_negative() {
-        return Err(sdk::error::internal(format!(
+        return Err(failure(format!(
             "attempted to slash with a negative slash factor: {slash_factor}"
         )));
     }
-    let slash_amount = PowerReduction::default()
-        .slash_target(power, slash_factor)
-        .map_err(math_err)?;
-
+    let charge = SlashCharge::new(
+        ctx.sdk_version(),
+        &PowerReduction::default(),
+        infraction_height,
+        power,
+        slash_factor,
+    )
+    .map_err(math_err)?;
     let Some(validator) = store::get_validator_by_cons_addr(ctx, cons)? else {
         // Go logs a warning and ignores the slash.
         return Ok(Int::zero());
     };
     if validator.is_unbonded() {
-        return Err(sdk::error::internal(format!(
+        return Err(failure(format!(
             "should not be slashing unbonded validator: {}",
             validator.operator_address
         )));
     }
-    let op = validator.operator()?;
-    let h = hooks::hooks();
-    let _ = h.before_validator_modified(ctx, &op);
-
-    let mut remaining = slash_amount;
     let height = ctx.header.height;
-    if infraction_height > height {
-        return Err(sdk::error::internal(format!(
+    let tokens = validator.tokens.clone();
+    let keeper = Adapter {
+        ctx,
+        op: validator.operator()?,
+        validator,
+        hooks: hooks::hooks(),
+    };
+    charge.execute(height, &tokens, keeper).map_err(|error| match error {
+        SlashError::Keeper(error) => error,
+        SlashError::Arithmetic(error) => math_err(error),
+        SlashError::FutureHeight => failure(format!(
             "impossible attempt to slash future infraction at height {infraction_height} but we are at height {height}"
-        )));
-    } else if infraction_height < height {
-        for ubd in store::get_ubds_from_validator(ctx, &op)? {
-            let slashed = slash_unbonding_delegation(ctx, ubd, infraction_height, slash_factor)?;
-            if slashed.is_zero() {
-                continue;
-            }
-            remaining = remaining.checked_sub(&slashed).map_err(math_err)?;
-        }
-        for red in store::get_reds_from_src_validator(ctx, &op)? {
-            let slashed =
-                slash_redelegation(ctx, &validator, red, infraction_height, slash_factor)?;
-            if slashed.is_zero() {
-                continue;
-            }
-            remaining = remaining.checked_sub(&slashed).map_err(math_err)?;
-        }
-    }
-
-    settle_validator(ctx, validator, &op, remaining, h.as_ref())
+        )),
+    })
 }
 
-// Historical stake is accounted for by the release-specific scans.
-// The SDK then caps the remaining charge against the validator's stake.
-fn settle_validator(
-    ctx: &mut Context<'_>,
+struct Adapter<'a, 's> {
+    ctx: &'a mut Context<'s>,
+    op: Vec<u8>,
     validator: Validator,
-    op: &[u8],
-    remaining: Int,
-    hooks: &dyn hooks::StakingHooks,
-) -> Result<Int> {
-    let Some(plan) =
-        validator_slash(ctx.sdk_version(), remaining, &validator.tokens).map_err(math_err)?
-    else {
-        return Ok(Int::zero());
-    };
-    if let Some(fraction) = plan.fraction {
-        let result = hooks.before_validator_slashed(ctx, op, &fraction);
-        if ctx.is_sdk_v046() {
-            keep_panic(result)?;
+    hooks: std::sync::Arc<dyn hooks::StakingHooks>,
+}
+
+impl Adapter<'_, '_> {
+    // Both Go keepers drop returned hook errors. In the embedded v0.46
+    // keeper a panic inside the hook still unwinds the call.
+    fn hook(&self, result: Result<()>) -> Result<()> {
+        match result {
+            Err(error) if self.ctx.is_sdk_v046() && error.is_panic() => Err(error),
+            _ => Ok(()),
         }
     }
-    let validator = remove_validator_tokens(ctx, validator, &plan.burn)?;
-    let pool = validator
-        .status
-        .pool()
-        .ok_or_else(|| sdk::error::go_panic("invalid validator status"))?;
-    crate::validator::burn_tokens(ctx, pool, &plan.burn)?;
-    Ok(plan.burn)
+}
+
+impl SlashKeeper for Adapter<'_, '_> {
+    type Error = sdk::SdkError;
+    type Unbonding = UnbondingDelegation;
+    type Redelegation = Redelegation;
+
+    fn before_modified(&mut self) -> Result<()> {
+        let result = self.hooks.before_validator_modified(self.ctx, &self.op);
+        self.hook(result)
+    }
+
+    fn unbondings(&mut self) -> Result<Vec<UnbondingDelegation>> {
+        store::get_ubds_from_validator(self.ctx, &self.op)
+    }
+
+    fn slash_unbonding(
+        &mut self,
+        record: UnbondingDelegation,
+        height: i64,
+        factor: &LegacyDec,
+    ) -> Result<Int> {
+        slash_unbonding_delegation(self.ctx, record, height, factor)
+    }
+
+    fn redelegations(&mut self) -> Result<Vec<Redelegation>> {
+        store::get_reds_from_src_validator(self.ctx, &self.op)
+    }
+
+    fn slash_redelegation(
+        &mut self,
+        record: Redelegation,
+        height: i64,
+        factor: &LegacyDec,
+    ) -> Result<Int> {
+        slash_redelegation(self.ctx, &self.validator, record, height, factor)
+    }
+
+    fn before_slashed(&mut self, fraction: &LegacyDec) -> Result<()> {
+        let result = self
+            .hooks
+            .before_validator_slashed(self.ctx, &self.op, fraction);
+        self.hook(result)
+    }
+
+    fn remove_and_burn(self, tokens: &Int) -> Result<()> {
+        let validator = remove_validator_tokens(self.ctx, self.validator, tokens)?;
+        let pool = validator
+            .status
+            .pool()
+            .ok_or_else(|| sdk::error::go_panic("invalid validator status"))?;
+        crate::validator::burn_tokens(self.ctx, pool, tokens)
+    }
 }
 
 /// `SlashUnbondingDelegation`.
@@ -215,74 +252,4 @@ pub fn slash_redelegation(
     burn_bonded_tokens(ctx, &totals.bonded)?;
     burn_not_bonded_tokens(ctx, &totals.not_bonded)?;
     Ok(totals.assessed)
-}
-
-/// cosmos-sdk v0.46 `Slash`: unlike v0.50 it runs the before-slashed hook
-/// and rewrites the validator even when nothing is burned (a zero
-/// fraction still records a distribution slash event), its hook errors
-/// are dropped (the distribution hook fails only by panicking), and
-/// redelegation slashing only unbonds from the destination.
-fn slash_v046(
-    ctx: &mut Context<'_>,
-    cons: &[u8],
-    infraction_height: i64,
-    power: i64,
-    slash_factor: &LegacyDec,
-) -> Result<Int> {
-    if slash_factor.is_negative() {
-        return Err(sdk::error::go_panic(format!(
-            "attempted to slash with a negative slash factor: {slash_factor}"
-        )));
-    }
-    let slash_amount = PowerReduction::default()
-        .slash_target(power, slash_factor)
-        .map_err(math_err)?;
-    let Some(validator) = store::get_validator_by_cons_addr(ctx, cons)? else {
-        // Go logs a warning and ignores the slash.
-        return Ok(Int::zero());
-    };
-    if validator.is_unbonded() {
-        return Err(sdk::error::go_panic(format!(
-            "should not be slashing unbonded validator: {}",
-            validator.operator_address
-        )));
-    }
-    let op = validator.operator()?;
-    let h = hooks::hooks();
-    keep_panic(h.before_validator_modified(ctx, &op))?;
-
-    let mut remaining = slash_amount;
-    let height = ctx.header.height;
-    if infraction_height > height {
-        return Err(sdk::error::go_panic(format!(
-            "impossible attempt to slash future infraction at height {infraction_height} but we are at height {height}"
-        )));
-    } else if infraction_height < height {
-        for ubd in store::get_ubds_from_validator(ctx, &op)? {
-            let slashed = slash_unbonding_delegation(ctx, ubd, infraction_height, slash_factor)?;
-            if slashed.is_zero() {
-                continue;
-            }
-            remaining = remaining.checked_sub(&slashed).map_err(math_err)?;
-        }
-        for red in store::get_reds_from_src_validator(ctx, &op)? {
-            let slashed =
-                slash_redelegation(ctx, &validator, red, infraction_height, slash_factor)?;
-            if slashed.is_zero() {
-                continue;
-            }
-            remaining = remaining.checked_sub(&slashed).map_err(math_err)?;
-        }
-    }
-
-    settle_validator(ctx, validator, &op, remaining, h.as_ref())
-}
-
-/// A hook's result in a v0.46 `Slash`: Go drops the returned error, but a
-/// Go panic inside the hook still unwinds.
-fn keep_panic(r: Result<()>) -> Result<()> {
-    match r {
-        Err(e) if e.is_panic() => Err(e),
-        _ => Ok(()),
-    }
 }

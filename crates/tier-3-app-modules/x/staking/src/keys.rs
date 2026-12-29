@@ -123,7 +123,7 @@ pub fn unbonding_keys(del: &[u8], val: &[u8]) -> staking::RecordKeys<1> {
 /// `GetUBDsByValIndexKey`.
 #[must_use]
 pub fn ubds_by_val(val: &[u8]) -> Vec<u8> {
-    cat(UNBONDING_DELEGATION_BY_VAL_INDEX, &[&lp(val)])
+    staking::ValidatorIndex::Unbonding.prefix(&lp(val))
 }
 
 /// `GetUBDByValIndexKey`.
@@ -135,11 +135,7 @@ pub fn ubd_by_val(del: &[u8], val: &[u8]) -> Vec<u8> {
 /// `GetUBDKeyFromValIndexKey`.
 #[must_use]
 pub fn ubd_from_val_index(key: &[u8]) -> Option<Vec<u8>> {
-    let rest = key.get(1..)?;
-    let n = usize::from(*rest.first()?);
-    let val = rest.get(1..=n)?;
-    let del = rest.get(n + 2..)?;
-    Some(ubd(del, val))
+    staking::ValidatorIndex::Unbonding.primary(key)
 }
 
 /// `GetREDsKey`.
@@ -163,7 +159,7 @@ pub fn redelegation_keys(del: &[u8], src: &[u8], dst: &[u8]) -> staking::RecordK
 /// `GetREDsFromValSrcIndexKey`.
 #[must_use]
 pub fn reds_from_val_src(src: &[u8]) -> Vec<u8> {
-    cat(REDELEGATION_BY_VAL_SRC_INDEX, &[&lp(src)])
+    staking::ValidatorIndex::RedelegationSource.prefix(&lp(src))
 }
 
 /// `GetREDByValSrcIndexKey`.
@@ -187,13 +183,7 @@ pub fn reds_by_del_to_val_dst(del: &[u8], dst: &[u8]) -> Vec<u8> {
 /// `GetREDKeyFromValSrcIndexKey`.
 #[must_use]
 pub fn red_from_val_src_index(key: &[u8]) -> Option<Vec<u8>> {
-    let a = key.get(1..)?;
-    let src_len = usize::from(*a.first()?);
-    let src = a.get(1..=src_len)?;
-    let del_len = usize::from(*a.get(src_len + 1)?);
-    let del = a.get(src_len + 2..src_len + 2 + del_len)?;
-    let dst = a.get(src_len + del_len + 3..)?;
-    Some(red(del, src, dst))
+    staking::ValidatorIndex::RedelegationSource.primary(key)
 }
 
 /// `GetUnbondingDelegationTimeKey`.
