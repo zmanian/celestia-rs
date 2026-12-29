@@ -103,7 +103,7 @@ pub fn unbond(ctx: &mut Context<'_>, del: &[u8], val: &[u8], shares: &LegacyDec)
         h.after_delegation_modified(ctx, &delegator, &va)?;
     }
     let (v, amount) = remove_validator_tokens_and_shares(ctx, v, shares)?;
-    if v.delegator_shares.is_zero() && v.is_unbonded() {
+    if v.status.remove_after_unbond(&v.delegator_shares) {
         remove_validator(ctx, &valbz)?;
     }
     Ok(amount)
