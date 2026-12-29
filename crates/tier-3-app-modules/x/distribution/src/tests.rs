@@ -467,6 +467,7 @@ fn historical_reference_limit_matches_celestia() {
     assert!(err.log.contains("cannot set negative reference count"));
 }
 
+// The staking hook pays old rewards immediately and accrues later ones.
 #[test]
 fn staking_hook_pays_legacy_and_accrues_modern_whole_coins() {
     use sdk::dec_coins::DecCoins;
@@ -552,4 +553,77 @@ fn validator_commission_resolves_the_destination_only_after_accounting() {
     })
     .unwrap_err();
     assert!(error.log.contains("rejected destination"));
+}
+
+// A zero-token period must balance community and outstanding rewards before updating history.
+#[test]
+fn empty_validator_routes_current_rewards_before_history() {
+    use sdk::dec_coins::{DecCoin, DecCoins};
+
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [1_u8; 20];
+    let coins = |value| {
+        DecCoins(vec![DecCoin::new(
+            "utia",
+            LegacyDec::from_str_go(value).unwrap(),
+        )])
+    };
+    let mut validator = x_staking::store::get_validator(&mut ctx, &op)
+        .unwrap()
+        .unwrap();
+    validator.tokens = Int::zero();
+    store::set_fee_pool(&mut ctx, &coins("1.125")).unwrap();
+    store::set_current(
+        &mut ctx,
+        &op,
+        &store::CurrentRewards {
+            rewards: coins("1.875"),
+            period: 9,
+        },
+    )
+    .unwrap();
+    store::set_historical(
+        &mut ctx,
+        &op,
+        8,
+        &store::HistoricalRewards {
+            cumulative_reward_ratio: coins("2.25"),
+            reference_count: 2,
+        },
+    )
+    .unwrap();
+
+    // Both balances are calculated before the keeper writes the first.
+    store::set_outstanding(&mut ctx, &op, &coins("1")).unwrap();
+    let result = crate::keeper::increment_validator_period(&mut ctx, &validator);
+    assert!(result.is_err_and(|err| err.log.contains("negative coin amount")));
+    assert_eq!(store::get_fee_pool(&mut ctx).unwrap(), coins("1.125"));
+    assert_eq!(
+        store::get_historical(&mut ctx, &op, 8)
+            .unwrap()
+            .reference_count,
+        2
+    );
+
+    store::set_outstanding(&mut ctx, &op, &coins("9.875")).unwrap();
+    let ended = crate::keeper::increment_validator_period(&mut ctx, &validator).unwrap();
+    assert_eq!(ended, 9);
+    assert_eq!(store::get_fee_pool(&mut ctx).unwrap(), coins("3"));
+    assert_eq!(store::get_outstanding(&mut ctx, &op).unwrap(), coins("8"));
+    assert_eq!(
+        store::get_historical(&mut ctx, &op, 8)
+            .unwrap()
+            .reference_count,
+        1
+    );
+    assert_eq!(
+        store::get_historical(&mut ctx, &op, 9)
+            .unwrap()
+            .cumulative_reward_ratio,
+        coins("2.25")
+    );
+    let next = store::get_current(&mut ctx, &op).unwrap();
+    assert_eq!(next.period, 10);
+    assert_eq!(next.rewards, DecCoins::new());
 }
