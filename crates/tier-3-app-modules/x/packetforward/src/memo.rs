@@ -1,21 +1,12 @@
-//! The Go JSON behaviors PFM's memo handling depends on: `encoding/json`
-//! decoding of the memo into a map and into `PacketMetadata` (the whole
-//! memo validated first, at most 10 000 nested levels; every number a
-//! `float64` in the map; struct fields matched exactly or by `EqualFold`;
-//! type errors; the custom `Duration` decoder), the
-//! `iancoleman/orderedmap`-backed `JSONObject` that re-encodes `next` (key
-//! order preserved, duplicates moved to the end, numbers as `float64`), and
-//! `json.Marshal`'s compaction of a marshaler's output. Values are decoded
-//! with `gojson` (no recursion); the recursive re-encoding runs on a large
-//! stack for long memos.
-//!
-//! From app version 12 celestia-app runs the Celestia fork of PFM
-//! ([`Pfm::Fork`], celestiaorg/ibc-apps#3): it keeps `next` and retried
-//! memos as the sender's bytes, rejects numeric timeouts outside the
-//! `int64` range, a forward that decodes to null and forward memos longer
-//! than [`MAX_FORWARD_MEMO_LENGTH`].
+//! Packet-forward memo adapters for the shared Go JSON decoder and
+//! receive middleware. Celestia switches to v8.2.1-celestia from app
+//! version 12. The application still owns the ante limits and retry path.
 
-use gojson::{Kind, Value};
+use cosmos_sdk_ibc::{
+    IbcVersion,
+    forward::{self, Middleware, PacketForwardVersion, Receive},
+};
+use gojson::Value;
 
 /// The Go form of a decoded (valid UTF-8) JSON string.
 fn go(s: &str) -> String {
@@ -77,82 +68,36 @@ pub struct ForwardMetadata {
     pub next: Option<Result<String, String>>,
 }
 
-fn type_error(value: &str, strukt: &str, field: &str, ty: &str) -> String {
-    format!("json: cannot unmarshal {value} into Go struct field {strukt}.{field} of type {ty}")
-}
-
-/// Go's struct field matching: the exact name, else `foldName` (Unicode
-/// simple folding: `ſ` matches `s`, `K` (Kelvin) matches `k`).
-fn field_is(key: &str, name: &str) -> bool {
-    key == name || gostr::equal_fold(&go(key), name)
-}
-
-fn decode_forward(
-    m: &mut ForwardMetadata,
-    members: &[(String, Value)],
-    src: &[u8],
-    saved: &mut Option<String>,
-    pfm: Pfm,
-) -> Result<(), String> {
-    let mut save = |e: String| {
-        if saved.is_none() {
-            *saved = Some(e);
-        }
-    };
-    for (k, v) in members {
-        let string_field =
-            |dst: &mut String, name: &str, save: &mut dyn FnMut(String)| match &v.kind {
-                Kind::String(s) => *dst = go(s),
-                Kind::Null => {}
-                other => save(type_error(
-                    other.type_name(),
-                    "ForwardMetadata",
-                    &format!("forward.{name}"),
-                    "string",
-                )),
-            };
-        if field_is(k, "receiver") {
-            string_field(&mut m.receiver, "receiver", &mut save);
-        } else if field_is(k, "port") {
-            string_field(&mut m.port, "port", &mut save);
-        } else if field_is(k, "channel") {
-            string_field(&mut m.channel, "channel", &mut save);
-        } else if field_is(k, "timeout") {
-            m.timeout = pfm.duration(v)?;
-        } else if field_is(k, "retries") {
-            match &v.kind {
-                Kind::Null => m.retries = None,
-                Kind::Number(lit) => match lit.parse::<u64>() {
-                    Ok(n) if n <= 255 => m.retries = Some(u8::try_from(n).unwrap_or_default()),
-                    _ => {
-                        m.retries.get_or_insert(0);
-                        save(type_error(
-                            &format!("number {lit}"),
-                            "ForwardMetadata",
-                            "forward.retries",
-                            "uint8",
-                        ));
-                    }
-                },
-                other => {
-                    m.retries.get_or_insert(0);
-                    save(type_error(
-                        other.type_name(),
-                        "ForwardMetadata",
-                        "forward.retries",
-                        "uint8",
-                    ));
-                }
-            }
-        } else if field_is(k, "next") {
-            // Retain a marshal error until the keeper sends the next packet.
-            m.next = pfm
-                .next_memo(v, src)
-                .transpose()
-                .map(|result| result.map(gostr::from_go_vec));
+impl From<forward::ForwardMetadata> for ForwardMetadata {
+    fn from(m: forward::ForwardMetadata) -> Self {
+        Self {
+            receiver: go(&m.receiver),
+            port: go(&m.port),
+            channel: go(&m.channel),
+            timeout: m.timeout,
+            retries: m.retries,
+            next: m.next.map(|result| result.map(gostr::from_go_vec)),
         }
     }
-    Ok(())
+}
+
+/// Celestia uses two packet-forward releases. Their linked IBC hosts
+/// contribute the file and line embedded in identifier diagnostics.
+const fn middleware(pfm: Pfm) -> Middleware {
+    const UPSTREAM: Middleware = Middleware::for_releases(
+        PacketForwardVersion::UpstreamV8_2_0,
+        IbcVersion::CelestiaV8_7_2,
+    )
+    .expect("upstream packet forwarding on the Celestia v11 host");
+    const FORK: Middleware = Middleware::for_releases(
+        PacketForwardVersion::CelestiaV8_2_1,
+        IbcVersion::CelestiaV8_7_3,
+    )
+    .expect("forked packet forwarding on the Celestia v12 host");
+    match pfm {
+        Pfm::Upstream => UPSTREAM,
+        Pfm::Fork => FORK,
+    }
 }
 
 /// The memo's routing decision.
@@ -202,28 +147,18 @@ pub enum Recv {
 /// `OnRecvPacket` from the map decode to `metadata.Validate()`, for `pfm`.
 #[must_use]
 pub fn on_recv(memo: &str, pfm: Pfm) -> Recv {
-    let src = gostr::to_go_bytes(memo);
-    let Some(root) = forward_root(&src) else {
-        return Recv::NotForward;
-    };
-    // The fork checks `len(data.Memo)` before it decodes the metadata.
-    if pfm == Pfm::Fork && src.len() > MAX_FORWARD_MEMO_LENGTH {
-        return Recv::Error(format!(
-            "forward memo length {} exceeds {MAX_FORWARD_MEMO_LENGTH} bytes",
-            src.len()
-        ));
-    }
-    match decode_metadata(&root, &src, pfm) {
-        Memo::NotForward => Recv::NotForward,
-        Memo::ParseError(e) => Recv::Error(format!("error parsing forward metadata: {e}")),
-        Memo::NilForward => match pfm {
-            Pfm::Upstream => Recv::NilForwardPanic,
-            Pfm::Fork => Recv::Error("forward metadata is null".into()),
-        },
-        Memo::Forward(m) => match validate_as(&m, pfm) {
-            Ok(()) => Recv::Forward(m),
-            Err(e) => Recv::Error(e),
-        },
+    on_recv_with(memo, middleware(pfm))
+}
+
+/// Keep the Go string representation while selecting the caller's
+/// middleware and IBC host directly.
+#[must_use]
+pub fn on_recv_with(memo: &str, keeper: Middleware) -> Recv {
+    match keeper.on_recv(&gostr::to_go_bytes(memo)) {
+        Receive::NotForward => Recv::NotForward,
+        Receive::NilForwardPanic => Recv::NilForwardPanic,
+        Receive::Error(error) => Recv::Error(go(&error)),
+        Receive::Forward(metadata) => Recv::Forward(metadata.into()),
     }
 }
 
@@ -277,41 +212,11 @@ fn forward_root(src: &[u8]) -> Option<Value> {
 
 /// `json.Unmarshal(memo, &PacketMetadata{})` of a forward memo.
 fn decode_metadata(root: &Value, src: &[u8], pfm: Pfm) -> Memo {
-    let Kind::Object(members) = &root.kind else {
-        return Memo::NotForward;
-    };
-    let mut fwd: Option<ForwardMetadata> = None;
-    let mut saved: Option<String> = None;
-    for (k, v) in members {
-        if !field_is(k, "forward") {
-            continue;
-        }
-        match &v.kind {
-            Kind::Null => fwd = None,
-            Kind::Object(fields) => {
-                let mut m = fwd.take().unwrap_or_default();
-                if let Err(e) = decode_forward(&mut m, fields, src, &mut saved, pfm) {
-                    return Memo::ParseError(e);
-                }
-                fwd = Some(m);
-            }
-            other => {
-                fwd.get_or_insert_with(ForwardMetadata::default);
-                if saved.is_none() {
-                    saved = Some(type_error(
-                        other.type_name(),
-                        "PacketMetadata",
-                        "forward",
-                        "types.ForwardMetadata",
-                    ));
-                }
-            }
-        }
+    match pfm.decode_metadata(root, src) {
+        Ok(Some(metadata)) => Memo::Forward(metadata.into()),
+        Ok(None) => Memo::NilForward,
+        Err(error) => Memo::ParseError(go(&error)),
     }
-    if let Some(e) = saved {
-        return Memo::ParseError(e);
-    }
-    fwd.map_or(Memo::NilForward, Memo::Forward)
 }
 
 /// Upstream `ForwardMetadata.Validate`.
@@ -322,73 +227,49 @@ pub fn validate(m: &ForwardMetadata) -> Result<(), String> {
 /// `pfm`'s `ForwardMetadata.Validate`. The fork also requires the next
 /// memo to be JSON (`json.Valid`, at most 10 000 nested levels).
 pub fn validate_as(m: &ForwardMetadata, pfm: Pfm) -> Result<(), String> {
-    if m.receiver.is_empty() {
-        return Err("failed to validate metadata. receiver cannot be empty".into());
-    }
-    identifier(
-        &m.port,
-        2,
-        x_ibc::host::DEFAULT_MAX_PORT_CHARACTER_LENGTH,
-        pfm,
-    )?;
-    identifier(
-        &m.channel,
-        8,
-        x_ibc::host::DEFAULT_MAX_CHARACTER_LENGTH,
-        pfm,
-    )?;
-    if pfm == Pfm::Fork
-        && let Some(Ok(next)) = &m.next
-        && gojson::check_valid(&gostr::to_go_bytes(next)).is_err()
-    {
-        return Err("failed to validate metadata: next is not JSON".into());
-    }
-    Ok(())
-}
-
-/// `fmt.Errorf("failed to validate metadata: %w", err)` of a 24-host
-/// identifier error. `%w` formats the `errorsmod` error with `%v`, which
-/// appends the source location of its innermost `Wrap` (`[file:line]`, the
-/// path cut after `github.com/`). Upstream puts that string in the
-/// committed error acknowledgement (celestia-app v10 and v11 build with
-/// celestiaorg/ibc-go v8.7.2); the fork puts it in the
-/// `packet_forward_error` event only (celestia-app's app version 12 builds
-/// with v8.7.3), so the path follows the ibc-go of that build.
-fn identifier(id: &str, min: usize, max: usize, pfm: Pfm) -> Result<(), String> {
-    let file = match pfm {
-        Pfm::Upstream => "celestiaorg/ibc-go/v8@v8.7.2/modules/core/24-host/validate.go",
-        Pfm::Fork => "celestiaorg/ibc-go/v8@v8.7.3/modules/core/24-host/validate.go",
-    };
-    let length = gostr::go_len(id);
-    let (msg, line) = if id.trim().is_empty() {
-        ("identifier cannot be blank".to_owned(), 41)
-    } else if id.contains('/') {
-        (format!("identifier {id} cannot contain separator '/'"), 45)
-    } else if length < min || length > max {
-        (
-            format!(
-                "identifier {id} has invalid length: {length}, must be between {min}-{max} characters"
-            ),
-            49,
+    let keeper = middleware(pfm);
+    let next = m
+        .next
+        .as_ref()
+        .and_then(|memo| memo.as_ref().ok())
+        .map(|memo| gostr::to_go_bytes(memo));
+    keeper
+        .validate_route(
+            &gostr::to_go_bytes(&m.receiver),
+            &gostr::to_go_bytes(&m.port),
+            &gostr::to_go_bytes(&m.channel),
+            next.as_deref(),
         )
-    } else if !x_ibc::host::is_valid_id(id) {
-        (
-            format!(
-                "identifier {id} must contain only alphanumeric or the following characters: '.', '_', '+', '-', '#', '[', ']', '<', '>'"
-            ),
-            53,
-        )
-    } else {
-        return Ok(());
-    };
-    Err(format!(
-        "failed to validate metadata: {msg}: invalid identifier [{file}:{line}]"
-    ))
+        .map_err(|error| keeper.validation_message(error, &m.port, &m.channel))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hosted chains use the source path of the IBC module they link.
+    #[test]
+    fn forwarding_identifier_error_uses_the_executing_host() {
+        const GAIA: Middleware = Middleware::for_releases(
+            PacketForwardVersion::UpstreamV10_6_0,
+            IbcVersion::UpstreamV10_7_0,
+        )
+        .expect("Gaia v29 packet-forward host");
+        let memo =
+            r#"{"forward":{"receiver":"alice","port":"transfer","channel":"ch","next":null}}"#;
+        let message = concat!(
+            "failed to validate metadata: identifier ch has invalid length: 2, ",
+            "must be between 8-64 characters: invalid identifier ",
+        );
+        for (keeper, module) in [
+            (GAIA, "cosmos/ibc-go/v10@v10.7.0"),
+            (middleware(Pfm::Upstream), "celestiaorg/ibc-go/v8@v8.7.2"),
+            (middleware(Pfm::Fork), "celestiaorg/ibc-go/v8@v8.7.3"),
+        ] {
+            let error = format!("{message}[{module}/modules/core/24-host/validate.go:49]");
+            assert_eq!(on_recv_with(memo, keeper), Recv::Error(error));
+        }
+    }
 
     #[test]
     fn classify_memos() {
