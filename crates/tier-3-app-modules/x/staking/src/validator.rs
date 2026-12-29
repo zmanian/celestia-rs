@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
-use cosmos_sdk_coins::staking::{LastPower, PowerUpdates};
+use cosmos_sdk_coins::staking::{LastPower, PoolTransfer, ValidatorSelection};
 use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, ValidatorQueueKey};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
@@ -232,10 +232,6 @@ pub fn apply_and_return_validator_set_updates(
     let params = get_params(ctx)?;
     let max = params.max_validators as usize;
     let sdk = ctx.sdk_version();
-    let mut powers = PowerUpdates::default();
-    let mut from_bonded = Int::zero();
-    let mut to_bonded = Int::zero();
-
     // getLastValidatorsByAddr
     let mut last = BTreeMap::new();
     for (k, v) in store::collect_prefix(ctx, &[keys::LAST_VALIDATOR_POWER])? {
@@ -244,6 +240,7 @@ pub fn apply_and_return_validator_set_updates(
         last.insert(keys::address_from_key(&k), power);
     }
 
+    let mut selection = ValidatorSelection::new(last);
     let mut updates = Vec::new();
     let prefix = [keys::VALIDATORS_BY_POWER_INDEX];
     let end = sdk::context::prefix_end(&prefix);
@@ -260,31 +257,27 @@ pub fn apply_and_return_validator_set_updates(
         if v.potential_consensus_power()? == 0 {
             break;
         }
-        match v.status {
+        let bond = match v.status {
             BondStatus::Unbonded | BondStatus::Unbonding => {
                 v = bond_validator(ctx, v)?;
-                to_bonded = to_bonded.checked_add(&v.tokens).map_err(math_err)?;
+                Some(&v.tokens)
             }
-            BondStatus::Bonded => {}
+            BondStatus::Bonded => None,
             BondStatus::Unspecified => {
                 return Err(sdk::error::go_panic("unexpected validator status"));
             }
-        }
+        };
         let new_power = v.consensus_power()?;
-        let previous = last.remove(&op);
-        if let Some(encoded) = powers
-            .select(previous.as_ref(), new_power)
-            .map_err(math_err)?
-        {
+        if let Some(encoded) = selection.select(&op, new_power, bond).map_err(math_err)? {
             updates.push(v.abci_update()?);
             ctx.set(STORE_KEY, keys::last_validator_power(&op), encoded)?;
         }
         count += 1;
     }
 
-    // sortNoLongerBonded: BTreeMap keys are already in byte order.
-    for op in last.keys() {
-        let v = store::must_get_validator(ctx, op)?;
+    let (removed, mut changes) = selection.removals();
+    for op in removed {
+        let v = store::must_get_validator(ctx, &op)?;
         if !v.is_bonded() {
             return Err(sdk::error::go_panic(
                 "bad state transition bondedToUnbonding",
@@ -292,19 +285,18 @@ pub fn apply_and_return_validator_set_updates(
         }
         let v = begin_unbonding_validator(ctx, v)?;
         let op = v.operator()?;
-        from_bonded = from_bonded.checked_add(&v.tokens).map_err(math_err)?;
+        changes.unbond(&v.tokens).map_err(math_err)?;
         store::delete_last_validator_power(ctx, &op)?;
         updates.push(v.abci_update_zero()?);
-        powers.removed();
     }
 
-    if to_bonded > from_bonded {
-        not_bonded_tokens_to_bonded(ctx, &to_bonded.checked_sub(&from_bonded).map_err(math_err)?)?;
-    } else if to_bonded < from_bonded {
-        bonded_tokens_to_not_bonded(ctx, &from_bonded.checked_sub(&to_bonded).map_err(math_err)?)?;
+    match changes.transfer().map_err(math_err)? {
+        Some(PoolTransfer::Bond(amount)) => not_bonded_tokens_to_bonded(ctx, &amount)?,
+        Some(PoolTransfer::Unbond(amount)) => bonded_tokens_to_not_bonded(ctx, &amount)?,
+        None => {}
     }
 
-    if let Some(total_power) = powers.finish() {
+    if let Some(total_power) = changes.total_power {
         store::set_last_total_power(ctx, &total_power)?;
     }
     store::set_validator_updates(ctx, &updates)?;

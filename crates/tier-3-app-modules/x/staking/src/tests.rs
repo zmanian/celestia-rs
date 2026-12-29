@@ -950,3 +950,42 @@ fn last_power_compares_the_record_bytes() {
     ctx.header.height += 1;
     assert!(crate::end_block(&mut ctx).unwrap().is_empty());
 }
+
+// The pinned Go keepers select operator three before removing operator
+// two. The pool transfer includes one more token than their power gap.
+#[test]
+fn validator_replacement_nets_complete_token_balances() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    for (n, amount) in [(1, 8_000_001), (2, 6_000_002)] {
+        fund(&mut ctx, &acc(n), 10_000_000);
+        create(&mut ctx, n, amount);
+    }
+    crate::end_block(&mut ctx).unwrap();
+    assert_eq!(pool(&mut ctx, BONDED_POOL), Int::from_u64(14_000_003));
+
+    ctx.header.height += 1;
+    for (n, amount) in [(3, 7_000_003), (4, 1_000_004)] {
+        fund(&mut ctx, &acc(n), 10_000_000);
+        create(&mut ctx, n, amount);
+    }
+    let updates = crate::end_block(&mut ctx).unwrap();
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0].power, 7);
+    assert_eq!(updates[1].power, 0);
+    assert_eq!(
+        store::get_last_total_power(&mut ctx).unwrap(),
+        Int::from_u64(15)
+    );
+    assert_eq!(
+        store::get_last_validator_power(&mut ctx, &acc(3)).unwrap(),
+        7
+    );
+    let key = crate::keys::last_validator_power(&acc(2));
+    assert!(ctx.get(crate::STORE_KEY, &key).unwrap().is_none());
+    assert_eq!(pool(&mut ctx, BONDED_POOL), Int::from_u64(15_000_004));
+    assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::from_u64(7_000_006));
+    ctx.header.height += 1;
+    assert!(crate::end_block(&mut ctx).unwrap().is_empty());
+}
