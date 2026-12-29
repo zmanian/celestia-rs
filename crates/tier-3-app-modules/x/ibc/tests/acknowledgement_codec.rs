@@ -43,3 +43,26 @@ fn channel_only_compares_decodable_json() {
         assert!(!ack_marshalling_mismatch_for(version, &[0xff, 0]));
     }
 }
+
+// Keep codec errors visible and escape reserved Go bytes only at the node boundary.
+#[test]
+fn channel_decode_keeps_go_diagnostics_and_literal_private_runes() -> Result<(), String> {
+    let err = |wire: &[u8]| decode_acknowledgement_go(wire).err();
+    assert_eq!(
+        err(br#"{"result":"A Q=="}"#).as_deref(),
+        Some("illegal base64 data at input byte 1")
+    );
+    assert_eq!(
+        err(br#"{"error":[]}"#).as_deref(),
+        Some("json: cannot unmarshal array into Go value of type string")
+    );
+    let (ack, _) = decode_acknowledgement_go(br#"{"error":"\ue000\uf000\udbff\udf80"}"#)?;
+    assert_eq!(
+        marshal_acknowledgement_go(&ack, false),
+        "{\"error\":\"\u{e000}\u{f000}\u{10ff80}\"}".as_bytes()
+    );
+    let (ack, nil) = decode_acknowledgement_go(br#"{"result":false,"result":[0,null,255]}"#)?;
+    assert!(!nil);
+    assert_eq!(ack.marshal(), r#"{"result":"AAD/"}"#);
+    Ok(())
+}

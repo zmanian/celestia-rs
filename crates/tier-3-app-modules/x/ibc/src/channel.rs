@@ -1372,41 +1372,18 @@ pub fn decode_acknowledgement(bz: &[u8]) -> core::result::Result<AckResponse, St
 /// `null`: `MarshalJSON` writes it back as `null`; see
 /// [`marshal_acknowledgement_go`]).
 pub fn decode_acknowledgement_go(bz: &[u8]) -> core::result::Result<(AckResponse, bool), String> {
-    let v = gojson::parse_first(bz)?;
-    let mut fields: std::collections::BTreeMap<&str, &gojson::Value> = match &v.kind {
-        gojson::Kind::Null => return Ok((AckResponse::Empty, false)),
-        gojson::Kind::Object(ms) => ms.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-        _ => return Err("cannot unmarshal into Acknowledgement".into()),
-    };
-    if let Some(r) = fields.remove("response")
-        && !matches!(r.kind, gojson::Kind::Null)
-    {
-        // `json.UnmarshalTypeError` for the oneof interface.
-        return Err(format!(
-            "json: cannot unmarshal {} into Go value of type types.isAcknowledgement_Response",
-            r.kind.type_name()
-        ));
+    use cosmos_sdk_ibc::acknowledgement::{DecodedResponse, decode_json};
+    match decode_json(bz)? {
+        DecodedResponse::Empty => Ok((AckResponse::Empty, false)),
+        DecodedResponse::Result(bytes) => {
+            let nil = bytes.is_none();
+            Ok((AckResponse::Result(bytes.unwrap_or_default()), nil))
+        }
+        DecodedResponse::Error(text) => {
+            let message = gostr::from_go_bytes(text.as_bytes()).into_owned();
+            Ok((AckResponse::Error(message), false))
+        }
     }
-    let mut out = AckResponse::Empty;
-    let mut nil_result = false;
-    if let Some(e) = fields.remove("error") {
-        out = match &e.kind {
-            gojson::Kind::Null => AckResponse::Error(String::new()),
-            gojson::Kind::String(s) => {
-                AckResponse::Error(gostr::from_go_bytes(s.as_bytes()).into_owned())
-            }
-            _ => return Err("invalid value for field error".into()),
-        };
-    }
-    if let Some(r) = fields.remove("result") {
-        let b = gojson::bytes_value(r)?;
-        nil_result = b.is_none();
-        out = AckResponse::Result(b.unwrap_or_default());
-    }
-    if let Some(k) = fields.keys().next() {
-        return Err(format!("unknown field {k:?} in types.Acknowledgement"));
-    }
-    Ok((out, nil_result))
 }
 
 /// `ModuleCdc.MustMarshalJSON(&ack)` (and `ack.Acknowledgement()`, its
