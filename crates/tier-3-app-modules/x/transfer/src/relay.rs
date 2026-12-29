@@ -118,7 +118,9 @@ pub struct PacketData {
 impl PacketData {
     /// `ModuleCdc.UnmarshalJSON(bz, &data)` (jsonpb).
     pub fn decode(bz: &[u8]) -> core::result::Result<Self, String> {
-        Ok(Self::decode_for(x_ibc::host::DEFAULT_HOST, bz)?.unwrap_or_default())
+        ics20::decode_module_json(bz)
+            .map(Self::from_json_data)
+            .map_err(|err| Self::json_error(&err))
     }
 
     /// Decode before validation. JSON null can clear the v10 message
@@ -127,21 +129,26 @@ impl PacketData {
         host: cosmos_sdk_ibc::IbcGo,
         bz: &[u8],
     ) -> core::result::Result<Option<Self>, String> {
-        let data = host.decode_packet_json(bz).map_err(|err| {
-            err.go_message(|key| gostr::quote(&gostr::from_go_bytes(key.as_bytes())))
-        })?;
-        Ok(data.map(|data| {
-            let [denom, amount, sender, receiver, memo] = data
-                .into_fields()
-                .map(|field| gostr::from_go_vec(field.into_bytes()));
-            Self {
-                denom,
-                amount,
-                sender,
-                receiver,
-                memo,
-            }
-        }))
+        host.decode_packet_json(bz)
+            .map(|packet| packet.map(Self::from_json_data))
+            .map_err(|err| Self::json_error(&err))
+    }
+
+    fn json_error(error: &ics20::PacketJsonError) -> String {
+        error.go_message(|key| gostr::quote(&gostr::from_go_bytes(key.as_bytes())))
+    }
+
+    fn from_json_data(data: ics20::DecodedPacketData) -> Self {
+        let [denom, amount, sender, receiver, memo] = data
+            .into_fields()
+            .map(|field| gostr::from_go_vec(field.into_bytes()));
+        Self {
+            denom,
+            amount,
+            sender,
+            receiver,
+            memo,
+        }
     }
 
     /// `GetBytes`: sorted proto3 JSON without defaults

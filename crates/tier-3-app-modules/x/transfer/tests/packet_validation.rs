@@ -61,6 +61,7 @@ fn amount_and_participants_precede_the_denom() {
     assert_eq!(error.log, "sender address cannot be blank: invalid address");
 }
 
+// Forwarding reads one jsonpb value. The v10 application consumes a document.
 #[test]
 fn incoming_json_uses_the_active_packet_codec() -> Result<(), String> {
     let raw = br#"{"sender":"one","sender":null}"#;
@@ -75,6 +76,7 @@ fn incoming_json_uses_the_active_packet_codec() -> Result<(), String> {
     Ok(())
 }
 
+// The adapter protects reserved runes and restores Go quoting for both codecs.
 #[test]
 fn decoded_packet_preserves_go_strings_and_quotes_unknown_keys() -> Result<(), String> {
     let raw = br#"{"memo":"\udbff\udfff\ud800"}"#;
