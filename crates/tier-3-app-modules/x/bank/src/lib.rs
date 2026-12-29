@@ -615,8 +615,10 @@ pub fn delegate_coins(
                 "failed to delegate; {balance} is smaller than {amt}"
             )));
         }
-        balances = balances.add(&Coins(vec![balance.clone()]))?;
         let rest = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
+        // The validated denominations are strictly ordered and each
+        // queried balance covers a positive amount in that denomination.
+        balances.0.push(balance);
         set_balance(ctx, del, &Coin::with_amount(coin.denom.clone(), rest))?;
     }
     track_delegation(ctx, del, &balances, amt).map_err(|e| e.wrap("failed to track delegation"))?;

@@ -9,7 +9,7 @@ use celestia_proto::cosmos::gov::v1::{
 use math::LegacyDec;
 use prost::Message;
 use sdk::address::undefined;
-use sdk::coins::{Coin, Coins, math_err};
+use sdk::coins::{Coin, CoinTotals, Coins, add_panic, math_err};
 use sdk::error::sdk as sdkerr;
 use sdk::event::event;
 use sdk::time::add_duration;
@@ -459,10 +459,10 @@ pub fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
 /// refunds the rest.
 pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) -> Result<()> {
     let rate = parse_dec(rate).map_err(|e| sdk::error::go_panic(e.log))?;
-    let mut charges = Coins::new();
+    let mut charges = CoinTotals::default();
     for (_, d) in get_deposits(ctx, id)? {
         let depositor = sdk::address::acc_from_bech32(&d.depositor)?;
-        let mut remaining = Coins::new();
+        let mut remaining = CoinTotals::default();
         for c in &Coins::from_proto(&d.amount)? {
             let burn = c
                 .amount
@@ -471,14 +471,16 @@ pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) ->
                 .map_err(math_err)?
                 .truncate_int();
             let rest = c.amount.checked_sub(&burn).map_err(math_err)?;
-            remaining = remaining.add(&Coins(vec![Coin::with_amount(c.denom.clone(), rest)]))?;
-            charges = charges.add(&Coins(vec![Coin::with_amount(c.denom.clone(), burn)]))?;
+            remaining.add(c.denom.clone(), rest).map_err(add_panic)?;
+            charges.add(c.denom.clone(), burn).map_err(add_panic)?;
         }
+        let remaining = Coins::from(remaining);
         if !remaining.is_empty() {
             x_bank::send_from_module_to_account(ctx, MODULE_NAME, &depositor, &remaining)?;
         }
         ctx.delete(STORE_KEY, &deposit_key(d.proposal_id, &depositor))?;
     }
+    let charges = Coins::from(charges);
     if !charges.is_empty() {
         let distr = x_auth::bech32(&x_auth::module_address("distribution"))?;
         if dest.is_empty() {
