@@ -391,9 +391,8 @@ pub fn set_delegation(ctx: &mut Context<'_>, d: &Delegation) -> Result<()> {
     let del = crate::addr::acc_from_string(&d.delegator_address)?;
     let val = crate::addr::val_from_string(&d.validator_address)?;
     let keys = keys::delegation_keys(ctx.sdk_version().store_layout(), &del, &val);
-    ctx.set(STORE_KEY, keys.primary, d.encode())?;
-    if let Some(index) = keys.by_validator {
-        ctx.set(STORE_KEY, index, Vec::new())?;
+    for (key, value) in keys.into_writes(d.encode()) {
+        ctx.set(STORE_KEY, key, value)?;
     }
     Ok(())
 }
@@ -404,9 +403,8 @@ pub fn remove_delegation(ctx: &mut Context<'_>, d: &Delegation) -> Result<()> {
     let val = crate::addr::val_from_string(&d.validator_address)?;
     hooks::hooks().before_delegation_removed(ctx, &del, &val)?;
     let keys = keys::delegation_keys(ctx.sdk_version().store_layout(), &del, &val);
-    ctx.delete(STORE_KEY, &keys.primary)?;
-    if let Some(index) = keys.by_validator {
-        ctx.delete(STORE_KEY, &index)?;
+    for key in keys.into_keys() {
+        ctx.delete(STORE_KEY, &key)?;
     }
     Ok(())
 }
