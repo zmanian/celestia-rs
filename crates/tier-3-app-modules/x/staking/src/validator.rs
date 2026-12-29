@@ -315,6 +315,9 @@ pub fn apply_and_return_validator_set_updates(
 
 /// `UnbondAllMatureValidators`.
 pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
+    use cosmos_sdk_coins::staking::{ValidatorQueue, ValidatorStep};
+
+    let queue = ValidatorQueue::for_sdk(ctx.sdk_version());
     let block_time = ctx.header.time;
     let block_height = ctx.header.height;
     let block_time_bytes = sdk::time::format_time_bytes(&block_time);
@@ -344,20 +347,25 @@ pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
                     "unexpected validator in unbonding queue; status was not unbonding",
                 ));
             }
-            if v.unbonding_on_hold_ref_count == 0 {
-                for &id in &v.unbonding_ids {
-                    store::delete_unbonding_index(ctx, id)?;
+            let Some(completion) =
+                queue.completion(v.unbonding_on_hold_ref_count, &v.unbonding_ids)
+            else {
+                continue;
+            };
+            for step in completion.steps(v.delegator_shares.is_zero()) {
+                match step {
+                    ValidatorStep::DeleteIndex(id) => store::delete_unbonding_index(ctx, id)?,
+                    ValidatorStep::StoreUnbonded => {
+                        v.status = BondStatus::Unbonded;
+                        store::set_validator(ctx, &v)?;
+                    }
+                    ValidatorStep::RemoveValidator => remove_validator(ctx, &v.operator()?)?,
+                    ValidatorStep::Dequeue => store::delete_validator_queue(ctx, &v)?,
                 }
-                // UnbondingToUnbonded -> completeUnbondingValidator
-                v.status = BondStatus::Unbonded;
-                store::set_validator(ctx, &v)?;
-                if v.delegator_shares.is_zero() {
-                    remove_validator(ctx, &v.operator()?)?;
-                } else {
-                    v.unbonding_ids.clear();
-                }
-                store::delete_validator_queue(ctx, &v)?;
             }
+        }
+        if queue == ValidatorQueue::WholeBatch {
+            ctx.delete(STORE_KEY, &k)?;
         }
     }
     Ok(())
