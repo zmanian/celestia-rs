@@ -2,7 +2,7 @@
 //! `ValidateBasic`, timeout height, memo and tx-size gas.
 
 use cosmos_sdk_gas::ante::{charge_size, simulated_signature_bytes};
-use cosmos_sdk_types::tx::{Phase, Rules};
+use cosmos_sdk_types::tx::{self, BasicError, Fee, FeeAmount, Phase, Rules};
 use sdk::Context;
 use sdk::error::sdk as errs;
 use sdk::tx::Tx;
@@ -15,7 +15,7 @@ use crate::{Fail, R, consume_gas, internal, is_recheck_tx};
 /// `appconsts.TxSizeCostPerByte`.
 pub const TX_SIZE_COST_PER_BYTE: u64 = 10;
 /// `types.MaxGasWanted`.
-pub const MAX_GAS_WANTED: u64 = (1 << 63) - 1;
+pub use cosmos_sdk_types::tx::MAX_GAS_WANTED;
 
 /// `CircuitBreakerDecorator` (cosmossdk.io/x/circuit v0.1.1 `ante`).
 pub fn circuit_breaker(ctx: &mut Context<'_>, tx: &Tx, deps: &impl AnteDeps) -> R<()> {
@@ -54,49 +54,52 @@ pub fn validate_basic(ctx: &Context<'_>, tx: &Tx) -> R<()> {
     if is_recheck_tx(ctx.mode) {
         return Ok(());
     }
-    // tx.ValidateBasic
-    let Some(fee) = &tx.auth_info.fee else {
-        return Err(internal("missing fee").into());
-    };
-    if fee.gas_limit > MAX_GAS_WANTED {
-        return Err(errs::invalid_request(format!(
-            "invalid gas supplied; {} > {MAX_GAS_WANTED}",
-            fee.gas_limit
+    let fee = tx.auth_info.fee.as_ref().map(|fee| Fee {
+        gas_limit: fee.gas_limit,
+        amounts: fee.amount.iter().map(|coin| fee_amount(&coin.amount)),
+        payer: &fee.payer,
+    });
+    tx::validate_basic(
+        fee,
+        tx.signatures.len(),
+        |payer| {
+            txview::acc_address_from_bech32(payer)
+                .map(|_| ())
+                .map_err(|e| {
+                    errs::invalid_address(format!("Invalid fee payer address ({})", e.log)).into()
+                })
+        },
+        || Ok(txview::signers(tx)?.len()),
+    )
+    .map_err(|error| basic_error(error, tx))
+}
+
+/// Classify decoded amounts without retaining an integer for every coin.
+fn fee_amount(raw: &str) -> R<FeeAmount> {
+    Ok(match coin_amount(raw)? {
+        None => FeeAmount::Nil,
+        Some(n) if n.is_negative() => FeeAmount::Negative,
+        Some(_) => FeeAmount::Nonnegative,
+    })
+}
+
+/// Keep the app's registered error codes and the original decoder failures.
+fn basic_error(error: BasicError<Fail>, tx: &Tx) -> Fail {
+    match error {
+        BasicError::MissingFee => internal("missing fee").into(),
+        BasicError::InvalidGas(limit) => {
+            errs::invalid_request(format!("invalid gas supplied; {limit} > {MAX_GAS_WANTED}"))
+                .into()
+        }
+        BasicError::NilAmount => errs::insufficient_fee("invalid fee provided: null").into(),
+        BasicError::NegativeAmount => crate::fee::negative_fee(tx),
+        BasicError::NoSignatures => errs::no_signatures("").into(),
+        BasicError::WrongCount { expected, actual } => errs::unauthorized(format!(
+            "wrong number of signers; expected {expected}, got {actual}"
         ))
-        .into());
+        .into(),
+        BasicError::InvalidPayer(e) | BasicError::Decode(e) => e,
     }
-    let mut amounts = Vec::with_capacity(fee.amount.len());
-    for c in &fee.amount {
-        amounts.push(coin_amount(&c.amount)?);
-    }
-    if amounts.iter().any(Option::is_none) {
-        return Err(errs::insufficient_fee("invalid fee provided: null").into());
-    }
-    if amounts.iter().flatten().any(math::Int::is_negative) {
-        let coins = fee.amount.iter().zip(amounts.iter().flatten());
-        let coins: Vec<_> = coins.map(|(c, a)| format!("{a}{}", c.denom)).collect();
-        let log = format!("invalid fee provided: {}", coins.join(","));
-        return Err(errs::insufficient_fee(log).into());
-    }
-    if !fee.payer.is_empty()
-        && let Err(e) = txview::acc_address_from_bech32(&fee.payer)
-    {
-        return Err(errs::invalid_address(format!("Invalid fee payer address ({})", e.log)).into());
-    }
-    if tx.signatures.is_empty() {
-        return Err(errs::no_signatures("").into());
-    }
-    // wrapper: signer count must match signature count.
-    let signers = txview::signers(tx)?;
-    if tx.signatures.len() != signers.len() {
-        return Err(errs::unauthorized(format!(
-            "wrong number of signers; expected {}, got {}",
-            signers.len(),
-            tx.signatures.len()
-        ))
-        .into());
-    }
-    Ok(())
 }
 
 /// Phase for the timeout decorators on a committed header. Simulations
