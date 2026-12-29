@@ -1,13 +1,14 @@
 //! Slashing (`keeper/slash.go`).
 
+use cosmos_sdk_coins::staking::{PowerReduction, validator_slash};
 use math::{Int, LegacyDec};
 use sdk::{Context, Result};
 
 use crate::delegation::unbond;
+use crate::hooks;
 use crate::store;
 use crate::types::{BondStatus, Redelegation, UnbondingDelegation, Validator, math_err};
 use crate::validator::{burn_bonded_tokens, burn_not_bonded_tokens, remove_validator_tokens};
-use crate::{hooks, types};
 
 /// `Slash`: returns the burned amount.
 pub fn slash(
@@ -25,11 +26,9 @@ pub fn slash(
             "attempted to slash with a negative slash factor: {slash_factor}"
         )));
     }
-    let amount = types::tokens_from_consensus_power(power)?;
-    let slash_amount = LegacyDec::from_int(&amount)
-        .checked_mul(slash_factor)
-        .map_err(math_err)?
-        .truncate_int();
+    let slash_amount = PowerReduction::default()
+        .slash_target(power, slash_factor)
+        .map_err(math_err)?;
 
     let Some(validator) = store::get_validator_by_cons_addr(ctx, cons)? else {
         // Go logs a warning and ignores the slash.
@@ -45,7 +44,7 @@ pub fn slash(
     let h = hooks::hooks();
     let _ = h.before_validator_modified(ctx, &op);
 
-    let mut remaining = slash_amount.clone();
+    let mut remaining = slash_amount;
     let height = ctx.header.height;
     if infraction_height > height {
         return Err(sdk::error::internal(format!(
@@ -69,35 +68,36 @@ pub fn slash(
         }
     }
 
-    let mut to_burn = if remaining < validator.tokens {
-        remaining
-    } else {
-        validator.tokens.clone()
-    };
-    if to_burn.is_negative() {
-        to_burn = Int::zero();
-    }
-    if to_burn.is_zero() {
+    settle_validator(ctx, validator, &op, remaining, h.as_ref())
+}
+
+// Historical stake is accounted for by the release-specific scans.
+// The SDK then caps the remaining charge against the validator's stake.
+fn settle_validator(
+    ctx: &mut Context<'_>,
+    validator: Validator,
+    op: &[u8],
+    remaining: Int,
+    hooks: &dyn hooks::StakingHooks,
+) -> Result<Int> {
+    let Some(plan) =
+        validator_slash(ctx.sdk_version(), remaining, &validator.tokens).map_err(math_err)?
+    else {
         return Ok(Int::zero());
-    }
-
-    if validator.tokens.is_positive() {
-        let mut fraction = LegacyDec::from_int(&to_burn)
-            .checked_quo_round_up(&LegacyDec::from_int(&validator.tokens))
-            .map_err(math_err)?;
-        if fraction > LegacyDec::one() {
-            fraction = LegacyDec::one();
+    };
+    if let Some(fraction) = plan.fraction {
+        let result = hooks.before_validator_slashed(ctx, op, &fraction);
+        if ctx.is_sdk_v046() {
+            keep_panic(result)?;
         }
-        let _ = h.before_validator_slashed(ctx, &op, &fraction);
     }
-
-    let validator = remove_validator_tokens(ctx, validator, &to_burn)?;
-    match validator.status {
-        BondStatus::Bonded => burn_bonded_tokens(ctx, &to_burn)?,
-        BondStatus::Unbonding | BondStatus::Unbonded => burn_not_bonded_tokens(ctx, &to_burn)?,
-        BondStatus::Unspecified => return Err(sdk::error::go_panic("invalid validator status")),
-    }
-    Ok(to_burn)
+    let validator = remove_validator_tokens(ctx, validator, &plan.burn)?;
+    let pool = validator
+        .status
+        .pool()
+        .ok_or_else(|| sdk::error::go_panic("invalid validator status"))?;
+    crate::validator::burn_tokens(ctx, pool, &plan.burn)?;
+    Ok(plan.burn)
 }
 
 /// `SlashUnbondingDelegation`.
@@ -247,11 +247,9 @@ fn slash_v046(
             "attempted to slash with a negative slash factor: {slash_factor}"
         )));
     }
-    let amount = types::tokens_from_consensus_power(power)?;
-    let slash_amount = LegacyDec::from_int(&amount)
-        .checked_mul(slash_factor)
-        .map_err(math_err)?
-        .truncate_int();
+    let slash_amount = PowerReduction::default()
+        .slash_target(power, slash_factor)
+        .map_err(math_err)?;
     let Some(validator) = store::get_validator_by_cons_addr(ctx, cons)? else {
         // Go logs a warning and ignores the slash.
         return Ok(Int::zero());
@@ -289,31 +287,7 @@ fn slash_v046(
         }
     }
 
-    // `MinInt(remaining, tokens)`, then `MaxInt(.., 0)`.
-    let mut to_burn = if remaining < validator.tokens {
-        remaining
-    } else {
-        validator.tokens.clone()
-    };
-    if to_burn.is_negative() {
-        to_burn = Int::zero();
-    }
-    if validator.tokens.is_positive() {
-        let mut fraction = LegacyDec::from_int(&to_burn)
-            .checked_quo_round_up(&LegacyDec::from_int(&validator.tokens))
-            .map_err(math_err)?;
-        if fraction > LegacyDec::one() {
-            fraction = LegacyDec::one();
-        }
-        keep_panic(h.before_validator_slashed(ctx, &op, &fraction))?;
-    }
-    let validator = remove_validator_tokens(ctx, validator, &to_burn)?;
-    match validator.status {
-        BondStatus::Bonded => burn_bonded_tokens(ctx, &to_burn)?,
-        BondStatus::Unbonding | BondStatus::Unbonded => burn_not_bonded_tokens(ctx, &to_burn)?,
-        BondStatus::Unspecified => return Err(sdk::error::go_panic("invalid validator status")),
-    }
-    Ok(to_burn)
+    settle_validator(ctx, validator, &op, remaining, h.as_ref())
 }
 
 /// A hook's result in a v0.46 `Slash`: Go drops the returned error, but a
