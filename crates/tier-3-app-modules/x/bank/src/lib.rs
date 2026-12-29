@@ -219,6 +219,17 @@ pub fn locked_coins(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
     }
 }
 
+/// Single-denomination spendable balance. Read the balance before the
+/// account to preserve keeper gas order. An excess lock raises a Go panic
+/// here even when a send would instead return insufficient funds.
+pub fn spendable_coin(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<Coin> {
+    let mut balance = get_balance(ctx, addr, denom)?;
+    let locked = locked_coins(ctx, addr)?.amount_of(denom);
+    balance.amount = cosmos_sdk_coins::bank::spendable_coin(&balance.amount, &locked)
+        .map_err(|error| sdk::error::go_panic(error.to_string()))?;
+    Ok(balance)
+}
+
 /// `SpendableCoins`: balances minus locked coins (empty if negative).
 pub fn spendable_coins(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
     let total = get_all_balances(ctx, addr)?;

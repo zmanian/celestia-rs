@@ -165,13 +165,7 @@ fn spendable_balance_by_denom(
 ) -> QResult<QuerySpendableBalanceByDenomResponse> {
     let addr = address(&req.address)?;
     validate_denom(&req.denom)?;
-    let balance = balance_amount(ctx, &addr, &req.denom)?;
-    let locked = x_bank::locked_coins(ctx, &addr)?.amount_of(&req.denom);
-    let amount = balance
-        .checked_sub(&locked)
-        .ok()
-        .filter(|a| !a.is_negative())
-        .unwrap_or_else(Amount::zero);
+    let amount = x_bank::spendable_coin(ctx, &addr, &req.denom)?.amount;
     Ok(QuerySpendableBalanceByDenomResponse {
         balance: Some(coin(&req.denom, &amount)),
     })
@@ -398,6 +392,46 @@ mod gas_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The single-denomination query returns zero for a fully locked
+    // account, but Coin.SubAmount panics if the lock exceeds the balance.
+    #[test]
+    fn spendable_denom_distinguishes_exact_and_excess_locks() {
+        use celestia_proto::cosmos::auth::v1beta1::BaseAccount;
+        use celestia_proto::cosmos::vesting::v1beta1::{BaseVestingAccount, DelayedVestingAccount};
+        use sdk::coins::Coin as BankCoin;
+
+        let mut stores = sdk::MultiStore::new();
+        stores.mount(STORE, sdk::Kind::Iavl).unwrap();
+        stores.mount(x_auth::STORE_KEY, sdk::Kind::Iavl).unwrap();
+        let mut ctx = Context::new(&mut stores, sdk::Header::default(), sdk::ExecMode::Finalize);
+        let owner = [7; 20];
+        let address = x_auth::bech32(&owner).unwrap();
+        let request = || QuerySpendableBalanceByDenomRequest {
+            address: address.clone(),
+            denom: "utia".to_owned(),
+        };
+        let account = x_auth::Account::DelayedVesting(DelayedVestingAccount {
+            base_vesting_account: Some(BaseVestingAccount {
+                base_account: Some(BaseAccount {
+                    address: address.clone(),
+                    ..Default::default()
+                }),
+                original_vesting: vec![BankCoin::new("utia", 10).to_proto()],
+                end_time: i64::MAX,
+                ..Default::default()
+            }),
+        });
+        x_auth::set_account(&mut ctx, &account).unwrap();
+        for (total, expected) in [(17, "7"), (10, "0")] {
+            x_bank::set_balance(&mut ctx, &owner, &BankCoin::new("utia", total)).unwrap();
+            let response = spendable_balance_by_denom(&mut ctx, request()).unwrap();
+            assert_eq!(response.balance.unwrap().amount, expected);
+        }
+        x_bank::set_balance(&mut ctx, &owner, &BankCoin::new("utia", 9)).unwrap();
+        let err = spendable_balance_by_denom(&mut ctx, request()).unwrap_err();
+        assert!(matches!(err,QueryError::Panic(log) if log=="negative coin amount"));
+    }
 
     // The Celestia SDK has no bank offset. A key in that namespace cannot
     // change its supply, even if the bytes would fail amount decoding.
