@@ -233,24 +233,8 @@ pub fn set_all_client_metadata(
 ///
 /// Mirrors the regex `^.*[^\n-]-{1}[1-9][0-9]*$`.
 pub fn parse_chain_id(chain_id: &str) -> Result<u64> {
-    let Some((head, rev)) = chain_id.rsplit_once('-') else {
-        return Ok(0);
-    };
-    let rev_ok = rev
-        .as_bytes()
-        .first()
-        .is_some_and(|b| (b'1'..=b'9').contains(b))
-        && rev.bytes().all(|b| b.is_ascii_digit());
-    let head_ok = !head.contains('\n') && head.chars().last().is_some_and(|c| c != '-');
-    if !(rev_ok && head_ok) {
-        return Ok(0);
-    }
-    // Go panics here (`ErrPanic` once baseapp recovers it).
-    rev.parse::<u64>().map_err(|_| {
-        sdk::error::go_panic(format!(
-            "regex allowed non-number value as last split element for chainID: {chain_id}"
-        ))
-    })
+    cosmos_sdk_ibc::revision::parse_chain_id(chain_id)
+        .map_err(|error| sdk::error::go_panic(error.to_string()))
 }
 
 /// `GetSelfHeight`: `(ParseChainID(chain_id), block height)`.
@@ -527,29 +511,20 @@ impl Status {
     }
 }
 
-/// `IsRevisionFormat`: `^.*[^\n-]-{1}[1-9][0-9]*$`.
-#[must_use]
-pub fn is_revision_format(chain_id: &str) -> bool {
-    let Some((head, rev)) = chain_id.rsplit_once('-') else {
-        return false;
-    };
-    let rev_ok = rev
-        .as_bytes()
-        .first()
-        .is_some_and(|b| (b'1'..=b'9').contains(b))
-        && rev.bytes().all(|b| b.is_ascii_digit());
-    let head_ok = !head.contains('\n') && head.chars().last().is_some_and(|c| c != '-');
-    rev_ok && head_ok
-}
+pub use cosmos_sdk_ibc::revision::is_revision_format;
 
-/// `SetRevisionNumber` (callers check `is_revision_format` first).
+/// Celestia's modern and legacy keepers format the revision through a
+/// signed 64-bit integer. The caller checks the original chain ID first.
 #[must_use]
 pub fn set_revision_number(chain_id: &str, revision: u64) -> String {
-    let mut parts: Vec<String> = chain_id.split('-').map(str::to_owned).collect();
-    if let Some(last) = parts.last_mut() {
-        *last = revision.to_string();
-    }
-    parts.join("-")
+    set_revision_number_for(crate::host::DEFAULT_HOST, chain_id, revision)
+}
+
+/// Keep the original chain ID if the client does not use revision suffixes.
+#[must_use]
+pub fn set_revision_number_for(ibc: crate::host::IbcGo, chain_id: &str, revision: u64) -> String {
+    ibc.set_revision_number(chain_id, revision)
+        .unwrap_or_else(|| chain_id.to_owned())
 }
 
 /// Latest height of a packed client state.

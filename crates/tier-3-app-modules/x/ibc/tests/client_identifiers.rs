@@ -32,3 +32,16 @@ fn keeper_client_ids_preserve_the_go_error_codes() {
         assert!(err.log.ends_with(": invalid identifier"));
     }
 }
+
+// Celestia's v6 and v8 keepers use strconv.Itoa(int(revision)) on
+// 64-bit hosts. The Gaia host uses FormatUint for the same suffix.
+#[test]
+fn header_revision_formatting_follows_the_host() {
+    use x_ibc::client::{parse_chain_id, set_revision_number, set_revision_number_for};
+    use x_ibc::host::IbcGo;
+    let revision = parse_chain_id("test-18446744073709551615").unwrap();
+    assert_eq!(revision, u64::MAX);
+    assert_eq!(set_revision_number("test-9", revision), "test--1");
+    let id = set_revision_number_for(IbcGo::V10, "test-9", revision);
+    assert_eq!(id, "test-18446744073709551615");
+}
