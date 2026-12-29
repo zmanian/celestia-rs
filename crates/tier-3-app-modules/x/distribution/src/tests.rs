@@ -743,3 +743,23 @@ fn removal_keeps_other_validators_and_pays_fractional_dust_before_cleanup() {
         assert_eq!(ctx.get(crate::STORE_KEY, &key).unwrap(), Some(vec![1]));
     }
 }
+
+// Empty rewards and commission are stored values. Check presence directly
+// because the public getters also return zero for absent records.
+#[test]
+fn initial_rewards_are_visible_before_the_first_delegation() {
+    let mut m = MultiStore::new();
+    m.mount(crate::STORE_KEY, Kind::Iavl).unwrap();
+    let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [5; 20];
+    crate::keeper::initialize_validator(&mut ctx, &op).unwrap();
+    let history = store::get_historical(&mut ctx, &op, 0).unwrap();
+    assert_eq!(history.reference_count, 1);
+    assert!(history.cumulative_reward_ratio.is_zero());
+    let current = store::get_current(&mut ctx, &op).unwrap();
+    assert_eq!(current.period, 1);
+    assert!(current.rewards.is_zero());
+    for key in [store::commission_key(&op), store::outstanding_key(&op)] {
+        assert_eq!(ctx.get(crate::STORE_KEY, &key).unwrap(), Some(Vec::new()));
+    }
+}

@@ -45,25 +45,11 @@ fn staking_delegation(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Result<D
 
 /// `initializeValidator`.
 pub fn initialize_validator(ctx: &mut Context<'_>, val: &[u8]) -> Result<()> {
-    store::set_historical(
-        ctx,
-        val,
-        0,
-        &HistoricalRewards {
-            cumulative_reward_ratio: DecCoins::new(),
-            reference_count: 1,
-        },
-    )?;
-    store::set_current(
-        ctx,
-        val,
-        &CurrentRewards {
-            rewards: DecCoins::new(),
-            period: 1,
-        },
-    )?;
-    store::set_commission(ctx, val, &DecCoins::new())?;
-    store::set_outstanding(ctx, val, &DecCoins::new())
+    let field = sdk::codec::length_prefixed(val);
+    for (key, value) in cosmos_sdk_store::distribution::initial_validator_rewards(&field) {
+        ctx.set(crate::STORE_KEY, key, value)?;
+    }
+    Ok(())
 }
 
 /// `IncrementValidatorPeriod`: returns the period that just ended.
