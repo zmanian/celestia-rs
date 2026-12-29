@@ -189,6 +189,21 @@ mod tests {
         assert_eq!(n, 9_998 + 4);
     }
 
+    /// Consecutive Decode calls read adjacent numbers as separate documents.
+    #[test]
+    fn streaming_numbers_keep_their_scanned_span() {
+        for (stream, first, remaining) in [
+            ("01", "0", "1"),
+            ("  1-2", "1", "-2"),
+            (" -2.5e3-0.5", "-2.5e3", "-0.5"),
+        ] {
+            let value = parse_first(stream.as_bytes()).unwrap();
+            assert!(matches!(&value.kind, Kind::Number(n) if n == first));
+            assert_eq!(&stream[value.span.clone()], first);
+            assert_eq!(&stream[value.span.end..], remaining);
+        }
+    }
+
     #[test]
     fn decoder_first_value() {
         assert_eq!(first_value(b"  {\"a\":1} x").unwrap().span, 2..9);

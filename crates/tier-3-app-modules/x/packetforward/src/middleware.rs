@@ -135,11 +135,13 @@ fn is_v12(ctx: &Context<'_>) -> bool {
 /// The PFM release of the executing app version: the Celestia fork from
 /// app version 12, upstream v8.2.0 before.
 fn pfm(ctx: &Context<'_>) -> Pfm {
-    if is_v12(ctx) {
-        Pfm::Fork
+    use cosmos_sdk_ibc::forward::PacketForwardVersion;
+    let release = if is_v12(ctx) {
+        PacketForwardVersion::CelestiaV8_2_1
     } else {
-        Pfm::Upstream
-    }
+        PacketForwardVersion::UpstreamV8_2_0
+    };
+    Pfm::for_release(release)
 }
 
 /// `GetReceiver`: `bech32(address.Hash(ModuleName, "<channel>/<sender>")[:20])`.

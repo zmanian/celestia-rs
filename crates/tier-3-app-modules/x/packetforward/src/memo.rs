@@ -16,54 +16,10 @@
 //! than [`MAX_FORWARD_MEMO_LENGTH`].
 
 use gojson::{Kind, Value};
-use x_ibc::gojson::{escape_string, format_float};
 
 /// The Go form of a decoded (valid UTF-8) JSON string.
 fn go(s: &str) -> String {
     gostr::from_go_bytes(s.as_bytes()).into_owned()
-}
-
-/// `orderedmap` normalization: last value wins, a repeated key moves to the
-/// end.
-fn dedup(members: &[(String, Value)]) -> Vec<(&str, &Value)> {
-    // Scan backwards so the first occurrence seen is the one Go retains.
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for (key, value) in members.iter().rev() {
-        if seen.insert(key.as_str()) {
-            out.push((key.as_str(), value));
-        }
-    }
-    out.reverse();
-    out
-}
-
-/// A number literal as Go's `interface{}` decoding reads it: `None` when it
-/// does not fit a `float64` (`strconv.ParseFloat` range error).
-fn float64(lit: &str) -> Option<f64> {
-    lit.parse::<f64>().ok().filter(|f| f.is_finite())
-}
-
-/// `json.Marshal` of the `interface{}` / `OrderedMap` tree (a Go form);
-/// `None` when a number does not fit a `float64` (Go's decode fails).
-fn marshal_ordered(v: &Value) -> Option<String> {
-    Some(match &v.kind {
-        Kind::Null => "null".into(),
-        Kind::Bool(b) => b.to_string(),
-        Kind::Number(lit) => format_float(float64(lit)?),
-        Kind::String(s) => escape_string(&go(s)),
-        Kind::Array(items) => {
-            let parts: Option<Vec<String>> = items.iter().map(marshal_ordered).collect();
-            format!("[{}]", parts?.join(","))
-        }
-        Kind::Object(members) => {
-            let parts: Option<Vec<String>> = dedup(members)
-                .into_iter()
-                .map(|(k, v)| marshal_ordered(v).map(|s| format!("{}:{s}", escape_string(&go(k)))))
-                .collect();
-            format!("{{{}}}", parts?.join(","))
-        }
-    })
 }
 
 /// `json.Marshal`'s `appendCompact` (HTML escaping on) of a marshaler's
@@ -77,56 +33,20 @@ pub fn compact(raw: &[u8]) -> Result<String, String> {
 /// `json.Marshal(metadata.Next)` for a `JSONObject` decoded from `v` (a
 /// value of `src`).
 fn marshal_next(v: &Value, src: &[u8]) -> Result<String, String> {
-    let primitive: Vec<u8> = match &v.kind {
-        Kind::Object(_) => match marshal_ordered(v) {
-            Some(s) => return Ok(s),
-            None => src[v.span.clone()].to_vec(),
-        },
-        Kind::String(s) => s.as_bytes().to_vec(),
-        // `JSONObject.UnmarshalJSON("null")` leaves an empty primitive.
-        Kind::Null => Vec::new(),
-        _ => src[v.span.clone()].to_vec(),
-    };
-    compact(&primitive)
-        .map_err(|e| format!("json: error calling MarshalJSON for type *types.JSONObject: {e}"))
+    cosmos_sdk_ibc::forward::marshal_next(v, src).map(gostr::from_go_vec)
 }
 
 /// The keeper's retry path: `json.Unmarshal(memo, metadata.Next)` (`Err`:
 /// its error) and then `json.Marshal(metadata.Next)` (the inner result).
 pub fn unmarshal_next(memo: &str) -> Result<Result<String, String>, String> {
     let src = gostr::to_go_bytes(memo);
-    gojson::on_large_stack(src.len(), || {
-        let v = gojson::parse(&src)?;
-        Ok(marshal_next(&v, &src))
-    })
+    let v = gojson::parse(&src)?;
+    Ok(marshal_next(&v, &src))
 }
 
 pub use sdk::time::parse_duration;
 
-/// Go's `int64(f)` on amd64 (out of range and NaN give `MinInt64`).
-#[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the range check above keeps the cast exact, like Go int64(f) on amd64"
-)]
-pub fn go_f64_to_i64(f: f64) -> i64 {
-    // NaN is outside the range.
-    if (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&f) {
-        f.trunc() as i64
-    } else {
-        i64::MIN
-    }
-}
-
-/// The packet-forward-middleware release that handles a memo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pfm {
-    /// Upstream v8.2.0 (app versions before 12).
-    Upstream,
-    /// The Celestia fork of v8.2.0 (celestiaorg/ibc-apps#3), from app
-    /// version 12.
-    Fork,
-}
+pub use cosmos_sdk_ibc::forward::{MemoRules as Pfm, go_f64_to_i64};
 
 /// The fork's limit on a forward memo at receive:
 /// `transfertypes.MaximumMemoLength`, in Go bytes.
@@ -137,10 +57,6 @@ const FORWARD_TIMEOUT_NS_MAX: i64 = 86_400_000_000_000;
 
 /// celestia-app v12 `maxPFMForwardRetries`.
 const FORWARD_RETRIES_MAX: u8 = 10;
-
-/// 2^63: the fork accepts a numeric timeout `v` (a `float64`) only when
-/// `-2^63 <= v < 2^63` (`maxDurationFloat`).
-const MAX_DURATION_FLOAT: f64 = 9_223_372_036_854_775_808.0;
 
 /// `types.ForwardMetadata`.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -202,21 +118,7 @@ fn decode_forward(
         } else if field_is(k, "channel") {
             string_field(&mut m.channel, "channel", &mut save);
         } else if field_is(k, "timeout") {
-            m.timeout = match &v.kind {
-                Kind::Number(lit) => {
-                    let Some(f) = float64(lit) else {
-                        return Err(format!(
-                            "json: cannot unmarshal number {lit} into Go value of type float64"
-                        ));
-                    };
-                    if pfm == Pfm::Fork && !(-MAX_DURATION_FLOAT..MAX_DURATION_FLOAT).contains(&f) {
-                        return Err("invalid duration: number out of range".into());
-                    }
-                    go_f64_to_i64(f)
-                }
-                Kind::String(s) => parse_duration(s)?,
-                _ => return Err("invalid duration".into()),
-            };
+            m.timeout = pfm.duration(v)?;
         } else if field_is(k, "retries") {
             match &v.kind {
                 Kind::Null => m.retries = None,
@@ -243,14 +145,11 @@ fn decode_forward(
                 }
             }
         } else if field_is(k, "next") {
-            m.next = match (&v.kind, pfm) {
-                (Kind::Null, _) => None,
-                (_, Pfm::Upstream) => Some(marshal_next(v, src)),
-                // `JSONObject.UnmarshalJSON`: a string's unquoted content,
-                // else the value's bytes.
-                (Kind::String(s), Pfm::Fork) => Some(Ok(go(s))),
-                (_, Pfm::Fork) => Some(Ok(gostr::from_go_bytes(&src[v.span.clone()]).into_owned())),
-            };
+            // Retain a marshal error until the keeper sends the next packet.
+            m.next = pfm
+                .next_memo(v, src)
+                .transpose()
+                .map(|result| result.map(gostr::from_go_vec));
         }
     }
     Ok(())
@@ -280,10 +179,10 @@ pub fn classify(memo: &str) -> Memo {
 #[must_use]
 pub fn classify_as(memo: &str, pfm: Pfm) -> Memo {
     let src = gostr::to_go_bytes(memo);
-    gojson::on_large_stack(src.len(), || match forward_root(&src) {
+    match forward_root(&src) {
         None => Memo::NotForward,
         Some(root) => decode_metadata(&root, &src, pfm),
-    })
+    }
 }
 
 /// What `OnRecvPacket` does with a memo before it receives any funds.
@@ -304,30 +203,28 @@ pub enum Recv {
 #[must_use]
 pub fn on_recv(memo: &str, pfm: Pfm) -> Recv {
     let src = gostr::to_go_bytes(memo);
-    gojson::on_large_stack(src.len(), || {
-        let Some(root) = forward_root(&src) else {
-            return Recv::NotForward;
-        };
-        // The fork checks `len(data.Memo)` before it decodes the metadata.
-        if pfm == Pfm::Fork && src.len() > MAX_FORWARD_MEMO_LENGTH {
-            return Recv::Error(format!(
-                "forward memo length {} exceeds {MAX_FORWARD_MEMO_LENGTH} bytes",
-                src.len()
-            ));
-        }
-        match decode_metadata(&root, &src, pfm) {
-            Memo::NotForward => Recv::NotForward,
-            Memo::ParseError(e) => Recv::Error(format!("error parsing forward metadata: {e}")),
-            Memo::NilForward => match pfm {
-                Pfm::Upstream => Recv::NilForwardPanic,
-                Pfm::Fork => Recv::Error("forward metadata is null".into()),
-            },
-            Memo::Forward(m) => match validate_as(&m, pfm) {
-                Ok(()) => Recv::Forward(m),
-                Err(e) => Recv::Error(e),
-            },
-        }
-    })
+    let Some(root) = forward_root(&src) else {
+        return Recv::NotForward;
+    };
+    // The fork checks `len(data.Memo)` before it decodes the metadata.
+    if pfm == Pfm::Fork && src.len() > MAX_FORWARD_MEMO_LENGTH {
+        return Recv::Error(format!(
+            "forward memo length {} exceeds {MAX_FORWARD_MEMO_LENGTH} bytes",
+            src.len()
+        ));
+    }
+    match decode_metadata(&root, &src, pfm) {
+        Memo::NotForward => Recv::NotForward,
+        Memo::ParseError(e) => Recv::Error(format!("error parsing forward metadata: {e}")),
+        Memo::NilForward => match pfm {
+            Pfm::Upstream => Recv::NilForwardPanic,
+            Pfm::Fork => Recv::Error("forward metadata is null".into()),
+        },
+        Memo::Forward(m) => match validate_as(&m, pfm) {
+            Ok(()) => Recv::Forward(m),
+            Err(e) => Recv::Error(e),
+        },
+    }
 }
 
 /// celestia-app v12 `checkForwardLimits`: an error if the middleware would
@@ -368,30 +265,14 @@ pub fn retry_next(memo: &str, pfm: Pfm) -> Result<Option<Result<String, String>>
     }
 }
 
-/// PFM's forward check on a memo that `json.Unmarshal` accepted
-/// (`gojson::parse`): the map decode `json.Unmarshal(memo,
-/// &map[string]interface{})` succeeds (an object, every number a
-/// `float64`) and `d["forward"] != nil` (the last exact `forward` key wins).
-fn is_forward_memo(root: &Value) -> bool {
-    let Kind::Object(members) = &root.kind else {
-        return false;
-    };
-    if !root.all(|v| !matches!(&v.kind, Kind::Number(n) if float64(n).is_none())) {
-        return false;
-    }
-    members
-        .iter()
-        .rev()
-        .find(|(k, _)| k == "forward")
-        .is_some_and(|(_, v)| !matches!(v.kind, Kind::Null))
-}
-
 /// `json.Unmarshal(memo, &map[string]interface{})` and the forward check:
 /// the decoded memo when PFM treats it as a forward memo. Valid JSON
 /// nested at most 10 000 levels, an object (`null` leaves a nil map),
 /// every number a `float64`.
 fn forward_root(src: &[u8]) -> Option<Value> {
-    gojson::parse(src).ok().filter(is_forward_memo)
+    gojson::parse(src)
+        .ok()
+        .filter(|root| cosmos_sdk_ibc::forward::forward_field(root).is_some())
 }
 
 /// `json.Unmarshal(memo, &PacketMetadata{})` of a forward memo.
@@ -558,6 +439,17 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(next, r#"{"c":3,"b":4,"a":5}"#);
+    }
+
+    /// Objects in the next memo keep their last-key order at every depth.
+    #[test]
+    fn ordered_next_retains_duplicate_positions_and_go_strings() {
+        let next = r#"{"z":1,"b":[{"a":"old","y":2,"a":"\udbff\udfa6"}],"z":-0.0}"#;
+        let encoded = unmarshal_next(next).unwrap().unwrap();
+        assert_eq!(
+            gostr::to_go_bytes(&encoded),
+            "{\"b\":[{\"y\":2,\"a\":\"\u{10ffa6}\"}],\"z\":-0}".as_bytes()
+        );
     }
 
     /// Forwarded objects use Go number encoding even when they contain arrays.
