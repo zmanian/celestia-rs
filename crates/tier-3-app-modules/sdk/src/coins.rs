@@ -5,6 +5,7 @@
 use std::fmt;
 
 use celestia_proto::cosmos::base::v1beta1 as pb;
+pub use cosmos_sdk_coins::CoinTotals;
 use cosmos_sdk_types::{DenomError, DenomRules};
 
 use crate::error::{Result, sdk};
@@ -198,6 +199,17 @@ impl fmt::Display for Coin {
 /// Sorted, de-duplicated, non-zero coins (`sdk.Coins`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Coins(pub Vec<Coin>);
+
+impl From<CoinTotals> for Coins {
+    fn from(totals: CoinTotals) -> Self {
+        Self(
+            totals
+                .into_iter()
+                .map(|(denom, amount)| Coin::with_amount(denom, amount))
+                .collect(),
+        )
+    }
+}
 
 /// `sdk.NewCoins`: removes zero amounts, sorts, then panics on invalid
 /// denominations, duplicates or non-positive amounts. This differs from

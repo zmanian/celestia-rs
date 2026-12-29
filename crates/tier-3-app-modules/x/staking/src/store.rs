@@ -4,7 +4,7 @@
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::base::v1beta1::IntProto;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_store::staking::{UnbondingId, UnbondingKind};
+use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, UnbondingKind};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::Timestamp;
@@ -627,10 +627,9 @@ pub fn insert_red_queue(ctx: &mut Context<'_>, r: &Redelegation, t: &Timestamp) 
 
 /// Iterates `[prefix, inclusive_end]` in key order, deleting each entry
 /// (`DequeueAllMatureUBDQueue` / `DequeueAllMatureRedelegationQueue`).
-fn dequeue(ctx: &mut Context<'_>, prefix: u8, end_inclusive: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut end = end_inclusive.to_vec();
-    end.push(0);
-    let mut it = ctx.iterator(STORE_KEY, Some(&[prefix]), Some(&end))?;
+fn dequeue(ctx: &mut Context<'_>, queue: MaturityQueue, now: &Timestamp) -> Result<Vec<Vec<u8>>> {
+    let range = queue.range(&sdk::time::format_time_bytes(now));
+    let mut it = ctx.iterator(STORE_KEY, Some(&range.start), Some(&range.end))?;
     let mut vals = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
         vals.push(v);
@@ -645,7 +644,7 @@ pub fn dequeue_all_mature_ubd_queue(
     now: &Timestamp,
 ) -> Result<Vec<pb::DvPair>> {
     let mut out = Vec::new();
-    for v in dequeue(ctx, keys::UNBONDING_QUEUE, &keys::ubd_queue(now))? {
+    for v in dequeue(ctx, MaturityQueue::Unbondings, now)? {
         out.extend(decode::<pb::DvPairs>(&v)?.pairs);
     }
     Ok(out)
@@ -657,7 +656,7 @@ pub fn dequeue_all_mature_red_queue(
     now: &Timestamp,
 ) -> Result<Vec<pb::DvvTriplet>> {
     let mut out = Vec::new();
-    for v in dequeue(ctx, keys::REDELEGATION_QUEUE, &keys::red_queue(now))? {
+    for v in dequeue(ctx, MaturityQueue::Redelegations, now)? {
         out.extend(decode::<pb::DvvTriplets>(&v)?.triplets);
     }
     Ok(out)

@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
-use cosmos_sdk_store::staking::{UnbondingId, ValidatorQueueKey};
+use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, ValidatorQueueKey};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::{Context, Result};
@@ -320,10 +320,12 @@ pub fn apply_and_return_validator_set_updates(
 pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
     let block_time = ctx.header.time;
     let block_height = ctx.header.height;
-    let mut end = keys::validator_queue(&block_time, block_height);
-    end.push(0);
-    let mut it = ctx.iterator(STORE_KEY, Some(&[keys::VALIDATOR_QUEUE]), Some(&end))?;
     let block_time_bytes = sdk::time::format_time_bytes(&block_time);
+    let range = MaturityQueue::Validators {
+        height: block_height,
+    }
+    .range(&block_time_bytes);
+    let mut it = ctx.iterator(STORE_KEY, Some(&range.start), Some(&range.end))?;
     while let Some((k, val)) = it.next(ctx)? {
         let entry = ValidatorQueueKey::parse(&k)
             .ok_or_else(|| sdk::error::internal("failed to parse unbonding key"))?;
