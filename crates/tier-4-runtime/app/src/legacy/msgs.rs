@@ -884,25 +884,7 @@ fn cancel_unbonding_amount(
 /// staking keeper unjails it by consensus address.
 fn unjail(ctx: &mut Context<'_>, msg: &slashing::MsgUnjail) -> Result<slashing::MsgUnjailResponse> {
     let val = server_val(&msg.validator_addr)?;
-    let v = x_staking::store::get_validator(ctx, &val)?
-        .ok_or_else(x_slashing::errors::no_validator_for_address)?;
-    let self_del = x_staking::store::get_delegation(ctx, &val, &val)?
-        .ok_or_else(x_slashing::errors::missing_self_delegation)?;
-    let tokens = v.tokens_from_shares(&self_del.shares)?.truncate_int();
-    if tokens < v.min_self_delegation {
-        return Err(x_slashing::errors::self_delegation_too_low_to_unjail()
-            .wrap(format!("{tokens} less than {}", v.min_self_delegation)));
-    }
-    if !v.jailed {
-        return Err(x_slashing::errors::validator_not_jailed());
-    }
-    let cons = v.cons_addr()?;
-    if let Some(info) = x_slashing::get_signing_info(ctx, &cons)?
-        && (info.tombstoned || sdk::time::before(&ctx.header.time, &info.jailed_until))
-    {
-        return Err(x_slashing::errors::validator_jailed());
-    }
-    x_staking::unjail(ctx, &cons)?;
+    x_slashing::unjail(ctx, &val)?;
     ctx.events.emit(event(
         "message",
         [
