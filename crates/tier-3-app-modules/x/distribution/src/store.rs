@@ -537,11 +537,7 @@ pub fn set_slash_event(
     period: u64,
     fraction: &LegacyDec,
 ) -> Result<()> {
-    let v = pb::ValidatorSlashEvent {
-        validator_period: period,
-        fraction: dec_str(fraction),
-    }
-    .encode_to_vec();
+    let v = cosmos_sdk_coins::distribution::slash_event_value(period, fraction);
     ctx.set(STORE_KEY, slash_event_key(val, height, period), v)
 }
 

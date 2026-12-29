@@ -763,3 +763,36 @@ fn initial_rewards_are_visible_before_the_first_delegation() {
         assert_eq!(ctx.get(crate::STORE_KEY, &key).unwrap(), Some(Vec::new()));
     }
 }
+
+/// Repeated infractions at the same height retain separate reward periods.
+/// The event uses the period being closed, including its second reference.
+#[test]
+fn slashes_at_the_same_height_close_distinct_periods() {
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let op = [1; 20];
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(17), ExecMode::Finalize);
+    let first = store::get_current(&mut ctx, &op).unwrap().period;
+    let fraction = LegacyDec::from_str_go("0.125").unwrap();
+    assert_eq!(first, 2);
+    for period in [first, first + 1] {
+        let start = ctx.gas.consumed();
+        crate::keeper::update_validator_slash_fraction(&mut ctx, &op, &fraction).unwrap();
+        assert_eq!(ctx.gas.consumed() - start, 21_552);
+        let history = store::get_historical(&mut ctx, &op, period).unwrap();
+        assert_eq!(history.reference_count, 2);
+        let key = store::slash_event_key(&op, 17, period);
+        let value = ctx.get(crate::STORE_KEY, &key).unwrap().unwrap();
+        let event = pb::ValidatorSlashEvent {
+            validator_period: period,
+            fraction: dec("0.125"),
+        };
+        assert_eq!(value, prost::Message::encode_to_vec(&event));
+    }
+    assert_eq!(store::get_current(&mut ctx, &op).unwrap().period, first + 2);
+    let invalid = LegacyDec::from_str_go("1.000000000000000001").unwrap();
+    let start = ctx.gas.consumed();
+    let err = crate::keeper::update_validator_slash_fraction(&mut ctx, &op, &invalid).unwrap_err();
+    assert!(err.is_panic());
+    assert_eq!(ctx.gas.consumed(), start);
+}
