@@ -388,6 +388,39 @@ fn redelegating_last_shares_of_unbonded_validator_fails() {
     assert_eq!(e.log, "validator does not exist");
 }
 
+// An allowed rate reaches the missing validator. Out-of-range rates
+// fail earlier, even if the requested operator does not exist.
+#[test]
+fn edit_validator_reads_the_executing_commission_limits_before_lookup() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    for (version, rate, error) in [
+        (4, "0.25", ("staking", 3)),
+        (4, "0.250000000000000001", ("sdk", 18)),
+        (9, "0.250000000000000001", ("staking", 3)),
+        (9, "0.60", ("staking", 3)),
+        (9, "0.600000000000000001", ("sdk", 18)),
+        (9, "0.049999999999999999", ("sdk", 18)),
+    ] {
+        ctx.consensus_params
+            .version
+            .get_or_insert_with(Default::default)
+            .app = version;
+        let msg = pb::MsgEditValidator {
+            description: Some(pb::Description {
+                moniker: "[do-not-modify]".into(),
+                ..Default::default()
+            }),
+            validator_address: crate::addr::val_to_string(&acc(1)).unwrap(),
+            commission_rate: dec_str(&LegacyDec::from_str_go(rate).unwrap()),
+            ..Default::default()
+        };
+        let err = crate::handle_edit_validator(&mut ctx, &msg).unwrap_err();
+        assert_eq!((err.codespace, err.code), error, "v{version} {rate}");
+    }
+}
+
 #[test]
 fn edit_validator_checks_min_self_before_nil_rate() {
     // Go: a non-positive `min_self_delegation` fails before the nil

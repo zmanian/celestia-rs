@@ -852,7 +852,7 @@ impl Params {
     }
 }
 
-fn description_view(d: &pb::Description) -> Description<'_> {
+pub(crate) fn description_view(d: &pb::Description) -> Description<'_> {
     Description {
         moniker: &d.moniker,
         identity: &d.identity,
