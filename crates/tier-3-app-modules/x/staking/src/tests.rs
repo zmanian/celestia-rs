@@ -1112,3 +1112,55 @@ fn create_validator_reports_the_declared_maximum_before_owner_lookup() {
     assert_eq!(err.codespace, "staking");
     assert_eq!(err.code, 4);
 }
+
+// The original stake of a depleted entry still reduces the validator's
+// charge. These are the 0.1 cases from the SDK historical charge traces.
+#[test]
+fn past_slash_deducts_withdrawn_and_redelegated_stake() {
+    for (height, expected) in [(6, 0u64), (7, 50_001), (8, 50_001), (9, 100_000)] {
+        let mut m = ms();
+        let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+        setup(&mut ctx);
+        fund(&mut ctx, &acc(1), 10_000_000);
+        x_bank::set_supply(&mut ctx, &Coin::new("utia", 10_000_000)).unwrap();
+        let src = create(&mut ctx, 1, 1_500_000);
+        crate::end_block(&mut ctx).unwrap();
+        let mut ctx = Context::new(ctx.multistore(), header(42, 1_000_050), ExecMode::Finalize);
+        let v = store::validator(&mut ctx, &acc(1)).unwrap();
+        let cons = v.cons_addr().unwrap();
+        let deadline = header(60, 1_000_100).time;
+        let mut withdrawal = crate::delegation::set_ubd_entry(
+            &mut ctx,
+            &acc(3),
+            &acc(1),
+            6,
+            deadline,
+            &Int::from_u64(600_001),
+        )
+        .unwrap();
+        withdrawal.entries[0].balance = Int::zero();
+        store::set_ubd(&mut ctx, &withdrawal).unwrap();
+        let moved = crate::types::Redelegation {
+            delegator_address: x_auth::bech32(&acc(3)).unwrap(),
+            validator_src_address: src.validator_address,
+            validator_dst_address: crate::addr::val_to_string(&acc(2)).unwrap(),
+            entries: vec![crate::types::RedEntry {
+                creation_height: 8,
+                completion_time: deadline,
+                initial_balance: Int::from_u64(499_999),
+                shares_dst: LegacyDec::from_str_go("10.5").unwrap(),
+                unbonding_id: 2,
+                unbonding_on_hold_ref_count: 0,
+            }],
+        };
+        store::set_red(&mut ctx, &moved).unwrap();
+        let factor = LegacyDec::from_str_go("0.1").unwrap();
+        let burned = crate::slash(&mut ctx, &cons, height, 1, &factor).unwrap();
+        assert_eq!(burned, Int::from_u64(expected));
+        assert_eq!(
+            pool(&mut ctx, BONDED_POOL),
+            Int::from_u64(1_500_000 - expected)
+        );
+        assert_eq!(pool(&mut ctx, NOT_BONDED_POOL), Int::zero());
+    }
+}
