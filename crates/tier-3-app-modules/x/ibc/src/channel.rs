@@ -12,6 +12,7 @@ use sdk::{Context, Result};
 
 use crate::errors::{channel as cherr, client as clerr, connection as conerr, port as porterr};
 use crate::host;
+use cosmos_sdk_ibc::acknowledgement::Response;
 use cosmos_sdk_ibc::events::{self, Operation, Value};
 
 /// Sub-module name.
@@ -1319,24 +1320,41 @@ pub enum AckResponse {
     Error(String),
 }
 
+enum AckEncoding {
+    Module,
+    Channel(host::IbcGo),
+}
+
 impl AckResponse {
+    /// The escaped Go representation may own its decoded bytes. Keep
+    /// those bytes alive only until the selected encoder has finished.
+    fn encode(&self, nil_result: bool, encoding: AckEncoding) -> Vec<u8> {
+        let error;
+        let response = match self {
+            Self::Empty => Response::Empty,
+            Self::Result(r) if nil_result && r.is_empty() => Response::Result(None),
+            Self::Result(r) => Response::Result(Some(r)),
+            Self::Error(e) => {
+                error = gostr::to_go_bytes(e);
+                Response::Error(&error)
+            }
+        };
+        match encoding {
+            AckEncoding::Module => response.marshal_json(),
+            AckEncoding::Channel(version) => response.acknowledgement(version),
+        }
+    }
+
     /// `Acknowledgement.Success()`.
     #[must_use]
     pub fn success(&self) -> bool {
         matches!(self, Self::Result(_))
     }
 
-    /// `ModuleCdc.MarshalJSON(&ack)` (also `MustSortJSON` of it: one key).
+    /// `ModuleCdc.MarshalJSON(&ack)` in the Go string representation.
     #[must_use]
     pub fn marshal(&self) -> String {
-        match self {
-            Self::Empty => "{}".into(),
-            Self::Result(r) => format!(
-                "{{\"result\":{}}}",
-                crate::gojson::escape_string(&crate::router::base64_std(r))
-            ),
-            Self::Error(e) => format!("{{\"error\":{}}}", crate::gojson::escape_string(e)),
-        }
+        gostr::from_go_bytes(&marshal_acknowledgement_go(self, false)).into_owned()
     }
 }
 
@@ -1397,22 +1415,25 @@ pub fn decode_acknowledgement_go(bz: &[u8]) -> core::result::Result<(AckResponse
 /// written as `null`.
 #[must_use]
 pub fn marshal_acknowledgement_go(ack: &AckResponse, nil_result: bool) -> Vec<u8> {
-    if nil_result && matches!(ack, AckResponse::Result(r) if r.is_empty()) {
-        return b"{\"result\":null}".to_vec();
-    }
-    gostr::to_go_bytes(&ack.marshal()).into_owned()
+    ack.encode(nil_result, AckEncoding::Module)
 }
 
-/// `AcknowledgePacket`'s marshalling check: a decodable JSON
-/// acknowledgement must re-marshal (sorted) to the same bytes (a nil
-/// `result` marshals as `null`).
+/// `AcknowledgePacket` checks the channel encoding only if its codec
+/// could unmarshal the acknowledgement.
 #[must_use]
-pub fn ack_marshalling_mismatch(ack: &[u8]) -> bool {
+pub fn ack_marshalling_mismatch_for(version: host::IbcGo, ack: &[u8]) -> bool {
     match decode_acknowledgement_go(ack) {
-        Ok((a, nil_result)) => marshal_acknowledgement_go(&a, nil_result) != ack,
+        Ok((a, nil_result)) => a.encode(nil_result, AckEncoding::Channel(version)) != ack,
         Err(_) => false,
     }
 }
+
+/// Celestia uses the default channel keeper.
+#[must_use]
+pub fn ack_marshalling_mismatch(ack: &[u8]) -> bool {
+    ack_marshalling_mismatch_for(host::DEFAULT_HOST, ack)
+}
+
 /// `AcknowledgePacket`.
 pub fn acknowledge_packet(
     ctx: &mut Context<'_>,
