@@ -328,10 +328,7 @@ pub fn get_recv_start_sequence(
     port: &str,
     chan: &str,
 ) -> Result<Option<u64>> {
-    get_u64(
-        ctx,
-        format!("recvStartSequence/ports/{port}/channels/{chan}").as_bytes(),
-    )
+    get_u64(ctx, &host::recv_start_sequence_key(port, chan))
 }
 
 /// `GetPacketReceipt`.
@@ -1244,48 +1241,43 @@ pub fn recv_packet(
     apply_replay_protection(ctx, p, &ch)
 }
 
-/// `applyReplayProtection` (emits `recv_packet` also for a no-op).
-fn apply_replay_protection(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
-    let start = get_recv_start_sequence(ctx, &p.destination_port, &p.destination_channel)?
-        .unwrap_or_default();
-    if p.sequence < start {
-        return Err(cherr::packet_received(
-            "packet already processed in previous channel upgrade",
-        ));
+/// Apply the channel's replay check and its single pending write.
+/// The caller owns the event cache, which differs between v8 and v10.
+pub fn mark_received(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
+    use cosmos_sdk_ibc::replay::{self, Action, ReceiveError};
+
+    let port = &p.destination_port;
+    let chan = &p.destination_channel;
+    let sequence = p.sequence;
+    let action = replay::check_packet(port, chan, sequence, ch.ordering.into(), |key| {
+        ctx.get(crate::STORE_KEY, key)
+    })
+    .map_err(|error| match error {
+        ReceiveError::Read(e) => e,
+        ReceiveError::TruncatedSequence => sdk::error::go_panic("truncated IBC receive sequence"),
+        ReceiveError::PreviousUpgrade => {
+            cherr::packet_received("packet already processed in previous channel upgrade")
+        }
+        ReceiveError::MissingSequence => cherr::sequence_receive_not_found(format!(
+            "destination port: {port}, destination channel: {chan}"
+        )),
+        ReceiveError::OutOfOrder { expected } => cherr::packet_sequence_out_of_order(format!(
+            "packet sequence ≠ next receive sequence ({sequence} ≠ {expected})"
+        )),
+    })?;
+    match action {
+        Action::Duplicate => return Ok(Outcome::NoOp),
+        Action::Write { key, value } => ctx.set(crate::STORE_KEY, key, value)?,
+        Action::Untracked => {}
     }
-    if ch.ordering == Order::Unordered as i32 {
-        if has_packet_receipt(ctx, &p.destination_port, &p.destination_channel, p.sequence)? {
-            emit_packet_event(ctx, "recv_packet", p, ch, None);
-            return Ok(Outcome::NoOp);
-        }
-        set_packet_receipt(ctx, &p.destination_port, &p.destination_channel, p.sequence)?;
-    } else if ch.ordering == Order::Ordered as i32 {
-        let next = get_next_sequence_recv(ctx, &p.destination_port, &p.destination_channel)?
-            .ok_or_else(|| {
-                cherr::sequence_receive_not_found(format!(
-                    "destination port: {}, destination channel: {}",
-                    p.destination_port, p.destination_channel
-                ))
-            })?;
-        if p.sequence < next {
-            emit_packet_event(ctx, "recv_packet", p, ch, None);
-            return Ok(Outcome::NoOp);
-        }
-        if p.sequence != next {
-            return Err(cherr::packet_sequence_out_of_order(format!(
-                "packet sequence ≠ next receive sequence ({} ≠ {next})",
-                p.sequence
-            )));
-        }
-        set_next_sequence_recv(
-            ctx,
-            &p.destination_port,
-            &p.destination_channel,
-            next.wrapping_add(1),
-        )?;
-    }
-    emit_packet_event(ctx, "recv_packet", p, ch, None);
     Ok(Outcome::Done)
+}
+
+/// The v8 keeper emits the receive event even for a no-op.
+fn apply_replay_protection(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
+    let outcome = mark_received(ctx, p, ch)?;
+    emit_packet_event(ctx, "recv_packet", p, ch, None);
+    Ok(outcome)
 }
 
 /// `RecvPacketReCheckTx`.
