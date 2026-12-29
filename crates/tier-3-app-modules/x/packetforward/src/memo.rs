@@ -560,6 +560,7 @@ mod tests {
         assert_eq!(next, r#"{"c":3,"b":4,"a":5}"#);
     }
 
+    /// Forwarded objects use Go number encoding even when they contain arrays.
     #[test]
     fn next_object_rounds_halfway_numbers_to_even() {
         let memo = r#"{"n":[1000000000000000.25,-1344988459144.15625]}"#;

@@ -56,8 +56,8 @@ pub fn go_json_input(bz: &[u8]) -> String {
 
 /// `sdk.MustSortJSON`: re-marshals JSON with sorted keys.
 pub fn sort_json(bz: &[u8]) -> Result<String, String> {
-    let v = to_serde(&gojson::parse(bz)?)?;
-    Ok(marshal_sorted(&v))
+    let text = cosmos_sdk_json::normalize(bz)?;
+    Ok(gostr::canonical(&text).into_owned())
 }
 
 /// Values nested deeper than this are not converted to `serde_json`
@@ -162,6 +162,16 @@ pub fn decode_string_fields(bz: &[u8], fields: &[&str]) -> Result<Vec<String>, S
 mod tests {
     use super::*;
 
+    /// Generic Go JSON accepts deeper containers than the typed protobuf decoder.
+    #[test]
+    fn sorted_json_uses_the_go_depth_for_untyped_values() {
+        let depth = gojson::MAX_NESTING_DEPTH;
+        let nested = |s: &str| format!("{}{s}{}", "[".repeat(depth), "]".repeat(depth));
+        assert_eq!(sort_json(nested("-0.0").as_bytes()).unwrap(), nested("-0"));
+        assert!(sort_json(nested("[]").as_bytes()).is_err());
+    }
+
+    /// The two shortest encodings of each value differ only in their last digit.
     #[test]
     fn sorted_json_rounds_halfway_numbers_to_even() {
         assert_eq!(
