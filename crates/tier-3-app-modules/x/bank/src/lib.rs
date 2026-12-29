@@ -12,6 +12,7 @@ pub mod msgs;
 pub mod vesting_msgs;
 
 use celestia_proto::cosmos::bank::v1beta1::{GenesisState, Metadata, Params};
+use cosmos_sdk_coins::bank::{SupplyChange, supply_write};
 use cosmos_sdk_store::bank::{self, BALANCES, DENOM_METADATA, PARAMS, SEND_ENABLED, SUPPLY, Write};
 use prost::Message;
 use sdk::coins::{Amount, Coin, Coins, math_err};
@@ -131,7 +132,7 @@ pub fn get_all_balances(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
 }
 
 // Apply the shared write order through the original metered context.
-fn apply_balance_write(ctx: &mut Context<'_>, write: Write) -> Result<()> {
+fn apply_bank_write(ctx: &mut Context<'_>, write: Write) -> Result<()> {
     match write {
         Write::Set(key, value) => ctx.set(STORE_KEY, key, value),
         Write::Remove(key) => ctx.delete(STORE_KEY, &key),
@@ -151,7 +152,7 @@ fn set_denom_index(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<()
         &sdk::codec::length_prefixed(addr),
         &gostr::to_go_bytes(denom),
     );
-    apply_balance_write(ctx, op)
+    apply_bank_write(ctx, op)
 }
 
 /// `setBalance`: zero balances are removed (with their index entry).
@@ -166,7 +167,7 @@ pub fn set_balance(ctx: &mut Context<'_>, addr: &[u8], coin: &Coin) -> Result<()
         &gostr::to_go_bytes(&coin.denom),
         amount,
     ) {
-        apply_balance_write(ctx, write)?;
+        apply_bank_write(ctx, write)?;
     }
     Ok(())
 }
@@ -183,12 +184,21 @@ pub fn get_supply(ctx: &mut Context<'_>, denom: &str) -> Result<Coin> {
 
 /// `setSupply` (zero supply is removed).
 pub fn set_supply(ctx: &mut Context<'_>, coin: &Coin) -> Result<()> {
-    let k = denom_key(SUPPLY, &coin.denom);
-    if coin.is_zero() {
-        ctx.delete(STORE_KEY, &k)
-    } else {
-        ctx.set(STORE_KEY, k, coin.amount.to_string().into_bytes())
+    let write = supply_write(&gostr::to_go_bytes(&coin.denom), &coin.amount);
+    apply_bank_write(ctx, write)
+}
+
+/// Apply the supply step of a module mint or burn in denomination order.
+/// Call after authorization and the module balance update in the same cache.
+pub fn change_supply(ctx: &mut Context<'_>, change: SupplyChange, coins: &Coins) -> Result<()> {
+    for coin in coins {
+        let mut total = get_supply(ctx, &coin.denom)?;
+        total.amount = change
+            .apply(ctx.sdk_version(), &coin.denom, &total.amount, &coin.amount)
+            .map_err(|error| sdk::error::go_panic(error.to_string()))?;
+        set_supply(ctx, &total)?;
     }
+    Ok(())
 }
 
 /// `SetDenomMetaData`.
@@ -442,14 +452,7 @@ fn require_perm(ctx: &mut Context<'_>, module: &str, perm: &str) -> Result<Addre
 pub fn mint_coins(ctx: &mut Context<'_>, module: &str, amt: &Coins) -> Result<()> {
     let addr = require_perm(ctx, module, x_auth::MINTER)?;
     add_coins(ctx, &addr, amt)?;
-    for c in amt {
-        let s = get_supply(ctx, &c.denom)?;
-        let n = s
-            .amount
-            .checked_add(&c.amount)
-            .map_err(sdk::coins::add_panic)?;
-        set_supply(ctx, &Coin::with_amount(c.denom.clone(), n))?;
-    }
+    change_supply(ctx, SupplyChange::Mint, amt)?;
     ctx.events.emit(event(
         "coinbase",
         [
@@ -464,11 +467,7 @@ pub fn mint_coins(ctx: &mut Context<'_>, module: &str, amt: &Coins) -> Result<()
 pub fn burn_coins(ctx: &mut Context<'_>, module: &str, amt: &Coins) -> Result<()> {
     let addr = require_perm(ctx, module, x_auth::BURNER)?;
     sub_unlocked_coins(ctx, &addr, amt)?;
-    for c in amt {
-        let s = get_supply(ctx, &c.denom)?;
-        let n = s.amount.checked_sub(&c.amount).map_err(math_err)?;
-        set_supply(ctx, &Coin::with_amount(c.denom.clone(), n))?;
-    }
+    change_supply(ctx, SupplyChange::Burn, amt)?;
     ctx.events.emit(event(
         "burn",
         [
@@ -919,3 +918,6 @@ mod balances;
 
 #[cfg(test)]
 mod send_settings;
+
+#[cfg(test)]
+mod module_supply;
