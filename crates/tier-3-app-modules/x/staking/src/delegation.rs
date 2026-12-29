@@ -82,10 +82,15 @@ pub fn unbond(ctx: &mut Context<'_>, del: &[u8], val: &[u8], shares: &LegacyDec)
     delegation.shares = delegation.shares.checked_sub(shares).map_err(math_err)?;
     let delegator = crate::addr::acc_from_string(&delegation.delegator_address)?;
     let valbz = v.operator()?;
-    let is_operator = delegator == valbz;
-    if is_operator
-        && !v.jailed
-        && v.tokens_from_shares(&delegation.shares)?.truncate_int() < v.min_self_delegation
+    if v.exchange_rate()
+        .should_jail_after_unbond(
+            &delegator,
+            &valbz,
+            v.jailed,
+            &delegation.shares,
+            &v.min_self_delegation,
+        )
+        .map_err(math_err)?
     {
         jail_validator(ctx, v.clone())?;
         v = store::must_get_validator(ctx, &valbz)?;

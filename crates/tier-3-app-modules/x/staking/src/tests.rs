@@ -655,3 +655,31 @@ fn history_prunes_until_a_gap_and_orders_equal_power_by_consensus_address() {
     crate::abci::track_historical_info(&mut ctx).unwrap();
     assert!(store::get_historical_info(&mut ctx, 10).unwrap().is_none());
 }
+
+// The operator may leave exactly the minimum in place. One more
+// base unit triggers jail and the staking write must retain that flag.
+#[test]
+fn operator_unbond_checks_remaining_self_delegation() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(1, 1_000_000), ExecMode::Finalize);
+    setup(&mut ctx);
+    let owner = acc(1);
+    fund(&mut ctx, &owner, 10_000_000);
+    let mut create = create_msg(1, 5_000_000);
+    create.min_self_delegation = "3000000".into();
+    crate::handle_create_validator(&mut ctx, &create).unwrap();
+    crate::end_block(&mut ctx).unwrap();
+
+    let mut ctx = Context::new(ctx.multistore(), header(2, 1_000_010), ExecMode::Finalize);
+    for (amount, left, jailed) in [(2_000_000, 3_000_000, false), (1, 2_999_999, true)] {
+        let msg = pb::MsgUndelegate {
+            delegator_address: x_auth::bech32(&owner).unwrap(),
+            validator_address: create.validator_address.clone(),
+            amount: coin(amount),
+        };
+        crate::handle_undelegate(&mut ctx, &msg).unwrap();
+        let v = store::validator(&mut ctx, &owner).unwrap();
+        assert_eq!(v.tokens, Int::from_u64(left));
+        assert_eq!(v.jailed, jailed);
+    }
+}

@@ -344,7 +344,7 @@ impl Validator {
         self.status == BondStatus::Unbonding
     }
 
-    fn exchange_rate(&self) -> ExchangeRate<'_> {
+    pub(crate) fn exchange_rate(&self) -> ExchangeRate<'_> {
         ExchangeRate {
             tokens: &self.tokens,
             shares: &self.delegator_shares,
