@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
-use cosmos_sdk_coins::staking::{LastPower, PoolTransfer, ValidatorSelection};
+use cosmos_sdk_coins::staking::{
+    LastPower, PoolTransfer, PowerReduction, RankDecision, RankError, ValidatorSelection,
+};
 use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, ValidatorQueueKey};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
@@ -240,6 +242,7 @@ pub fn apply_and_return_validator_set_updates(
         last.insert(keys::address_from_key(&k), power);
     }
 
+    let reduction = PowerReduction::default();
     let mut selection = ValidatorSelection::new(last);
     let mut updates = Vec::new();
     let prefix = [keys::VALIDATORS_BY_POWER_INDEX];
@@ -249,25 +252,21 @@ pub fn apply_and_return_validator_set_updates(
     while count < max {
         let Some((_, op)) = it.next(ctx)? else { break };
         let mut v = store::must_get_validator(ctx, &op)?;
-        if v.jailed {
-            return Err(sdk::error::go_panic(
-                "should never retrieve a jailed validator from the power store",
-            ));
-        }
-        if v.potential_consensus_power()? == 0 {
-            break;
-        }
-        let bond = match v.status {
-            BondStatus::Unbonded | BondStatus::Unbonding => {
+        let decision = reduction
+            .ranked(sdk, &v.tokens, v.status, v.jailed)
+            .map_err(|error| match error {
+                RankError::Panic(message) => sdk::error::go_panic(message),
+                RankError::Keeper(message) => sdk::error::internal(message),
+                RankError::Power(error) => crate::types::power_error(error),
+            })?;
+        let (new_power, bond) = match decision {
+            RankDecision::Stop => break,
+            RankDecision::Bond(power) => {
                 v = bond_validator(ctx, v)?;
-                Some(&v.tokens)
+                (power, Some(&v.tokens))
             }
-            BondStatus::Bonded => None,
-            BondStatus::Unspecified => {
-                return Err(sdk::error::go_panic("unexpected validator status"));
-            }
+            RankDecision::Retain(power) => (power, None),
         };
-        let new_power = v.consensus_power()?;
         if let Some(encoded) = selection.select(&op, new_power, bond).map_err(math_err)? {
             updates.push(v.abci_update()?);
             ctx.set(STORE_KEY, keys::last_validator_power(&op), encoded)?;
