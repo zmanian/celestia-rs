@@ -1,6 +1,6 @@
 //! Bech32 helpers for Celestia addresses.
 
-use ::bech32::{FromBase32, ToBase32, Variant};
+use ::bech32::{FromBase32, Variant};
 
 /// Celestia account address human-readable prefix.
 pub const ACCOUNT_PREFIX: &str = "celestia";
@@ -49,7 +49,7 @@ impl From<::bech32::Error> for Error {
 
 /// Encode arbitrary bytes with an explicit bech32 human-readable prefix.
 pub fn encode(prefix: &str, bytes: &[u8]) -> Result<String, Error> {
-    ::bech32::encode(prefix, bytes.to_base32(), Variant::Bech32).map_err(Error::from)
+    cosmos_sdk_types::address::bech32::convert_and_encode(prefix, bytes).map_err(Error::from)
 }
 
 /// Decode a bech32 string into its human-readable prefix and data bytes.

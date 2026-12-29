@@ -18,17 +18,7 @@ pub fn escape_string(s: &str) -> String {
 /// Go's `encoding/json` `float64` formatting.
 #[must_use]
 pub fn format_float(f: f64) -> String {
-    let abs = f.abs();
-    if abs == 0.0 || (1e-6..1e21).contains(&abs) {
-        let s = format!("{f}");
-        return s;
-    }
-    let s = format!("{f:e}");
-    // Rust: "1e21" / "1.5e-7"; Go: "1e+21" / "1.5e-07" cleaned to "1.5e-7".
-    match s.split_once('e') {
-        Some((m, e)) if !e.starts_with('-') => format!("{m}e+{e}"),
-        _ => s,
-    }
+    cosmos_sdk_json::float64(f).unwrap_or_else(|| f.to_string())
 }
 
 /// `json.Marshal` of a decoded `interface{}` value: object keys sorted (Go
@@ -66,8 +56,8 @@ pub fn go_json_input(bz: &[u8]) -> String {
 
 /// `sdk.MustSortJSON`: re-marshals JSON with sorted keys.
 pub fn sort_json(bz: &[u8]) -> Result<String, String> {
-    let v = to_serde(&gojson::parse(bz)?)?;
-    Ok(marshal_sorted(&v))
+    let text = cosmos_sdk_json::normalize(bz)?;
+    Ok(gostr::canonical(&text).into_owned())
 }
 
 /// Values nested deeper than this are not converted to `serde_json`
@@ -171,6 +161,24 @@ pub fn decode_string_fields(bz: &[u8], fields: &[&str]) -> Result<Vec<String>, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Generic Go JSON accepts deeper containers than the typed protobuf decoder.
+    #[test]
+    fn sorted_json_uses_the_go_depth_for_untyped_values() {
+        let depth = gojson::MAX_NESTING_DEPTH;
+        let nested = |s: &str| format!("{}{s}{}", "[".repeat(depth), "]".repeat(depth));
+        assert_eq!(sort_json(nested("-0.0").as_bytes()).unwrap(), nested("-0"));
+        assert!(sort_json(nested("[]").as_bytes()).is_err());
+    }
+
+    /// The two shortest encodings of each value differ only in their last digit.
+    #[test]
+    fn sorted_json_rounds_halfway_numbers_to_even() {
+        assert_eq!(
+            sort_json(b"[1000000000000000.25,-1344988459144.15625]").unwrap(),
+            "[1000000000000000.2,-1344988459144.1562]"
+        );
+    }
 
     #[test]
     fn go_compatible_output() {

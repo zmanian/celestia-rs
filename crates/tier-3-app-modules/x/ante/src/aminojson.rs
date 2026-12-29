@@ -1418,71 +1418,10 @@ fn varint_len(mut v: u64) -> usize {
 /// `cosmosInlineJSON`: decodes the JSON into an `interface{}` and encodes it
 /// again, which sorts keys and rounds numbers to a `float64`.
 fn inline_json(json: &[u8], w: &mut String) -> Res<()> {
-    let invalid = || "could not normalize JSON: invalid JSON bytes".to_owned();
-    let parsed = gojson::parse(json).map_err(|_| invalid())?;
-    // Go's `strconv.ParseFloat` fails for what is out of range.
-    let in_range = |value: &gojson::Value| match &value.kind {
-        gojson::Kind::Number(number) => number.parse().is_ok_and(f64::is_finite),
-        _ => true,
-    };
-    if !parsed.all(in_range) {
-        return Err(invalid());
-    }
-    gojson::on_large_stack(json.len(), || go_value(&parsed, w));
+    let text = cosmos_sdk_json::normalize(json)
+        .map_err(|_| "could not normalize JSON: invalid JSON bytes".to_owned())?;
+    w.push_str(&gostr::canonical(&text));
     Ok(())
-}
-
-/// `json.Marshal` of what `json.Unmarshal` makes of the value.
-fn go_value(value: &gojson::Value, w: &mut String) {
-    let string = |w: &mut String, s: &str| json_string(w, &gostr::from_go_bytes(s.as_bytes()));
-    match &value.kind {
-        gojson::Kind::Null => w.push_str("null"),
-        gojson::Kind::Bool(b) => w.push_str(if *b { "true" } else { "false" }),
-        gojson::Kind::Number(number) => w.push_str(&go_float(number.parse().unwrap_or_default())),
-        gojson::Kind::String(s) => string(w, s),
-        gojson::Kind::Array(values) => {
-            w.push('[');
-            for (i, value) in values.iter().enumerate() {
-                if i > 0 {
-                    w.push(',');
-                }
-                go_value(value, w);
-            }
-            w.push(']');
-        }
-        gojson::Kind::Object(members) => {
-            // The last of equal keys wins.
-            let sorted: std::collections::BTreeMap<_, _> = members
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
-            w.push('{');
-            for (i, (key, value)) in sorted.into_iter().enumerate() {
-                if i > 0 {
-                    w.push(',');
-                }
-                string(w, key);
-                w.push(':');
-                go_value(value, w);
-            }
-            w.push('}');
-        }
-    }
-}
-
-/// `encoding/json`'s `floatEncoder`: the shortest digits, with an exponent
-/// for very small and very large numbers.
-fn go_float(number: f64) -> String {
-    let magnitude = number.abs();
-    if magnitude == 0.0 || (1e-6..1e21).contains(&magnitude) {
-        return number.to_string();
-    }
-    let text = format!("{number:e}");
-    if magnitude < 1.0 {
-        text
-    } else {
-        text.replace('e', "e+")
-    }
 }
 
 /// Go `encoding/json` string encoding (HTML-safe escaping, `\b`/`\f`
@@ -1634,11 +1573,13 @@ mod tests {
         ] {
             assert_eq!(encoded(json).as_deref(), Ok(expected));
         }
+        // Even a field shadowed by a later key must decode successfully.
+        assert!(encoded(r#"{"a":[1e400],"a":false}"#).is_err());
         for json in ["", "{", "{} {}", "1e400", "[[-1e400]]", "nil"] {
             assert!(encoded(json).is_err(), "{json}");
         }
         // Takes time in proportion to the size, not to a power of the depth.
-        let depth = gojson::MAX_NESTING_DEPTH;
+        let depth = cosmos_sdk_json::decode::MAX_NESTING_DEPTH;
         let deep = [
             r#"{"a":"#.repeat(depth - 1),
             "{}".into(),
