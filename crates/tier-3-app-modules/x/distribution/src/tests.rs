@@ -796,3 +796,34 @@ fn slashes_at_the_same_height_close_distinct_periods() {
     assert!(err.is_panic());
     assert_eq!(ctx.gas.consumed(), start);
 }
+
+/// Delegation rewards use a truncated initial stake. The historical
+/// record retains one reference for the validator and one for the owner.
+#[test]
+fn starting_stake_keeps_the_truncated_share_conversion() {
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let op = [1; 20];
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(23), ExecMode::Finalize);
+    let mut validator = x_staking::store::get_validator(&mut ctx, &op)
+        .unwrap()
+        .unwrap();
+    validator.tokens = Int::from_u64(2);
+    validator.delegator_shares = LegacyDec::new(3);
+    x_staking::store::set_validator(&mut ctx, &validator).unwrap();
+    let mut delegation = x_staking::store::get_delegation(&mut ctx, &op, &op)
+        .unwrap()
+        .unwrap();
+    delegation.shares = LegacyDec::one();
+    x_staking::store::set_delegation(&mut ctx, &delegation).unwrap();
+    let period = crate::keeper::increment_validator_period(&mut ctx, &validator).unwrap();
+    let start = ctx.gas.consumed();
+    crate::keeper::initialize_delegation(&mut ctx, &op, &op).unwrap();
+    assert_eq!(ctx.gas.consumed() - start, 12_401);
+    let saved = store::get_starting_info(&mut ctx, &op, &op).unwrap();
+    assert_eq!(saved.height, 23);
+    assert_eq!(saved.previous_period, period);
+    assert_eq!(saved.stake.as_scaled().to_string(), "666666666666666666");
+    let retained = store::get_historical(&mut ctx, &op, period).unwrap();
+    assert_eq!(retained.reference_count, 2);
+}

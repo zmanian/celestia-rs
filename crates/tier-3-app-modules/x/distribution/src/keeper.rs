@@ -183,26 +183,17 @@ impl rewards::SlashKeeper for ValidatorSlash<'_, '_> {
 /// `initializeDelegation`.
 pub fn initialize_delegation(ctx: &mut Context<'_>, val: &[u8], del: &[u8]) -> Result<()> {
     let cur = store::get_current(ctx, val)?;
-    let previous = cur.period.wrapping_sub(1);
+    let previous = rewards::Period::new(ctx.sdk_version(), cur.period).previous();
     increment_reference_count(ctx, val, previous)?;
     let v = staking_validator(ctx, val)?;
     let d = staking_delegation(ctx, del, val)?;
-    let stake = v.tokens_from_shares_truncated(&d.shares)?;
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
-    )]
-    let height = ctx.header.height as u64;
-    store::set_starting_info(
-        ctx,
-        val,
-        del,
-        &StartingInfo {
-            previous_period: previous,
-            stake,
-            height,
-        },
-    )
+    let info = m(StartingInfo::from_shares(
+        previous,
+        ctx.header.height.cast_unsigned(),
+        v.exchange_rate(),
+        &d.shares,
+    ))?;
+    store::set_starting_info(ctx, val, del, &info)
 }
 
 /// `CalculateDelegationRewards`.
