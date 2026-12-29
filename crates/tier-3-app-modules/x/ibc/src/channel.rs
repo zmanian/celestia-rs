@@ -409,28 +409,31 @@ fn packet_received_log(next_sequence_recv: u64, packet_sequence: u64, on_close: 
     )
 }
 
-/// `Packet.ValidateBasic`.
+/// Validate a packet for the default Celestia IBC host.
 pub fn validate_packet(p: &Packet) -> Result<()> {
-    host::port_identifier_validator(&p.source_port)
-        .map_err(|e| e.wrap("invalid source port ID"))?;
-    host::port_identifier_validator(&p.destination_port)
-        .map_err(|e| e.wrap("invalid destination port ID"))?;
-    host::channel_identifier_validator(&p.source_channel)
-        .map_err(|e| e.wrap("invalid source channel ID"))?;
-    host::channel_identifier_validator(&p.destination_channel)
-        .map_err(|e| e.wrap("invalid destination channel ID"))?;
-    if p.sequence == 0 {
-        return Err(cherr::invalid_packet("packet sequence cannot be 0"));
-    }
-    if crate::height::is_zero(&p.timeout_height.unwrap_or_default()) && p.timeout_timestamp == 0 {
-        return Err(cherr::invalid_packet(
-            "packet timeout height and packet timeout timestamp cannot both be 0",
-        ));
-    }
-    if p.data.is_empty() {
-        return Err(cherr::invalid_packet("packet data bytes cannot be empty"));
-    }
-    Ok(())
+    validate_packet_for(host::DEFAULT_HOST, p)
+}
+
+/// Apply the caller's ibc-go packet rules to the original Go string bytes.
+pub fn validate_packet_for(ibc: host::IbcGo, p: &Packet) -> Result<()> {
+    use cosmos_sdk_ibc::packet::{BasicPacket, PacketError};
+
+    ibc.validate_packet(BasicPacket {
+        source_port: &gostr::to_go_bytes(&p.source_port),
+        destination_port: &gostr::to_go_bytes(&p.destination_port),
+        source_channel: &gostr::to_go_bytes(&p.source_channel),
+        destination_channel: &gostr::to_go_bytes(&p.destination_channel),
+        sequence: p.sequence,
+        timeout_height: ibc_types::height::parts(&p.timeout_height.unwrap_or_default()),
+        timeout_timestamp: p.timeout_timestamp,
+        data_len: p.data.len(),
+    })
+    .map_err(|error| match error {
+        PacketError::Identifier { field, id, reason } => {
+            host::err_invalid_id(&reason.log(&gostr::from_go_bytes(id))).wrap(field)
+        }
+        PacketError::Invalid(reason) => cherr::invalid_packet(reason),
+    })
 }
 
 /// `Channel.ValidateBasic` (`Counterparty.ValidateBasic` included).
