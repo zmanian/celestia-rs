@@ -29,7 +29,7 @@ pub const SOLOMACHINE: &str = "06-solomachine";
 /// `exported.Tendermint`.
 pub const TENDERMINT: &str = "07-tendermint";
 /// `exported.Localhost` client type.
-pub const LOCALHOST: &str = "09-localhost";
+pub const LOCALHOST: &str = cosmos_sdk_ibc::client::LOCALHOST_CLIENT_ID;
 /// `exported.LocalhostClientID`.
 pub const LOCALHOST_CLIENT_ID: &str = LOCALHOST;
 
@@ -560,7 +560,7 @@ pub fn latest_height_of(any: &Any) -> Result<Height> {
 /// `GenerateClientIdentifier`.
 pub fn generate_client_identifier(ctx: &mut Context<'_>, client_type: &str) -> Result<String> {
     let seq = get_next_client_sequence(ctx)?;
-    let id = format!("{client_type}-{seq}");
+    let id = cosmos_sdk_ibc::client::format_identifier(client_type, seq);
     set_next_client_sequence(ctx, seq.wrapping_add(1))?;
     Ok(id)
 }

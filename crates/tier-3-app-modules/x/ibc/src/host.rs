@@ -46,6 +46,21 @@ pub fn client_identifier_validator_for(ibc: IbcGo, id: &str) -> Result<(), SdkEr
     validate_identifier(ibc, Identifier::Client, id)
 }
 
+/// Format-only validation for modern clients. The legacy governance
+/// driver for releases 1 through 3 has a distinct ibc-go v6 grammar.
+pub use cosmos_sdk_ibc::client::is_identifier_format as is_client_id_format;
+
+/// ParseClientIdentifier in ibc-go v8 and v10. Sequence overflow wraps a
+/// Go conversion error, while malformed input has a registered host code.
+pub fn parse_client_identifier(id: &str) -> Result<(&str, u64), SdkError> {
+    use cosmos_sdk_ibc::client::{IdentifierError, parse_identifier};
+
+    parse_identifier(id).map_err(|error| match error {
+        IdentifierError::Format(_) => SdkError::new("host", 2, error.to_string()),
+        IdentifierError::Sequence(_) => crate::errors::unregistered(error.to_string()),
+    })
+}
+
 /// `ClientIdentifierValidator` (9–64 characters).
 pub fn client_identifier_validator(id: &str) -> Result<(), SdkError> {
     client_identifier_validator_for(DEFAULT_HOST, id)

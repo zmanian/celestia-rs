@@ -413,32 +413,7 @@ fn upgraded_consensus_state(
 
 /// `ParseClientIdentifier`: the client type.
 fn parse_client_type(id: &str) -> Result<String, SdkError> {
-    if id == x_ibc::client::LOCALHOST_CLIENT_ID {
-        return Ok(x_ibc::client::LOCALHOST.to_owned());
-    }
-    let split: Vec<&str> = id.split('-').collect();
-    if split.len() < 2 {
-        return Err(host::err_invalid_id(&format!(
-            "invalid client identifier {id} is not in format: `{{client-type}}-{{N}}`"
-        )));
-    }
-    let ty = split[..split.len() - 1].join("-");
-    if ty.trim().is_empty() {
-        return Err(host::err_invalid_id(
-            "client identifier must be in format: `{client-type}-{N}` and client type cannot be blank",
-        ));
-    }
-    let seq = split[split.len() - 1];
-    if x_ibc::height::parse_u64(seq).is_none() {
-        return Err(SdkError::new(
-            "undefined",
-            1,
-            format!(
-                "failed to parse client identifier sequence: strconv.ParseUint: parsing \"{seq}\": invalid syntax"
-            ),
-        ));
-    }
-    Ok(ty)
+    host::parse_client_identifier(id).map(|(kind, _)| kind.to_owned())
 }
 
 fn verify_membership(
@@ -1281,6 +1256,44 @@ fn ica_host_params(
 mod host_tests {
     use super::*;
     use sdk::store::{Kind, MultiStore};
+
+    // A type may pass the ICS-24 host check but fail the ibc-go v8
+    // keeper's identifier format before any store reads.
+    #[test]
+    fn client_type_needs_the_identifier_format() {
+        assert_eq!(
+            parse_client_type("07-tendermint-0").as_deref(),
+            Ok("07-tendermint")
+        );
+        assert_eq!(
+            parse_client_type("09-localhost").as_deref(),
+            Ok("09-localhost")
+        );
+        for id in [
+            "07.tendermint-0",
+            "07-tendermint+-0",
+            "-tendermint-0",
+            "07-tendermint-x",
+        ] {
+            let err = parse_client_type(id).expect_err("Go: not in format");
+            assert_eq!((err.codespace, err.code), ("host", 2), "{id}");
+            assert_eq!(
+                err.log,
+                format!(
+                    "invalid client identifier {id} is not in format: \
+                     `{{client-type}}-{{N}}`: invalid identifier"
+                )
+            );
+        }
+        // 20 digits match the format; `strconv.ParseUint` then fails.
+        let err = parse_client_type("07-tendermint-99999999999999999999").expect_err("range");
+        assert_eq!((err.codespace, err.code), ("undefined", 1));
+        assert_eq!(
+            err.log,
+            "failed to parse client identifier sequence: strconv.ParseUint: parsing \
+             \"99999999999999999999\": value out of range"
+        );
+    }
 
     // A v10 lookup must not change a subsequent v8 query for the same key.
     #[test]

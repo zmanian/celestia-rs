@@ -267,39 +267,7 @@ fn validate_legacy_ibc_content(content: &Any) -> Result<()> {
 
 /// ibc-go v8.7.2 `ParseClientIdentifier`.
 fn parse_client_identifier(id: &str) -> Result<()> {
-    if id == "09-localhost" {
-        return Ok(());
-    }
-    // `IsClientIDFormat`: `^.*[^\n-]-[0-9]{1,20}$`.
-    let format = id.rsplit_once('-').is_some_and(|(head, n)| {
-        !n.is_empty()
-            && n.len() <= 20
-            && n.bytes().all(|b| b.is_ascii_digit())
-            && head.chars().last().is_some_and(|c| c != '\n' && c != '-')
-            && !head.contains('\n')
-    });
-    if !format {
-        return Err(x_ibc::errors::host::invalid_id(format!(
-            "invalid client identifier {id} is not in format: `{{client-type}}-{{N}}`"
-        )));
-    }
-    let (head, n) = id.rsplit_once('-').unwrap_or_default();
-    if head.trim().is_empty() {
-        return Err(x_ibc::errors::host::invalid_id(
-            "client identifier must be in format: `{client-type}-{N}` and client type cannot be blank",
-        ));
-    }
-    if n.parse::<u64>().is_err() {
-        // `errorsmod.Wrap` of a `strconv.NumError` (unregistered: undefined/1).
-        return Err(sdk::SdkError::new(
-            "undefined",
-            1,
-            format!(
-                "failed to parse client identifier sequence: strconv.ParseUint: parsing \"{n}\": value out of range"
-            ),
-        ));
-    }
-    Ok(())
+    x_ibc::host::parse_client_identifier(id).map(|_| ())
 }
 
 /// x/auth `UpdateParams` (cosmos-sdk v0.52.12 / v0.52.8
@@ -433,6 +401,25 @@ pub fn validate_basic(msg: &Any) -> Result<()> {
 mod tests {
     use super::*;
     use sdk::{ExecMode, Header, Kind, MultiStore};
+
+    // A type may pass the ICS-24 host check but fail the ibc-go v8
+    // keeper's identifier format before any store reads.
+    #[test]
+    fn client_identifier_type_holds_only_word_characters() {
+        for id in [
+            "07-tendermint-0",
+            "a-1",
+            "a_b-c-18446744073709551615",
+            "09-localhost",
+        ] {
+            assert!(parse_client_identifier(id).is_ok(), "{id}");
+        }
+        for id in ["a.b-1", "a b-1", "-a-1", "a--1", "\u{e9}-1", "-1", "a-1\n"] {
+            let err = parse_client_identifier(id).expect_err("Go: not in format");
+            assert_eq!((err.codespace, err.code), ("host", 2), "{id}");
+            assert!(err.log.contains("is not in format"), "{id}: {}", err.log);
+        }
+    }
 
     /// ibc-go v8.7.2 `ClientUpdateProposal.ValidateBasic` /
     /// `UpgradeProposal.ValidateBasic` after `ValidateAbstract`, which a
