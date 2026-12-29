@@ -111,14 +111,10 @@ pub fn unbond(ctx: &mut Context<'_>, del: &[u8], val: &[u8], shares: &LegacyDec)
 
 /// `HasMaxUnbondingDelegationEntries`.
 fn has_max_ubd_entries(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Result<bool> {
-    let ubd = store::get_ubd(ctx, del, val)?;
-    if ubd.is_none() && ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 reads `MaxEntries` only for an existing entry.
-        return Ok(false);
-    }
-    let n = ubd.map_or(0, |u| u.entries.len());
-    let max = store::max_entries(ctx)? as usize;
-    Ok(n >= max)
+    let entries = store::get_ubd(ctx, del, val)?.map(|u| u.entries.len());
+    cosmos_sdk_store::staking::has_max_unbonding_entries(ctx.sdk_version(), entries, || {
+        store::max_entries(ctx)
+    })
 }
 
 /// `SetUnbondingDelegationEntry`.
