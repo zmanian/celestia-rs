@@ -686,3 +686,65 @@ fn operator_unbond_checks_remaining_self_delegation() {
         assert_eq!(v.jailed, jailed);
     }
 }
+
+// The legacy keeper deletes the whole time slice after its loop. A
+// modern keeper only changes the queue while finishing an address.
+#[test]
+fn legacy_deletes_the_mature_batch_even_without_addresses() {
+    for legacy in [false, true] {
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(3));
+        let mut m = ms();
+        let mut ctx = Context::new(&mut m, header(40, 500), ExecMode::Finalize);
+        let time = ctx.header.time;
+        let key = crate::keys::validator_queue(&time, 40);
+        store::set_unbonding_validators_queue(&mut ctx, &time, 40, vec![]).unwrap();
+        assert!(ctx.has(crate::STORE_KEY, &key).unwrap());
+        crate::validator::unbond_all_mature_validators(&mut ctx).unwrap();
+        assert_eq!(ctx.has(crate::STORE_KEY, &key).unwrap(), !legacy);
+    }
+}
+
+// Completion stores the unbonded status with the old IDs. It deletes
+// only the ID indexes, and an operator on hold stays in the time slice.
+#[test]
+fn completing_a_validator_keeps_held_peers_and_stored_ids() {
+    let mut m = ms();
+    let mut ctx = Context::new(&mut m, header(40, 500), ExecMode::Finalize);
+    setup(&mut ctx);
+    let time = ctx.header.time;
+    for n in [1, 2] {
+        fund(&mut ctx, &acc(n), 10_000_000);
+        create(&mut ctx, n, 5_000_000);
+        let mut v = store::must_get_validator(&mut ctx, &acc(n)).unwrap();
+        v.status = BondStatus::Unbonding;
+        v.unbonding_height = 40;
+        v.unbonding_time = time;
+        v.unbonding_on_hold_ref_count = i64::from(n == 1);
+        let id = u64::from(n);
+        v.unbonding_ids = vec![id];
+        store::set_validator(&mut ctx, &v).unwrap();
+        store::insert_unbonding_validator_queue(&mut ctx, &v).unwrap();
+        ctx.set(
+            crate::STORE_KEY,
+            crate::keys::unbonding_index(id),
+            crate::keys::validator(&acc(n)),
+        )
+        .unwrap();
+    }
+    crate::validator::unbond_all_mature_validators(&mut ctx).unwrap();
+    let first = store::must_get_validator(&mut ctx, &acc(1)).unwrap();
+    let second = store::must_get_validator(&mut ctx, &acc(2)).unwrap();
+    assert_eq!(first.status, BondStatus::Unbonding);
+    assert_eq!(second.status, BondStatus::Unbonded);
+    assert_eq!(second.unbonding_ids, [2]);
+    assert!(
+        ctx.has(crate::STORE_KEY, &crate::keys::unbonding_index(1))
+            .unwrap()
+    );
+    assert!(
+        !ctx.has(crate::STORE_KEY, &crate::keys::unbonding_index(2))
+            .unwrap()
+    );
+    let pending = store::get_unbonding_validators(&mut ctx, &time, 40).unwrap();
+    assert_eq!(pending, vec![first.operator_address]);
+}
