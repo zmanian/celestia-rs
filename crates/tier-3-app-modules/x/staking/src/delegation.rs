@@ -305,27 +305,35 @@ pub fn begin_redelegation(
     dst: &[u8],
     shares: &LegacyDec,
 ) -> Result<Timestamp> {
-    if src == dst {
-        return Err(errors::self_redelegation());
-    }
-    let dst_v = store::get_validator(ctx, dst)?.ok_or_else(errors::bad_redelegation_dst)?;
-    // cosmos-sdk v0.46 reports a missing source as the destination error.
-    let missing_src = if ctx.is_sdk_v046() {
-        errors::bad_redelegation_dst
-    } else {
-        errors::bad_redelegation_src
+    use cosmos_sdk_store::staking::{
+        RedelegationCheck as Check, RedelegationError as Error, check_redelegation,
     };
-    let src_v = store::get_validator(ctx, src)?.ok_or_else(missing_src)?;
-    if store::has_receiving_redelegation(ctx, del, src)? {
-        return Err(errors::transitive_redelegation());
-    }
-    // HasMaxRedelegationEntries
-    if let Some(r) = store::get_red(ctx, del, src, dst)? {
-        let max = store::max_entries(ctx)? as usize;
-        if r.entries.len() >= max {
-            return Err(errors::max_redelegation_entries());
+
+    let checked = check_redelegation(
+        ctx.sdk_version(),
+        ctx,
+        [src, dst],
+        store::get_validator,
+        |ctx| store::has_receiving_redelegation(ctx, del, src),
+        |ctx| Ok(store::get_red(ctx, del, src, dst)?.map(|r| ((), r.entries.len()))),
+        store::max_entries,
+    )?;
+    let (src_v, dst_v) = match checked {
+        Check::Allowed {
+            source,
+            destination,
+            ..
+        } => (source, destination),
+        Check::Rejected(reason) => {
+            return Err(match reason {
+                Error::SameValidator => errors::self_redelegation(),
+                Error::MissingDestination => errors::bad_redelegation_dst(),
+                Error::MissingSource => errors::bad_redelegation_src(),
+                Error::Transitive => errors::transitive_redelegation(),
+                Error::TooManyEntries => errors::max_redelegation_entries(),
+            });
         }
-    }
+    };
     let amount = unbond(ctx, del, src, shares)?;
     if amount.is_zero() {
         return Err(errors::tiny_redelegation_amount());
