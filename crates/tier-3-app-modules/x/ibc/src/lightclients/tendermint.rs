@@ -796,6 +796,16 @@ pub fn check_misbehaviour_header(
     h: &Header,
     now: Nanos,
 ) -> Result<()> {
+    check_misbehaviour_header_for(crate::host::DEFAULT_HOST, cs, cons, h, now)
+}
+
+fn check_misbehaviour_header_for(
+    ibc: crate::host::IbcGo,
+    cs: &ClientState,
+    cons: &ConsensusState,
+    h: &Header,
+    now: Nanos,
+) -> Result<()> {
     let tvals = light::ValidatorSet::from_proto(h.trusted_validators.as_ref()).map_err(|e| {
         crate::errors::unregistered(format!(
             "trusted validator set is not tendermint validator set type: {e}"
@@ -819,7 +829,8 @@ pub fn check_misbehaviour_header(
     }
     let mut chain_id = cs.chain_id.clone();
     if client::is_revision_format(&chain_id) {
-        chain_id = client::set_revision_number(&chain_id, header_height(h)?.revision_number);
+        chain_id =
+            client::set_revision_number_for(ibc, &chain_id, header_height(h)?.revision_number);
     }
     let tl = trust_level(cs);
     light::verify_commit_light_trusting(&chain_id, &tvals, &commit, tl.numerator, tl.denominator)
@@ -832,6 +843,7 @@ pub fn check_misbehaviour_header(
 
 /// `verifyMisbehaviour`.
 fn verify_misbehaviour(
+    ibc: crate::host::IbcGo,
     ctx: &mut Context<'_>,
     client_id: &str,
     cs: &ClientState,
@@ -854,9 +866,9 @@ fn verify_misbehaviour(
         ))
     })?;
     let now = block_time(ctx);
-    check_misbehaviour_header(cs, &c1, &h1, now)
+    check_misbehaviour_header_for(ibc, cs, &c1, &h1, now)
         .map_err(|e| e.wrap("verifying Header1 in Misbehaviour failed"))?;
-    check_misbehaviour_header(cs, &c2, &h2, now)
+    check_misbehaviour_header_for(ibc, cs, &c2, &h2, now)
         .map_err(|e| e.wrap("verifying Header2 in Misbehaviour failed"))
 }
 
@@ -867,9 +879,20 @@ pub fn verify_client_message(
     cs: &ClientState,
     msg: &ClientMessage,
 ) -> Result<()> {
+    verify_client_message_for(crate::host::DEFAULT_HOST, ctx, client_id, cs, msg)
+}
+
+/// Select the keeper that interprets the revision on both evidence headers.
+pub fn verify_client_message_for(
+    ibc: crate::host::IbcGo,
+    ctx: &mut Context<'_>,
+    client_id: &str,
+    cs: &ClientState,
+    msg: &ClientMessage,
+) -> Result<()> {
     match msg {
         ClientMessage::Header(h) => verify_header(ctx, client_id, cs, h),
-        ClientMessage::Misbehaviour(m) => verify_misbehaviour(ctx, client_id, cs, m),
+        ClientMessage::Misbehaviour(m) => verify_misbehaviour(ibc, ctx, client_id, cs, m),
     }
 }
 
@@ -1488,8 +1511,14 @@ mod delay_tests {
             }),
             ..Misbehaviour::default()
         };
-        let error = verify_misbehaviour(&mut ctx, "07-tendermint-0", &ClientState::default(), &m)
-            .expect_err("the trusted consensus state is absent");
+        let error = verify_misbehaviour(
+            crate::host::DEFAULT_HOST,
+            &mut ctx,
+            "07-tendermint-0",
+            &ClientState::default(),
+            &m,
+        )
+        .expect_err("the trusted consensus state is absent");
         assert!(error.log.starts_with(
             "could not get trusted consensus state from clientStore for Header1 at TrustedHeight: 4-99"
         ));
