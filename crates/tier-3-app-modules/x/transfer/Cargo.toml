@@ -14,7 +14,7 @@ workspace = true
 
 [dependencies]
 cosmos-sdk-coins.workspace = true
-cosmos-sdk-ibc.workspace = true
+cosmos-sdk-ibc = { workspace = true, features = ["sdk-math"] }
 ibc-types = { path = "../../../tier-1-protocol-types/ibc-types" }
 gostr = { path = "../../../tier-0-primitives/gostr" }
 celestia-proto = { path = "../../../tier-1-protocol-types/celestia-proto" }

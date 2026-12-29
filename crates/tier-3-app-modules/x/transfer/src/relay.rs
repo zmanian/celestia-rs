@@ -163,24 +163,33 @@ impl PacketData {
 
     /// `FungibleTokenPacketData.ValidateBasic`.
     pub fn validate_basic(&self) -> Result<()> {
-        let Ok(amount) = Amount::parse(&self.amount) else {
-            return Err(errors::invalid_amount(&format!(
-                "unable to parse transfer amount ({}) into math.Int",
-                self.amount
-            )));
-        };
-        if !amount.is_positive() {
-            return Err(errors::invalid_amount(&format!(
-                "amount must be strictly positive: got {amount}"
-            )));
-        }
-        if self.sender.trim().is_empty() {
-            return Err(ierr::invalid_address("sender address cannot be blank"));
-        }
-        if self.receiver.trim().is_empty() {
-            return Err(ierr::invalid_address("receiver address cannot be blank"));
-        }
-        validate_prefixed_denom(&self.denom)
+        self.validate_for(x_ibc::host::DEFAULT_HOST).map(|_| ())
+    }
+
+    /// Validate with the executing application's IBC release and retain
+    /// the parsed amount for the keeper.
+    pub fn validate_for(&self, host: cosmos_sdk_ibc::IbcGo) -> Result<Amount> {
+        use ics20::TransferError;
+        host.validate_transfer_packet_with(
+            &self.denom,
+            &self.amount,
+            &self.sender,
+            &self.receiver,
+            gostr::to_go_bytes,
+        )
+        .map_err(|err| match err {
+            TransferError::Denom(reason) => denom_error(reason),
+            TransferError::BlankSender | TransferError::BlankReceiver => {
+                ierr::invalid_address(err.to_string())
+            }
+            // Preserve the historical v8 diagnostic for this application.
+            TransferError::NonPositive(ref amount) if host == cosmos_sdk_ibc::IbcGo::V8 => {
+                errors::invalid_amount(&format!("{err}: got {amount}"))
+            }
+            TransferError::InvalidAmount(_) | TransferError::NonPositive(_) => {
+                errors::invalid_amount(&err.to_string())
+            }
+        })
     }
 }
 
@@ -204,19 +213,17 @@ pub fn parse_denom_trace(raw: &str) -> DenomTrace {
 /// Check the final component before splitting. The Go parser can consume
 /// the final component as a channel when a trace has more than one hop.
 pub fn validate_prefixed_denom(denom: &str) -> Result<()> {
-    if denom.rsplit('/').next().is_none_or(|s| s.trim().is_empty()) {
-        return Err(errors::invalid_denom_for_transfer(
-            "base denomination cannot be blank",
-        ));
+    x_ibc::host::DEFAULT_HOST
+        .validate_transfer_denom_with(denom, gostr::to_go_bytes)
+        .map(|_| ())
+        .map_err(denom_error)
+}
+
+fn denom_error(error: ics20::DenomError) -> SdkError {
+    match error {
+        ics20::DenomError::BlankBase => errors::invalid_denom_for_transfer(&error.to_string()),
+        ics20::DenomError::InvalidHop(reason) => x_ibc::host::err_invalid_id(&reason),
     }
-    for (hop, (port, channel)) in split_denom(denom).hops().enumerate() {
-        let i = hop * 2;
-        x_ibc::host::port_identifier_validator(port)
-            .map_err(|e| e.wrap(format!("invalid port ID at position {i}")))?;
-        x_ibc::host::channel_identifier_validator(channel)
-            .map_err(|e| e.wrap(format!("invalid channel ID at position {i}")))?;
-    }
-    Ok(())
 }
 
 /// `ValidateIBCDenom`.
@@ -564,7 +571,8 @@ pub fn validate_msg_update_params(msg: &MsgUpdateParams) -> Result<()> {
 
 /// Keeper `OnRecvPacket`.
 pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> Result<()> {
-    data.validate_basic()
+    let amount = data
+        .validate_for(x_ibc::host::DEFAULT_HOST)
         .map_err(|e| e.wrap("error validating ICS-20 transfer packet data"))?;
     if !get_params(ctx)?.receive_enabled {
         return Err(errors::receive_disabled(""));
@@ -574,9 +582,6 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
             "failed to decode receiver address: {}",
             data.receiver
         ))
-    })?;
-    let amount = Amount::parse(&data.amount).map_err(|_| {
-        errors::invalid_amount(&format!("unable to parse transfer amount: {}", data.amount))
     })?;
     let local = x_ibc::host::DEFAULT_HOST.receive_denom(
         (&p.source_port, &p.source_channel),
