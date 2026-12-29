@@ -5,6 +5,8 @@
 //! consAddr || chunk (u64 LE)` missed-block bitmap chunks (bits-and-blooms
 //! `bitset` binary encoding, 1024 bits per chunk).
 
+mod downtime;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::crypto::{ed25519, secp256k1};
 use celestia_proto::cosmos::slashing::v1beta1 as pb;
@@ -355,32 +357,7 @@ pub fn handle_validator_signature(
         size: window,
         min_signed,
     };
-    if let Some(distribution_height) =
-        signing.distribution_height(height, info.missed_blocks_counter)
-    {
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, cons)?
-            .ok_or_else(x_staking::errors::no_validator_found)?;
-        if !v.jailed {
-            let fraction = get_params(ctx)?.slash_fraction_downtime;
-            let burned = x_staking::slash(ctx, cons, distribution_height, power, &fraction)?;
-            ctx.events.emit(event(
-                "slash",
-                [
-                    ("address", cons_str.clone()),
-                    ("power", power.to_string()),
-                    ("reason", "missing_signature".to_owned()),
-                    ("jailed", cons_str.clone()),
-                    ("burned_coins", burned.to_string()),
-                ],
-            ));
-            // Go ignores the error of `sk.Jail` here.
-            let _ = x_staking::jail(ctx, cons);
-            let jail = get_params(ctx)?.downtime_jail_duration;
-            let until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.after_downtime(missed_blocks, until);
-            delete_missed_block_bitmap(ctx, cons)?;
-        }
-    }
+    downtime::apply(ctx, cons, cons_str, power, signing, &mut info)?;
     set_signing_info(ctx, cons, &info)
 }
 
@@ -496,44 +473,15 @@ fn v046_handle_validator_signature(
             ],
         ));
     }
-    // Go `int64` arithmetic wraps (#1105).
-    let min_height = info.start_height.wrapping_add(v046_window(ctx)?);
-    let max_missed = v046_window(ctx)?.wrapping_sub(min_signed);
-    if height > min_height && info.missed_blocks_counter > max_missed {
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, cons)?;
-        // A missing or jailed validator is only logged in Go.
-        if v.is_some_and(|v| !v.jailed) {
-            // `height - ValidatorUpdateDelay - 1`.
-            let distribution_height = height.wrapping_sub(1).wrapping_sub(1);
-            let fraction = v046_slash_fraction_downtime(ctx)?;
-            let burned = x_staking::slash(ctx, cons, distribution_height, power, &fraction)?;
-            ctx.events.emit(event(
-                "slash",
-                [
-                    ("address", cons_str.clone()),
-                    ("power", power.to_string()),
-                    ("reason", "missing_signature".to_owned()),
-                    ("jailed", cons_str.clone()),
-                    ("burned_coins", burned.to_string()),
-                ],
-            ));
-            // `sk.Jail`: `mustGetValidatorByConsAddr`, then `jailValidator`
-            // (a Go panic for an already jailed validator).
-            x_staking::jail(ctx, cons)?;
-            let jail = x_params::v046::get_i64(ctx, "slashing", "DowntimeJailDuration")?;
-            let jail = Duration {
-                seconds: jail / 1_000_000_000,
-                nanos: i32::try_from(jail % 1_000_000_000)
-                    .map_err(|e| errs::logic(e.to_string()))?,
-            };
-            let until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.after_downtime(MissedBlocks::BitArray, until);
-            v046_clear_missed_blocks(ctx, cons)?;
-            // The log line's `SlashFractionDowntime(ctx).String()` argument
-            // is evaluated (a metered read) whatever the log level.
-            v046_slash_fraction_downtime(ctx)?;
-        }
-    }
+    // The v0.46 handler reads the same subspace parameter separately for
+    // the minimum height and maximum misses. Both reads consume gas.
+    let signing = SigningWindow {
+        start_height: info.start_height,
+        size: v046_window(ctx)?,
+        min_signed,
+    };
+    v046_window(ctx)?;
+    downtime::apply(ctx, cons, cons_str, power, signing, &mut info)?;
     set_signing_info(ctx, cons, &info)
 }
 
