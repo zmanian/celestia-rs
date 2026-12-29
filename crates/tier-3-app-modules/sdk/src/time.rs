@@ -9,8 +9,9 @@ use protobuf_wkt::{Duration, Timestamp};
 
 use cosmos_sdk_types::time as utc;
 pub use cosmos_sdk_types::time::{
-    GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, go_duration_string,
-    parse_duration, parse_rfc3339_nano,
+    DurationError, GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, TimestampError,
+    duration_from_proto, go_duration_string, parse_duration, parse_rfc3339_nano,
+    validate_timestamp,
 };
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
@@ -43,17 +44,9 @@ pub fn duration_nanos(d: &Duration) -> i128 {
 
 /// Go `Duration` from nanoseconds.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the input is i64 nanos, so seconds fit i64 and the remainder is below 1e9"
-)]
 pub fn duration_from_nanos(n: i64) -> Duration {
-    let n = i128::from(n);
-    // Go's Duration proto encoding keeps seconds and nanos with the same sign.
-    Duration {
-        seconds: (n / NANOS_PER_SEC) as i64,
-        nanos: (n % NANOS_PER_SEC) as i32,
-    }
+    let (seconds, nanos) = utc::duration_to_proto(n);
+    Duration { seconds, nanos }
 }
 
 /// Go `t.Add(d)`.
