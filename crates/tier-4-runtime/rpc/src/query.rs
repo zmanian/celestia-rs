@@ -1070,6 +1070,12 @@ mod tests {
         assert!(Query::new("tx.height१ EXISTS").is_ok());
         assert!(Query::new("tx.heightⅠ EXISTS").is_err());
         assert!(Query::new("tx.heightा EXISTS").is_err());
+        // The pinned Go tables include Kawi digits but exclude Unicode 16
+        // additions. Whitespace separates a tag from its operator.
+        assert!(Query::new("\u{11f50}.amount\u{00a0}EXISTS").is_ok());
+        assert!(Query::new("tx.\u{1c89} EXISTS").is_err());
+        assert!(Query::new("tx.\u{10d40} EXISTS").is_err());
+        assert!(Query::new("tx.height\u{200b}EXISTS").is_err());
     }
 
     #[test]
