@@ -121,6 +121,8 @@ pub struct Release {
     pub cosmos_sdk: CosmosSdk,
     /// Effective ibc-go module, including any Go replacement.
     pub ibc_go: IbcVersion,
+    /// Effective packet-forward middleware replacement in this binary.
+    pub packet_forward: PacketForwardVersion,
     /// Go module that provides the evidence keeper.
     pub evidence: EvidenceVersion,
     /// The hyperlane-cosmos the release builds on (`None` before v4).
@@ -137,7 +139,8 @@ pub struct Release {
 // Preserve the Celestia-only enum under its existing name. Other modules
 // can select SDK behavior independently of the chain's app version.
 pub use cosmos_sdk_version::{
-    CelestiaSdk as CosmosSdk, EvidenceVersion, IbcVersion, ModuleVersions, SdkVersion, StoreLayout,
+    CelestiaSdk as CosmosSdk, EvidenceVersion, IbcVersion, ModuleVersions, PacketForwardVersion,
+    SdkVersion, StoreLayout,
 };
 
 /// Where shared keepers obtain the SDK identity. The embedded application
@@ -377,6 +380,7 @@ const V046_MEMORY_STORES: &[&str] = &["mem_capability"];
 type Deps = (
     CosmosSdk,
     IbcVersion,
+    PacketForwardVersion,
     EvidenceVersion,
     Option<HyperlaneCosmos>,
     GoSquare,
@@ -386,7 +390,7 @@ const fn entry(
     app_version: u64,
     stores: &'static [&'static str],
     upgrade_handlers: &'static [&'static str],
-    (cosmos_sdk, ibc_go, evidence, hyperlane, go_square): Deps,
+    (cosmos_sdk, ibc_go, packet_forward, evidence, hyperlane, go_square): Deps,
 ) -> Release {
     let sdk = SdkVersion::Celestia(cosmos_sdk);
     let sdk_line = match sdk.store_layout() {
@@ -406,6 +410,7 @@ const fn entry(
         upgrade_handlers,
         cosmos_sdk,
         ibc_go,
+        packet_forward,
         evidence,
         hyperlane,
         go_square,
@@ -430,6 +435,7 @@ const RELEASES: [Release; 12] = {
     use GoSquare as Sq;
     use HyperlaneCosmos as Hl;
     use IbcVersion as Ibc;
+    use PacketForwardVersion as Pfm;
     [
         entry(
             1,
@@ -438,6 +444,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_46,
                 Ibc::CelestiaV6_3_0,
+                Pfm::UpstreamV6_1_2,
                 Ev::EmbeddedV0_46,
                 None,
                 Sq::V1,
@@ -450,6 +457,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_46,
                 Ibc::CelestiaV6_3_0,
+                Pfm::UpstreamV6_1_2,
                 Ev::EmbeddedV0_46,
                 None,
                 Sq::V1,
@@ -462,6 +470,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_46,
                 Ibc::CelestiaV6_3_0,
+                Pfm::UpstreamV6_1_2,
                 Ev::EmbeddedV0_46,
                 None,
                 Sq::V2,
@@ -474,6 +483,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_50Celestia1_29,
                 Ibc::UpstreamV8_7_0,
+                Pfm::UpstreamV8_2_0,
                 Ev::UpstreamV0_1_1,
                 Some(Hl::V1_0_1),
                 Sq::V2,
@@ -486,6 +496,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_50Celestia1_31,
                 Ibc::UpstreamV8_7_0,
+                Pfm::UpstreamV8_2_0,
                 Ev::UpstreamV0_1_1,
                 Some(Hl::V1_0_1),
                 Sq::V2,
@@ -498,6 +509,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_51_8,
                 Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
                 Ev::UpstreamV0_1_1,
                 Some(Hl::V1_0_1),
                 Sq::V3,
@@ -510,6 +522,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_1,
                 Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
                 Ev::UpstreamV0_1_1,
                 Some(Hl::V1_1_0),
                 Sq::V3,
@@ -522,6 +535,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_6,
                 Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
                 Ev::UpstreamV0_1_1,
                 Some(Hl::V1_1_0),
                 Sq::V3,
@@ -534,6 +548,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_8,
                 Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
                 Ev::UpstreamV0_1_1,
                 Some(Hl::V1_1_0),
                 Sq::V4Rc4,
@@ -546,6 +561,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_12,
                 Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
                 Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
@@ -558,6 +574,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_52_12,
                 Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
                 Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
@@ -570,6 +587,7 @@ const RELEASES: [Release; 12] = {
             (
                 Sdk::V0_53_11,
                 Ibc::CelestiaV8_8_0,
+                Pfm::CelestiaV8_2_1,
                 Ev::CelestiaV0_1_2,
                 Some(Hl::CelestiaV1_3),
                 Sq::V4,
@@ -591,6 +609,7 @@ impl Release {
         ModuleVersions {
             sdk: SdkVersion::Celestia(self.cosmos_sdk),
             ibc: self.ibc_go,
+            packet_forward: Some(self.packet_forward),
             evidence: self.evidence,
             wasmd: None,
         }
@@ -1061,6 +1080,12 @@ mod tests {
                 _ => IbcVersion::CelestiaV8_7_2,
             };
             assert_eq!(modules.ibc, expected);
+            let forward = match version {
+                1 => PacketForwardVersion::UpstreamV6_1_2,
+                12 => PacketForwardVersion::CelestiaV8_2_1,
+                _ => PacketForwardVersion::UpstreamV8_2_0,
+            };
+            assert_eq!(modules.packet_forward, Some(forward));
             let evidence = match version {
                 1 => EvidenceVersion::EmbeddedV0_46,
                 10..=12 => EvidenceVersion::CelestiaV0_1_2,
