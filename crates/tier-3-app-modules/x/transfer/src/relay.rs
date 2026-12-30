@@ -294,6 +294,35 @@ pub fn denom_path_from_hash(ctx: &mut Context<'_>, denom: &str) -> Result<String
     Ok(full_denom_path(&trace))
 }
 
+/// Keep the older codec path for Go strings whose internal representation
+/// differs from their bytes, or a path outside the shared voucher format.
+pub(super) fn register_remote(
+    ctx: &mut Context<'_>,
+    trace: &DenomTrace,
+) -> Result<([u8; 32], String)> {
+    if gostr::to_go_bytes(&trace.path).as_ref() == trace.path.as_bytes()
+        && gostr::to_go_bytes(&trace.base_denom).as_ref() == trace.base_denom.as_bytes()
+        && let Some(voucher) = ics20::voucher::Voucher::new(
+            x_ibc::host::DEFAULT_HOST,
+            &trace.path,
+            trace.base_denom.as_bytes(),
+        )
+    {
+        crate::register_voucher(ctx, &voucher)?;
+        return Ok((*voucher.hash(), voucher.denom().to_owned()));
+    }
+
+    let hash = denom_trace_hash(trace);
+    if !has_denom_trace(ctx, &hash)? {
+        set_denom_trace(ctx, trace)?;
+    }
+    let voucher_denom = ibc_denom(trace);
+    if !has_denom_metadata(ctx, &voucher_denom)? {
+        x_bank::set_denom_metadata(ctx, &denom_metadata(trace))?;
+    }
+    Ok((hash, voucher_denom))
+}
+
 /// `HasDenomTrace`.
 fn has_denom_trace(ctx: &mut Context<'_>, hash: &[u8]) -> Result<bool> {
     ctx.has(crate::STORE_KEY, &crate::trace_key(hash))
@@ -621,14 +650,7 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
         path: local.path,
         base_denom: local.base,
     };
-    let hash = denom_trace_hash(&trace);
-    if !has_denom_trace(ctx, &hash)? {
-        set_denom_trace(ctx, &trace)?;
-    }
-    let voucher_denom = ibc_denom(&trace);
-    if !has_denom_metadata(ctx, &voucher_denom)? {
-        x_bank::set_denom_metadata(ctx, &denom_metadata(&trace))?;
-    }
+    let (hash, voucher_denom) = register_remote(ctx, &trace)?;
     ctx.events.emit(event(
         "denomination_trace",
         [
