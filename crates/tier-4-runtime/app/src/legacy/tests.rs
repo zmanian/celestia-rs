@@ -1632,6 +1632,7 @@ fn v046_validate_basic_fails_like_go() {
         sdk::error::recover(|| msgs::validate_basic_tx_msgs(&[celestia_proto::Any::pack(&multi)]))
             .unwrap_err();
     assert_eq!((e.codespace, e.code), ("undefined", 111_222));
+    assert_eq!(e.log, "invalid coin denominations; utia, uatom");
     let e = msgs::validate_basic_tx_msgs(&[]).unwrap_err();
     assert_eq!((e.codespace, e.code), ("sdk", 18));
     let send = |from: &str, amount: Vec<Coin>| {

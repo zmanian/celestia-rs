@@ -12,8 +12,11 @@ use prost::{Message, Name};
 use sdk::coins::Coins;
 use sdk::error::sdk as errs;
 use sdk::event::event;
+use sdk::version::{CosmosSdk, SdkVersion};
 use sdk::{Context, Result};
-pub(super) use x_bank::msgs::is_send_enabled_coins;
+pub(super) use x_bank::msgs::{is_send_enabled_coins, valid_raw_coins as valid_positive_coins};
+
+const LEGACY_SDK: SdkVersion = SdkVersion::Celestia(CosmosSdk::V0_46);
 
 fn decode<M: Message + Default>(msg: &Any) -> Result<M> {
     M::decode(msg.value.as_slice()).map_err(|e| errs::tx_decode(e.to_string()))
@@ -23,60 +26,6 @@ fn decode<M: Message + Default>(msg: &Any) -> Result<M> {
 pub(super) fn acc_address(s: &str, what: &str) -> Result<Vec<u8>> {
     sdk::address::acc_from_bech32_go(s)
         .map_err(|e| errs::invalid_address(format!("invalid {what} address: {e}")))
-}
-
-/// `Coins.IsValid() && Coins.IsAllPositive()` of decoded coins, failing
-/// with `ErrInvalidCoins` wrapping their string.
-pub(super) fn valid_positive_coins(
-    coins: &[celestia_proto::cosmos::base::v1beta1::Coin],
-) -> Result<Coins> {
-    let invalid = || errs::invalid_coins("").wrap(sdk::coins::raw_coins_string(coins));
-    if !sdk::coins::raw_coins_is_valid(coins)? {
-        return Err(invalid());
-    }
-    let c = Coins::from_proto(coins)?;
-    // `IsAllPositive` is false for empty coins.
-    if c.is_empty() || !c.iter().all(|c| c.amount.is_positive()) {
-        return Err(invalid());
-    }
-    Ok(c)
-}
-
-/// v0.46 `Coins.IsEqual`: different lengths are unequal; otherwise the
-/// sorted coins are compared pairwise and a denom mismatch is a Go panic.
-fn coins_is_equal(a: &Coins, b: &Coins) -> Result<bool> {
-    if a.0.len() != b.0.len() {
-        return Ok(false);
-    }
-    for (x, y) in a.iter().zip(b.iter()) {
-        if x.denom != y.denom {
-            return Err(sdk::error::go_panic(format!(
-                "invalid coin denominations; {x}, {y}"
-            )));
-        }
-        if x.amount != y.amount {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// bank `ValidateInputsOutputs` (v0.46: any number of inputs).
-fn validate_inputs_outputs(inputs: &[bank::Input], outputs: &[bank::Output]) -> Result<()> {
-    let mut total_in = Coins::new();
-    for i in inputs {
-        acc_address(&i.address, "input")?;
-        total_in = total_in.add(&valid_positive_coins(&i.coins)?)?;
-    }
-    let mut total_out = Coins::new();
-    for o in outputs {
-        acc_address(&o.address, "output")?;
-        total_out = total_out.add(&valid_positive_coins(&o.coins)?)?;
-    }
-    if !coins_is_equal(&total_in, &total_out)? {
-        return Err(x_bank::msgs::errors::input_output_mismatch());
-    }
-    Ok(())
 }
 
 /// `sdk.ValAddressFromBech32`, failing with `invalid <what> address`.
@@ -200,13 +149,8 @@ pub fn validate_basic(msg: &Any) -> Result<()> {
         valid_positive_coins(&m.amount)?;
     } else if msg.type_url == bank::MsgMultiSend::type_url() {
         let m: bank::MsgMultiSend = decode(msg)?;
-        if m.inputs.is_empty() {
-            return Err(x_bank::msgs::errors::no_inputs());
-        }
-        if m.outputs.is_empty() {
-            return Err(x_bank::msgs::errors::no_outputs());
-        }
-        validate_inputs_outputs(&m.inputs, &m.outputs)?;
+        x_bank::msgs::validate_multi_send_counts(LEGACY_SDK, &m)?;
+        x_bank::msgs::validate_multi_send_totals(LEGACY_SDK, &m.inputs, &m.outputs)?;
     } else if msg.type_url == staking::MsgDelegate::type_url() {
         let m: staking::MsgDelegate = decode(msg)?;
         acc_address(&m.delegator_address, "delegator")?;
@@ -402,7 +346,7 @@ fn multi_send(
             )));
         }
     }
-    validate_inputs_outputs(&msg.inputs, &msg.outputs)?;
+    x_bank::msgs::validate_multi_send_totals(LEGACY_SDK, &msg.inputs, &msg.outputs)?;
     for i in &msg.inputs {
         let addr = acc_address(&i.address, "input")?;
         x_bank::sub_unlocked_coins(ctx, &addr, &Coins::from_proto(&i.coins)?)?;
