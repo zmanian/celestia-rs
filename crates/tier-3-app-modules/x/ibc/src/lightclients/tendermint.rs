@@ -1073,6 +1073,22 @@ fn verify_delay_period_passed(
         })
 }
 
+/// A request against one Tendermint client. Both delays must have passed.
+pub struct ProofRequest<'a> {
+    /// Trusted consensus height for the proof.
+    pub height: &'a Height,
+    /// Connection time delay in nanoseconds.
+    pub delay_time: u64,
+    /// Connection delay in blocks.
+    pub delay_block: u64,
+    /// Original encoded Merkle proof.
+    pub proof: &'a [u8],
+    /// Commitment path including the counterparty prefix.
+    pub path: &'a MerklePath,
+    /// Expected value, or None for non-membership.
+    pub value: Option<&'a [u8]>,
+}
+
 /// `ClientState.VerifyMembership` (`value = None` for `VerifyNonMembership`).
 #[expect(
     clippy::too_many_arguments,
@@ -1089,6 +1105,38 @@ pub fn verify_membership(
     path: &MerklePath,
     value: Option<&[u8]>,
 ) -> Result<()> {
+    verify_membership_for(
+        crate::host::DEFAULT_HOST,
+        ctx,
+        client_id,
+        cs,
+        ProofRequest {
+            height: h,
+            delay_time,
+            delay_block,
+            proof,
+            path,
+            value,
+        },
+    )
+}
+
+/// Check the proof and both delays using the calling application's host.
+pub fn verify_membership_for(
+    ibc: crate::host::IbcGo,
+    ctx: &mut Context<'_>,
+    client_id: &str,
+    cs: &ClientState,
+    request: ProofRequest<'_>,
+) -> Result<()> {
+    let ProofRequest {
+        height: h,
+        delay_time,
+        delay_block,
+        proof,
+        path,
+        value,
+    } = request;
     if height::lt(&latest(cs), h) {
         // Go formats both heights with `%d`.
         return Err(ierr::invalid_height(format!(
@@ -1106,10 +1154,16 @@ pub fn verify_membership(
     })?;
     let root = cons.root.unwrap_or_default().hash;
     match value {
-        Some(v) => {
-            crate::commitment::verify_membership(&merkle_proof, &cs.proof_specs, &root, path, v)
-        }
-        None => crate::commitment::verify_non_membership(
+        Some(v) => crate::commitment::verify_membership_for(
+            ibc,
+            &merkle_proof,
+            &cs.proof_specs,
+            &root,
+            path,
+            v,
+        ),
+        None => crate::commitment::verify_non_membership_for(
+            ibc,
             &merkle_proof,
             &cs.proof_specs,
             &root,

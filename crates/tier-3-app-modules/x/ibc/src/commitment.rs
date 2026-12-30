@@ -1,13 +1,13 @@
 //! ICS-23 commitment proofs (`core/23-commitment`): Merkle paths with the
 //! counterparty prefix and chained `MerkleProof` verification.
 
-use std::sync::OnceLock;
-
 use celestia_proto::ibc::core::commitment::v1::{MerklePath, MerklePrefix, MerkleProof};
+use cosmos_sdk_ibc::commitment::{ProofArguments, ProofError};
 use ics23::commitment_proof::Proof;
 use sdk::{Result, SdkError};
 
 use crate::errors::commitment as errs;
+use crate::host::{DEFAULT_HOST, IbcGo};
 use crate::ics23go::{self, Fail, calculate_existence};
 
 /// A Go panic raised inside ics23 (a returned error never reaches here).
@@ -15,26 +15,6 @@ fn go_panic(f: Fail) -> SdkError {
     match f {
         Fail::Panic(log) | Fail::Err(log) => sdk::error::go_panic(log),
     }
-}
-
-static CHECKS_AS_V10: OnceLock<bool> = OnceLock::new();
-
-/// Sets whether this process checks proofs as ibc-go v10 does, instead of v8.
-/// Both accept the same proofs, but v10 has other errors for the rest, and
-/// panics for some that are compressed. For programs that run another chain
-/// with this crate; call it at startup.
-///
-/// # Errors
-///
-/// Returns the value in force if it is already set, or already used, and
-/// different.
-pub fn set_checks_as_v10(new: bool) -> core::result::Result<(), bool> {
-    let current = *CHECKS_AS_V10.get_or_init(|| new);
-    if current == new { Ok(()) } else { Err(current) }
-}
-
-fn checks_as_v10() -> bool {
-    *CHECKS_AS_V10.get_or_init(|| false)
 }
 
 /// `GetSDKSpecs`: IAVL then Tendermint.
@@ -79,24 +59,30 @@ fn calculate(p: &ics23::CommitmentProof) -> core::result::Result<Vec<u8>, String
     }
 }
 
-fn validate_args(proof: &MerkleProof, specs: &[ics23::ProofSpec], root: &[u8]) -> Result<()> {
-    if proof.proofs.is_empty() {
-        if checks_as_v10() {
-            return Err(errs::invalid_merkle_proof("proof must not be empty"));
+fn validate_args(
+    ibc: IbcGo,
+    proof: &MerkleProof,
+    specs: &[ics23::ProofSpec],
+    root: &[u8],
+    path: &MerklePath,
+    value: Option<&[u8]>,
+) -> Result<()> {
+    ProofArguments {
+        proofs: proof.proofs.len(),
+        specs: specs.len(),
+        // Prost decodes repeated messages into a dense vector.
+        missing_spec: None,
+        path: path.key_path.len(),
+    }
+    .validate(ibc, root, value)
+    .map_err(|err| match err {
+        ProofError::EmptyProof(_) | ProofError::EmptyRoot | ProofError::SpecCount { .. } => {
+            errs::invalid_merkle_proof(err.to_string())
         }
-        return Err(errs::invalid_merkle_proof("proof cannot be empty"));
-    }
-    if root.is_empty() {
-        return Err(errs::invalid_merkle_proof("root cannot be empty"));
-    }
-    if specs.len() != proof.proofs.len() {
-        return Err(errs::invalid_merkle_proof(format!(
-            "length of specs: {} not equal to length of proof: {}",
-            specs.len(),
-            proof.proofs.len()
-        )));
-    }
-    Ok(())
+        ProofError::MissingSpec(_) | ProofError::PathLength { .. } | ProofError::EmptyValue => {
+            errs::invalid_proof(err.to_string())
+        }
+    })
 }
 
 /// `%s` of a `MerklePath` value (its `String` has a pointer receiver):
@@ -187,18 +173,20 @@ pub fn verify_membership(
     path: &MerklePath,
     value: &[u8],
 ) -> Result<()> {
-    validate_args(proof, specs, root)?;
-    if path.key_path.len() != specs.len() {
-        return Err(errs::invalid_proof(format!(
-            "path length {} not same as proof {}",
-            path.key_path.len(),
-            specs.len()
-        )));
-    }
-    if value.is_empty() {
-        return Err(errs::invalid_proof("empty value in membership proof"));
-    }
-    if checks_as_v10() {
+    verify_membership_for(DEFAULT_HOST, proof, specs, root, path, value)
+}
+
+/// Verify membership under the chosen ibc-go host.
+pub fn verify_membership_for(
+    ibc: IbcGo,
+    proof: &MerkleProof,
+    specs: &[ics23::ProofSpec],
+    root: &[u8],
+    path: &MerklePath,
+    value: &[u8],
+) -> Result<()> {
+    validate_args(ibc, proof, specs, root, path, Some(value))?;
+    if ibc == IbcGo::V10 {
         return v10::verify_chained(root, specs, &proof.proofs, path, value.to_vec(), 0);
     }
     verify_chained_membership(root, specs, &proof.proofs, path, value.to_vec(), 0)
@@ -300,15 +288,20 @@ pub fn verify_non_membership(
     path: &MerklePath,
     raw: &[u8],
 ) -> Result<()> {
-    validate_args(proof, specs, root)?;
-    if path.key_path.len() != specs.len() {
-        return Err(errs::invalid_proof(format!(
-            "path length {} not same as proof {}",
-            path.key_path.len(),
-            specs.len()
-        )));
-    }
-    if checks_as_v10() {
+    verify_non_membership_for(DEFAULT_HOST, proof, specs, root, path, raw)
+}
+
+/// Verify non-membership using the original proof bytes under the chosen ibc-go host.
+pub fn verify_non_membership_for(
+    ibc: IbcGo,
+    proof: &MerkleProof,
+    specs: &[ics23::ProofSpec],
+    root: &[u8],
+    path: &MerklePath,
+    raw: &[u8],
+) -> Result<()> {
+    validate_args(ibc, proof, specs, root, path, None)?;
+    if ibc == IbcGo::V10 {
         return v10::verify_absence(proof, specs, root, path, raw);
     }
     match &proof.proofs[0].proof {
@@ -361,6 +354,35 @@ mod tests {
         CommitmentProof, ExistenceProof, HostFunctionsManager, HostFunctionsProvider, InnerOp,
         InnerSpec, LeafOp, NonExistenceProof, ProofSpec,
     };
+
+    // Empty proof errors take priority over root, path and value errors.
+    #[test]
+    fn commitment_errors_preserve_the_default_host() {
+        let proof = MerkleProof::default();
+        let path = MerklePath::default();
+        for (host, verb) in [
+            (IbcGo::V10, "must not"),
+            (IbcGo::V8, "cannot"),
+            (IbcGo::V10, "must not"),
+        ] {
+            let expected = format!("proof {verb} be empty: invalid merkle proof");
+            for error in [
+                verify_membership_for(host, &proof, &[], &[], &path, b"").expect_err("empty proof"),
+                verify_non_membership_for(host, &proof, &[], &[], &path, b"")
+                    .expect_err("empty proof"),
+            ] {
+                assert_eq!(error.code, 4);
+                assert_eq!(error.log, expected);
+            }
+        }
+        for error in [
+            verify_membership(&proof, &[], &[], &path, b"").expect_err("empty proof"),
+            verify_non_membership(&proof, &[], &[], &path, b"").expect_err("empty proof"),
+        ] {
+            assert_eq!(error.code, 4);
+            assert_eq!(error.log, "proof cannot be empty: invalid merkle proof");
+        }
+    }
 
     fn sha(b: &[u8]) -> Vec<u8> {
         HostFunctionsManager::sha2_256(b).to_vec()
