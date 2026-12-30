@@ -379,22 +379,25 @@ fn write_ack_for_forwarded_packet(
                 data.amount
             ))
         })?;
-        let token = relay::new_coin(
-            &x_transfer::ibc_denom(&relay::parse_denom_trace(&full)),
-            amount,
-        )?;
+        let refund = keeper(ctx).refund(
+            (&p.source_port, &p.source_channel),
+            (&ifp.refund_port_id, &ifp.refund_channel_id),
+            &full,
+        );
+        let token = relay::new_coin(&refund.trace.bank_denom(), amount)?;
         let escrow = x_transfer::escrow_address(&p.source_port, &p.source_channel);
         let refund_escrow = x_transfer::escrow_address(&ifp.refund_port_id, &ifp.refund_channel_id);
         let new_token = relay::coins(&token);
-        if relay::sender_chain_is_source(&p.source_port, &p.source_channel, &full) {
-            if relay::sender_chain_is_source(&ifp.refund_port_id, &ifp.refund_channel_id, &full) {
+        match refund.action {
+            forward::RefundAction::MoveEscrow => {
                 x_bank::send_coins(ctx, &escrow, &refund_escrow, &new_token).map_err(|e| {
                     plain(format!(
                         "failed to send coins from escrow account to refund escrow account: {}",
                         e.log
                     ))
                 })?;
-            } else {
+            }
+            forward::RefundAction::BurnEscrow => {
                 x_bank::send_from_account_to_module(
                     ctx,
                     &escrow,
@@ -415,29 +418,30 @@ fn write_ack_for_forwarded_packet(
                 })?;
                 relay::sub_escrow(ctx, &token)?;
             }
-        } else {
-            x_bank::mint_coins(ctx, x_transfer::MODULE_NAME, &new_token).map_err(|e| {
-                plain(format!(
-                    "cannot mint coins to the {} module account: {}",
+            forward::RefundAction::MintToEscrow => {
+                x_bank::mint_coins(ctx, x_transfer::MODULE_NAME, &new_token).map_err(|e| {
+                    plain(format!(
+                        "cannot mint coins to the {} module account: {}",
+                        x_transfer::MODULE_NAME,
+                        e.log
+                    ))
+                })?;
+                x_bank::send_from_module_to_account(
+                    ctx,
                     x_transfer::MODULE_NAME,
-                    e.log
-                ))
-            })?;
-            x_bank::send_from_module_to_account(
-                ctx,
-                x_transfer::MODULE_NAME,
-                &refund_escrow,
-                &new_token,
-            )
-            .map_err(|e| {
-                plain(format!(
-                    "cannot send coins from the {} module to the escrow account {}: {}",
-                    x_transfer::MODULE_NAME,
-                    sdk::address::to_bech32(sdk::address::prefixes().acc, &refund_escrow),
-                    e.log
-                ))
-            })?;
-            relay::add_escrow(ctx, &token)?;
+                    &refund_escrow,
+                    &new_token,
+                )
+                .map_err(|e| {
+                    plain(format!(
+                        "cannot send coins from the {} module to the escrow account {}: {}",
+                        x_transfer::MODULE_NAME,
+                        sdk::address::to_bech32(sdk::address::prefixes().acc, &refund_escrow),
+                        e.log
+                    ))
+                })?;
+                relay::add_escrow(ctx, &token)?;
+            }
         }
     }
     write_refund_ack(ctx, &cap, ifp, &ack, nil_result)

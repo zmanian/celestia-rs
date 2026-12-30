@@ -2,10 +2,7 @@
 //! receive middleware. Celestia switches to v8.2.1-celestia from app
 //! version 12. The application still owns the ante limits and packet store.
 
-use cosmos_sdk_ibc::{
-    IbcVersion,
-    forward::{self, Middleware, PacketForwardVersion, Receive},
-};
+use cosmos_sdk_ibc::forward::{self, Middleware, Receive};
 use gojson::Value;
 
 /// The Go form of a decoded (valid UTF-8) JSON string.
@@ -81,34 +78,22 @@ impl From<forward::ForwardMetadata> for ForwardMetadata {
     }
 }
 
-/// Use the linked host of the executing binary. Versions 4 and 5 link
-/// upstream ibc-go v8.7.0. Version 1 uses v9 rules outside its own driver.
-/// Keep the v12 gate for versions beyond the historical release table.
+/// Use both modules of the executing release. Version 1 uses v9 rules
+/// outside the legacy v6 driver. Future versions keep the v12 gate.
 pub(super) const fn for_app(app: u64) -> Middleware {
     use sdk::version::{MAINLINE_RULES_FROM, Release, is_v12};
 
-    const EARLY: Middleware = Middleware::for_releases(
-        PacketForwardVersion::UpstreamV8_2_0,
-        Release::executing(4).ibc_go,
-    )
-    .expect("upstream middleware on the v4 and v5 host");
-    const UPSTREAM: Middleware = Middleware::for_releases(
-        PacketForwardVersion::UpstreamV8_2_0,
-        Release::executing(11).ibc_go,
-    )
-    .expect("upstream middleware on the Celestia v11 host");
-    const FORK: Middleware = Middleware::for_releases(
-        PacketForwardVersion::CelestiaV8_2_1,
-        Release::executing(MAINLINE_RULES_FROM).ibc_go,
-    )
-    .expect("forked middleware on the Celestia v12 host");
-
+    const LEGACY: Middleware = Middleware::for_modules(Release::executing(9).modules())
+        .expect("v9 middleware outside the legacy driver");
+    const MAINLINE: Middleware =
+        Middleware::for_modules(Release::executing(MAINLINE_RULES_FROM).modules())
+            .expect("v12 packet-forward and IBC releases");
     if is_v12(app) {
-        FORK
-    } else if matches!(Release::executing(app).ibc_go, IbcVersion::UpstreamV8_7_0) {
-        EARLY
-    } else {
-        UPSTREAM
+        return MAINLINE;
+    }
+    match Middleware::for_modules(Release::executing(app).modules()) {
+        Some(keeper) => keeper,
+        None => LEGACY,
     }
 }
 
@@ -262,9 +247,23 @@ pub fn validate_as(m: &ForwardMetadata, pfm: Pfm) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// The keeper follows each release, including the two legacy driver fallbacks.
+    #[test]
+    fn every_executing_release_selects_its_recorded_keeper() {
+        use sdk::version::Release;
+        for app in 2..=12 {
+            let modules = Release::executing(app).modules();
+            assert_eq!(Some(for_app(app)), Middleware::for_modules(modules));
+        }
+        assert_eq!(for_app(1), for_app(9));
+        assert_eq!(for_app(0), for_app(10));
+        assert_eq!(for_app(13), for_app(12));
+    }
+
     /// Hosted chains use the source path of the IBC module they link.
     #[test]
     fn forwarding_identifier_error_uses_the_executing_host() {
+        use cosmos_sdk_ibc::{IbcVersion, forward::PacketForwardVersion};
         const GAIA: Middleware = Middleware::for_releases(
             PacketForwardVersion::UpstreamV10_6_0,
             IbcVersion::UpstreamV10_7_0,
