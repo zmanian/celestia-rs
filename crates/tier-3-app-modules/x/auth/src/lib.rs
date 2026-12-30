@@ -6,6 +6,8 @@
 //! - `0x02` global account number (`Sequence`, big-endian u64),
 //! - `"accountNumber" || u64` unique index → raw address.
 
+use std::sync::OnceLock;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::auth::v1beta1::{BaseAccount, GenesisState, ModuleAccount, Params};
 use celestia_proto::cosmos::vesting::v1beta1 as vpb;
@@ -13,6 +15,7 @@ use cosmos_sdk_store::auth::{
     self, ACCOUNTS as ACCOUNTS_PREFIX, PARAMS as PARAMS_KEY, account_key,
 };
 use prost::{Message, Name};
+pub use sdk::address::ModuleAccounts;
 use sdk::error::sdk as errs;
 use sdk::{Context, MultiStore, Result};
 
@@ -50,20 +53,73 @@ pub const MODULE_ACCOUNT_PERMS: &[(&str, &[&str])] = &[
     ("fibre", &[]),
 ];
 
+/// Modern Celestia permits external transfers to governance.
+pub const CELESTIA_ACCOUNTS: ModuleAccounts = ModuleAccounts {
+    permissions: MODULE_ACCOUNT_PERMS,
+    receivers: &["gov"],
+    also_blocked: &[],
+};
+
+// The registration table is fixed for the process. Two Celestia
+// upgrade gates determine which entries participate at this height.
+#[derive(Clone, Copy)]
+struct Registration {
+    accounts: ModuleAccounts,
+    fibre: bool,
+    forwarding: bool,
+}
+
+impl Registration {
+    fn current() -> Self {
+        let release = sdk::version::release(0);
+        Self {
+            accounts: CELESTIA_ACCOUNTS,
+            fibre: release.has_fibre(),
+            forwarding: release.has_forwarding(),
+        }
+    }
+
+    fn includes(self, name: &str) -> bool {
+        match name {
+            "fibre" => self.fibre,
+            "forwarding" => self.forwarding,
+            _ => true,
+        }
+    }
+}
+
 /// The module accounts (`maccPerms`) of the current app version:
 /// celestia-app v9.0.8 (app version 9) has no `fibre` account (ADR 0004),
 /// so its address is neither a module account nor blocked there; v4.1.0 to
 /// v6.4.10 have no `forwarding` account either.
 pub fn module_account_perms()
 -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
-    let release = sdk::version::release(0);
-    let no_fibre = !release.has_fibre();
-    let no_forwarding = !release.has_forwarding();
-    MODULE_ACCOUNT_PERMS.iter().filter(move |(n, _)| match *n {
-        "fibre" => !no_fibre,
-        "forwarding" => !no_forwarding,
-        _ => true,
-    })
+    let registration = Registration::current();
+    registration
+        .accounts
+        .permissions
+        .iter()
+        .filter(move |(name, _)| registration.includes(name))
+}
+
+/// Standard bank recipient rules for the active module accounts. The
+/// legacy and double-hashed Celestia sets are handled by the bank.
+#[must_use]
+pub fn blocks_module_recipient(address: &[u8]) -> bool {
+    use std::collections::BTreeSet;
+
+    // Replaying different upgrades in the same process must not reuse
+    // addresses derived from another combination of optional modules.
+    static BLOCKED: [OnceLock<BTreeSet<[u8; 20]>>; 4] = [const { OnceLock::new() }; 4];
+    let registration = Registration::current();
+    let index = usize::from(registration.fibre) + 2 * usize::from(registration.forwarding);
+    BLOCKED[index]
+        .get_or_init(|| {
+            registration
+                .accounts
+                .blocked_addresses_for(|name| registration.includes(name))
+        })
+        .contains(address)
 }
 
 /// A 20-byte (or 32-byte for some module-derived) account address.

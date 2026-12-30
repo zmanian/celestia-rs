@@ -160,7 +160,7 @@ pub fn to_bech32(prefix: &str, bz: &[u8]) -> String {
 }
 
 // Keep raw SDK derivation separate from each application's Bech32 prefixes.
-pub use cosmos_sdk_types::address::{hash as address_hash, module_with_key};
+pub use cosmos_sdk_types::address::{ModuleAccounts, hash as address_hash, module_with_key};
 
 /// `authtypes.NewModuleAddress(name)`: `sha256(name)[:20]`.
 #[must_use]
