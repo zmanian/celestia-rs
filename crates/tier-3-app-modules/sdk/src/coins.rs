@@ -6,7 +6,7 @@ use std::fmt;
 
 use celestia_proto::cosmos::base::v1beta1 as pb;
 pub use cosmos_sdk_coins::CoinTotals;
-use cosmos_sdk_types::{DenomError, DenomRules};
+use cosmos_sdk_types::{DenomRules, coins::CoinError};
 
 use crate::error::{Result, sdk};
 
@@ -69,58 +69,33 @@ pub fn raw_is_negative(c: &pb::Coin) -> Result<bool> {
     Ok(Amount::parse(&c.amount).is_ok_and(|a| a.is_negative()))
 }
 
-/// `sdk.Coins.Validate()` of coins as Go decoded them: the inner `Err` is
-/// Go's error text, the outer one the panic Go raises on a nil amount it
-/// reaches.
-pub fn raw_coins_validate(coins: &[pb::Coin]) -> Result<std::result::Result<(), String>> {
-    let Some((first, rest)) = coins.split_first() else {
-        return Ok(Ok(()));
-    };
-    if !is_valid_denom(&first.denom) {
-        return Ok(Err(format!("invalid denom: {}", first.denom)));
-    }
-    if !raw_is_positive(first)? {
-        return Ok(Err(format!(
-            "coin {} amount is not positive",
-            raw_coins_string(std::slice::from_ref(first))
-        )));
-    }
-    let mut low = first.denom.as_str();
-    for c in rest {
-        if let Err(error) = DENOMS.validate_next(low, &c.denom) {
-            let message = match error {
-                DenomError::Length | DenomError::Syntax => format!("invalid denom: {}", c.denom),
-                DenomError::Unsorted => format!("denomination {} is not sorted", c.denom),
-                DenomError::Duplicate => format!("duplicate denomination {}", c.denom),
-            };
-            return Ok(Err(message));
-        }
-        if !raw_is_positive(c)? {
-            return Ok(Err(format!("coin {} amount is not positive", c.denom)));
-        }
-        low = &c.denom;
-    }
-    Ok(Ok(()))
+fn check_raw_coins(coins: &[pb::Coin]) -> std::result::Result<(), CoinError<'_, crate::SdkError>> {
+    cosmos_sdk_types::coins::validate(
+        crate::version::sdk_version(0),
+        coins,
+        |coin| &coin.denom,
+        raw_is_positive,
+    )
 }
 
-/// `sdk.Coins.IsValid()` of coins as Go decoded them (unsanitized, a nil
-/// amount for an empty `amount`): `Err` is the panic Go raises on a nil
-/// amount it reaches.
+/// `sdk.Coins.Validate()` on raw messages. The outer error preserves
+/// the recovered panic of a nil amount reached by the SDK.
+pub fn raw_coins_validate(coins: &[pb::Coin]) -> Result<std::result::Result<(), String>> {
+    match check_raw_coins(coins) {
+        Ok(()) => Ok(Ok(())),
+        Err(error) => error
+            .into_message(|| raw_coins_string(&coins[..1]))
+            .map(Err),
+    }
+}
+
+/// `sdk.Coins.IsValid()` skips building the diagnostic string.
 pub fn raw_coins_is_valid(coins: &[pb::Coin]) -> Result<bool> {
-    let Some((first, rest)) = coins.split_first() else {
-        return Ok(true);
-    };
-    if !is_valid_denom(&first.denom) || !raw_is_positive(first)? {
-        return Ok(false);
+    match check_raw_coins(coins) {
+        Ok(()) => Ok(true),
+        Err(CoinError::Amount(e)) => Err(e),
+        Err(_) => Ok(false),
     }
-    let mut low = first.denom.as_str();
-    for c in rest {
-        if DENOMS.validate_next(low, &c.denom).is_err() || !raw_is_positive(c)? {
-            return Ok(false);
-        }
-        low = &c.denom;
-    }
-    Ok(true)
 }
 
 /// `sdk.Coins.String()` of coins as Go decoded them (`<nil>` for a nil
@@ -383,6 +358,30 @@ mod tests {
 
     /// Found by the execution differential (`fuzz-diff exec`): Go validates
     /// the decoded coins as they are, and a nil amount panics once reached.
+    // The legacy duplicate diagnostic applies only inside the v0.46 scope.
+    #[test]
+    fn nonadjacent_duplicates_follow_the_executing_sdk() -> Result<()> {
+        let coin = |denom: &str, amount: &str| pb::Coin {
+            denom: denom.into(),
+            amount: amount.into(),
+        };
+        // A nil last amount would panic if reached. The earlier occurrence
+        // changes v0.46's error text, while later SDKs compare neighbors.
+        let list = [coin("atom", "1"), coin("utia", "2"), coin("atom", "")];
+        let check = |expected: &str| -> Result<()> {
+            assert_eq!(raw_coins_validate(&list)?, Err(expected.into()));
+            assert!(!raw_coins_is_valid(&list)?);
+            Ok(())
+        };
+        check("denomination atom is not sorted")?;
+        {
+            let _legacy = crate::version::SdkV046Scope::enter(2);
+            check("duplicate denomination atom")?;
+        }
+        check("denomination atom is not sorted")
+    }
+
+    // An earlier invalid denomination prevents a nil-amount panic.
     #[test]
     fn raw_coins_like_go() {
         let c = |d: &str, a: &str| pb::Coin {
@@ -410,6 +409,7 @@ mod tests {
         );
     }
 
+    // Adding lists merges matching denominations and preserves SDK order.
     #[test]
     fn display_and_add() {
         let a = Coins(vec![Coin::new("atom", 1), Coin::new("utia", 5)]);
@@ -420,6 +420,7 @@ mod tests {
         assert_eq!(Coins::new().to_string(), "");
     }
 
+    // An IBC path is valid while short and digit-led denominations fail.
     #[test]
     fn denoms() {
         assert!(is_valid_denom("utia"));
