@@ -416,18 +416,32 @@ pub fn is_blocked(addr: &[u8]) -> bool {
         return x_auth::blocks_module_recipient(addr);
     }
     if sdk::version::is_sdk_v046(0) {
-        return V046_MODULE_ACCOUNTS
-            .iter()
-            .any(|name| x_auth::module_address(name) == addr);
+        // The v1 to v3 application blocked the full registration table.
+        static LEGACY: std::sync::OnceLock<std::collections::BTreeSet<[u8; 20]>> =
+            std::sync::OnceLock::new();
+        return LEGACY
+            .get_or_init(|| {
+                x_auth::CELESTIA_ACCOUNTS
+                    .registered_addresses_for(|name| V046_MODULE_ACCOUNTS.contains(&name))
+            })
+            .contains(addr);
     }
     if sdk::version::release(0).double_hashes_blocked_addresses() {
-        // celestia-app v4.1.0 to v6.4.10: `NewModuleAddress` of each module
-        // address's bech32 string; deleting gov's plain address removes
-        // nothing.
-        return x_auth::module_account_perms().any(|(name, _)| {
-            x_auth::bech32(&x_auth::module_address(name))
-                .is_ok_and(|b| x_auth::module_address(&b) == addr)
-        });
+        // Releases v4 to v6 have the same ten module names. The Bech32
+        // prefix is fixed at startup. Neither forwarding nor fibre exists yet.
+        static ENCODED: std::sync::OnceLock<std::collections::BTreeSet<[u8; 20]>> =
+            std::sync::OnceLock::new();
+        return ENCODED
+            .get_or_init(|| {
+                x_auth::CELESTIA_ACCOUNTS
+                .blocked_encoded_addresses_for(sdk::address::prefixes().acc, |name| {
+                    !matches!(name, "forwarding" | "fibre")
+                })
+                // A prefix that cannot encode the plain address produced
+                // no matching entry in the previous per-account lookup.
+                .unwrap_or_default()
+            })
+            .contains(addr);
     }
     x_auth::blocks_module_recipient(addr)
 }
