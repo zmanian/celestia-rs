@@ -2,10 +2,12 @@
 //! counterparty prefix and chained `MerkleProof` verification.
 
 use celestia_proto::ibc::core::commitment::v1::{MerklePath, MerklePrefix, MerkleProof};
+use cosmos_sdk_ibc::commitment::{ProofArguments, ProofError};
 use ics23::commitment_proof::Proof;
 use sdk::{Result, SdkError};
 
 use crate::errors::commitment as errs;
+use crate::host::{DEFAULT_HOST, IbcGo};
 use crate::ics23go::{self, Fail, calculate_existence};
 
 /// A Go panic raised inside ics23 (a returned error never reaches here).
@@ -57,21 +59,30 @@ fn calculate(p: &ics23::CommitmentProof) -> core::result::Result<Vec<u8>, String
     }
 }
 
-fn validate_args(proof: &MerkleProof, specs: &[ics23::ProofSpec], root: &[u8]) -> Result<()> {
-    if proof.proofs.is_empty() {
-        return Err(errs::invalid_merkle_proof("proof cannot be empty"));
+fn validate_args(
+    ibc: IbcGo,
+    proof: &MerkleProof,
+    specs: &[ics23::ProofSpec],
+    root: &[u8],
+    path: &MerklePath,
+    value: Option<&[u8]>,
+) -> Result<()> {
+    ProofArguments {
+        proofs: proof.proofs.len(),
+        specs: specs.len(),
+        // Prost decodes repeated messages into a dense vector.
+        missing_spec: None,
+        path: path.key_path.len(),
     }
-    if root.is_empty() {
-        return Err(errs::invalid_merkle_proof("root cannot be empty"));
-    }
-    if specs.len() != proof.proofs.len() {
-        return Err(errs::invalid_merkle_proof(format!(
-            "length of specs: {} not equal to length of proof: {}",
-            specs.len(),
-            proof.proofs.len()
-        )));
-    }
-    Ok(())
+    .validate(ibc, root, value)
+    .map_err(|err| match err {
+        ProofError::EmptyProof(_) | ProofError::EmptyRoot | ProofError::SpecCount { .. } => {
+            errs::invalid_merkle_proof(err.to_string())
+        }
+        ProofError::MissingSpec(_) | ProofError::PathLength { .. } | ProofError::EmptyValue => {
+            errs::invalid_proof(err.to_string())
+        }
+    })
 }
 
 /// `%s` of a `MerklePath` value (its `String` has a pointer receiver):
@@ -162,17 +173,7 @@ pub fn verify_membership(
     path: &MerklePath,
     value: &[u8],
 ) -> Result<()> {
-    validate_args(proof, specs, root)?;
-    if path.key_path.len() != specs.len() {
-        return Err(errs::invalid_proof(format!(
-            "path length {} not same as proof {}",
-            path.key_path.len(),
-            specs.len()
-        )));
-    }
-    if value.is_empty() {
-        return Err(errs::invalid_proof("empty value in membership proof"));
-    }
+    validate_args(DEFAULT_HOST, proof, specs, root, path, Some(value))?;
     verify_chained_membership(root, specs, &proof.proofs, path, value.to_vec(), 0)
 }
 
@@ -185,14 +186,7 @@ pub fn verify_non_membership(
     path: &MerklePath,
     raw: &[u8],
 ) -> Result<()> {
-    validate_args(proof, specs, root)?;
-    if path.key_path.len() != specs.len() {
-        return Err(errs::invalid_proof(format!(
-            "path length {} not same as proof {}",
-            path.key_path.len(),
-            specs.len()
-        )));
-    }
+    validate_args(DEFAULT_HOST, proof, specs, root, path, None)?;
     match &proof.proofs[0].proof {
         Some(Proof::Nonexist(_)) => {
             let subroot = calculate(&proof.proofs[0]).map_err(|e| {
@@ -243,6 +237,20 @@ mod tests {
         CommitmentProof, ExistenceProof, HostFunctionsManager, HostFunctionsProvider, InnerOp,
         InnerSpec, LeafOp, NonExistenceProof, ProofSpec,
     };
+
+    // Empty proof errors take priority over root, path and value errors.
+    #[test]
+    fn commitment_errors_preserve_the_default_host() {
+        let proof = MerkleProof::default();
+        let path = MerklePath::default();
+        for error in [
+            verify_membership(&proof, &[], &[], &path, b"").expect_err("empty proof"),
+            verify_non_membership(&proof, &[], &[], &path, b"").expect_err("empty proof"),
+        ] {
+            assert_eq!(error.code, 4);
+            assert_eq!(error.log, "proof cannot be empty: invalid merkle proof");
+        }
+    }
 
     fn sha(b: &[u8]) -> Vec<u8> {
         HostFunctionsManager::sha2_256(b).to_vec()

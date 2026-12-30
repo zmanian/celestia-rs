@@ -731,6 +731,72 @@ mod tests {
     use super::*;
     use sdk::{ExecMode, Header, Kind, MultiStore};
 
+    // A delayed grant still validates the explicit start. Continuous
+    // accounts store the supplied start even if the block is later.
+    #[test]
+    fn vesting_creation_checks_both_windows_before_spending() -> Result<()> {
+        use celestia_proto::cosmos::vesting::v1beta1::MsgCreateVestingAccount;
+        let mut ms = MultiStore::new();
+        ms.mount(STORE_KEY, Kind::Iavl)?;
+        ms.mount(x_auth::STORE_KEY, Kind::Iavl)?;
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        ctx.header.time.seconds = 50;
+        set_params(
+            &mut ctx,
+            Params {
+                default_send_enabled: true,
+                ..Params::default()
+            },
+        )?;
+        let from = [1; 20];
+        let to = [2; 20];
+        set_balance(&mut ctx, &from, &Coin::new("utia", 10))?;
+        let mut msg = MsgCreateVestingAccount {
+            from_address: x_auth::bech32(&from)?,
+            to_address: x_auth::bech32(&to)?,
+            amount: vec![Coin::new("utia", 4).to_proto()],
+            delayed: true,
+            start_time: 0,
+            end_time: 0,
+        };
+        for (start, end, detail) in [
+            (0, 0, "invalid start time"),
+            (1, 0, "invalid end time"),
+            (3, 3, "invalid start and end time (must be start < end)"),
+        ] {
+            msg.start_time = start;
+            msg.end_time = end;
+            let err = vesting_msgs::handle_create_vesting_account(&mut ctx, &msg).unwrap_err();
+            assert_eq!(err.code, 18);
+            assert_eq!(err.log, format!("{detail}: invalid request"));
+            assert!(!x_auth::has_account(&mut ctx, &to)?);
+            assert_eq!(get_balance(&mut ctx, &from, "utia")?, Coin::new("utia", 10));
+        }
+        msg.delayed = false;
+        msg.start_time = 2;
+        msg.end_time = 10;
+        vesting_msgs::handle_create_vesting_account(&mut ctx, &msg)?;
+        let account = x_auth::get_account(&mut ctx, &to)?.unwrap();
+        let x_auth::Account::ContinuousVesting(grant) = account else {
+            return Err(sdk::error::sdk::invalid_request(
+                "unexpected vesting account",
+            ));
+        };
+        assert_eq!(grant.start_time, 2);
+        assert_eq!(grant.base_vesting_account.unwrap().end_time, 10);
+        assert_eq!(get_balance(&mut ctx, &to, "utia")?, Coin::new("utia", 4));
+        let delayed = [3; 20];
+        msg.to_address = x_auth::bech32(&delayed)?;
+        msg.delayed = true;
+        vesting_msgs::handle_create_vesting_account(&mut ctx, &msg)?;
+        assert!(matches!(
+            x_auth::get_account(&mut ctx, &delayed)?,
+            Some(x_auth::Account::DelayedVesting(_))
+        ));
+        assert_eq!(get_balance(&mut ctx, &from, "utia")?, Coin::new("utia", 2));
+        Ok(())
+    }
+
     /// Before cosmos-sdk v0.46 a balance was stored as a whole `Coin`.
     #[test]
     fn reads_balances_stored_as_coins() {

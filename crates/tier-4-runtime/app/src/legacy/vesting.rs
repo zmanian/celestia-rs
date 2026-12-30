@@ -43,54 +43,8 @@ fn create_vesting_account(
     let from =
         sdk::address::acc_from_bech32_go(&msg.from_address).map_err(errs::invalid_address)?;
     let to = sdk::address::acc_from_bech32_go(&msg.to_address).map_err(errs::invalid_address)?;
-    if msg.end_time <= msg.start_time {
-        return Err(errs::invalid_request(
-            "invalid start and end time (must be start < end)",
-        ));
-    }
-    if x_bank::is_blocked(&to) {
-        return Err(errs::unauthorized(format!(
-            "{} is not allowed to receive funds",
-            msg.to_address
-        )));
-    }
-    if x_auth::get_account(ctx, &to)?.is_some() {
-        return Err(errs::invalid_request(format!(
-            "account {} already exists",
-            msg.to_address
-        )));
-    }
-    let number = x_auth::next_account_number(ctx)?;
-    let bva = pb::BaseVestingAccount {
-        base_account: Some(BaseAccount {
-            address: x_auth::bech32(&to)?,
-            pub_key: None,
-            account_number: number,
-            sequence: 0,
-        }),
-        // `msg.Amount.Sort()`: valid coins are already sorted.
-        original_vesting: amount.to_proto(),
-        delegated_free: Vec::new(),
-        delegated_vesting: Vec::new(),
-        end_time: msg.end_time,
-    };
-    let acc = if msg.delayed {
-        Account::DelayedVesting(pb::DelayedVestingAccount {
-            base_vesting_account: Some(bva),
-        })
-    } else {
-        let start_time = if msg.start_time == 0 {
-            ctx.header.time.seconds
-        } else {
-            msg.start_time
-        };
-        Account::ContinuousVesting(pb::ContinuousVestingAccount {
-            base_vesting_account: Some(bva),
-            start_time,
-        })
-    };
-    x_auth::set_account(ctx, &acc)?;
-    x_bank::send_coins(ctx, &from, &to, &amount)?;
+    let grant = x_bank::vesting_msgs::vesting_grant(ctx, msg)?;
+    x_bank::vesting_msgs::create_grant(ctx, &from, &to, &msg.to_address, &amount, grant)?;
     ctx.events.emit(event("message", [("module", "vesting")]));
     Ok(pb::MsgCreateVestingAccountResponse {})
 }
