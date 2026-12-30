@@ -18,7 +18,7 @@ pub use iavl::{CommitInfo, Hash, Version};
 
 pub mod unwind;
 
-pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig, StoreCharge};
+pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig, MeteredCursor, StoreCharge};
 use cosmos_sdk_gas::{ChargeError, TransactionGas};
 
 /// Result alias for key/value store helpers.
@@ -659,14 +659,15 @@ impl GasStore<'_> {
         } else {
             self.parent.iter(start, end)?.entries
         };
-        let mut iter = GasIter {
+        let mut entries = entries.into_iter();
+        let cursor = MeteredCursor::open(self.config, entries.next(), |charge| {
+            self.meter.consume_store(charge)
+        })?;
+        Ok(GasIter {
             entries,
-            index: 0,
+            cursor,
             meter: self.meter,
-            config: self.config,
-        };
-        iter.consume_seek_gas()?;
-        Ok(iter)
+        })
     }
 }
 
@@ -702,39 +703,30 @@ impl Iterator for Iter {
     }
 }
 
+impl cosmos_sdk_gas::StoreEntry for Entry {
+    fn lengths(&self) -> (usize, usize) {
+        (self.key.len(), self.value.len())
+    }
+}
+
 /// Gas-metered iterator over owned entries.
 #[derive(Debug)]
 pub struct GasIter<'a> {
-    entries: Vec<Entry>,
-    index: usize,
+    entries: std::vec::IntoIter<Entry>,
+    cursor: MeteredCursor<Entry>,
     meter: &'a mut GasMeter,
-    config: GasConfig,
-}
-
-impl GasIter<'_> {
-    fn consume_seek_gas(&mut self) -> Result<()> {
-        let entry = self
-            .entries
-            .get(self.index)
-            .map(|e| (e.key.len(), e.value.len()));
-        self.config
-            .seek(entry, |charge| self.meter.consume_store(charge))
-    }
 }
 
 impl Iterator for GasIter<'_> {
     type Item = Result<Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.entries.len() {
-            return None;
-        }
-        if let Err(err) = self.consume_seek_gas() {
-            return Some(Err(err));
-        }
-        let entry = self.entries.get(self.index).cloned()?;
-        self.index += 1;
-        Some(Ok(entry))
+        self.cursor
+            .advance(
+                |charge| self.meter.consume_store(charge),
+                |_| Ok(self.entries.next()),
+            )
+            .transpose()
     }
 }
 

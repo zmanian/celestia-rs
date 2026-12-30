@@ -2,7 +2,7 @@
 
 use celestia_core_proto::abci::{Misbehavior, VoteInfo};
 use celestia_core_proto::tendermint::types::ConsensusParams;
-use kvstore::{GasConfig, GasMeter, StoreCharge};
+use kvstore::{GasConfig, GasMeter, MeteredCursor, StoreCharge};
 
 use crate::error::{Result, SdkError, sdk};
 use crate::event::EventManager;
@@ -279,15 +279,14 @@ impl<'a> Context<'a> {
     ) -> Result<Iter> {
         let config = self.config(store)?;
         let mut items = self.ms.lazy_range(store, start, end, rev)?;
-        let cur = items.next().transpose()?;
-        let it = Iter {
+        let cursor = MeteredCursor::open(config, items.next().transpose()?, |charge| {
+            charge_store(&mut self.gas, charge)
+        })?;
+        Ok(Iter {
             items,
-            cur,
-            config,
+            cursor,
             started: false,
-        };
-        it.seek_gas(self)?;
-        Ok(it)
+        })
     }
 }
 
@@ -297,30 +296,22 @@ impl<'a> Context<'a> {
 #[derive(Debug)]
 pub struct Iter {
     items: crate::store::LazyRange,
-    /// The entry the iterator is positioned at (`None`: past the end).
-    cur: Option<(Vec<u8>, Vec<u8>)>,
-    config: GasConfig,
+    cursor: MeteredCursor<(Vec<u8>, Vec<u8>)>,
     started: bool,
 }
 
 impl Iter {
-    fn seek_gas(&self, ctx: &mut Context<'_>) -> Result<()> {
-        let current = self.cur.as_ref().map(|(k, v)| (k.len(), v.len()));
-        self.config
-            .seek(current, |charge| charge_store(&mut ctx.gas, charge))
-    }
-
-    /// Returns the next element, charging gas like `Next()` + `Valid()`.
+    /// The first call reads the current row. Later calls advance the
+    /// iterator, charging the old row before reading the next one.
     pub fn next(&mut self, ctx: &mut Context<'_>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if self.started {
-            if self.cur.is_none() {
-                return Ok(None);
-            }
-            self.seek_gas(ctx)?;
-            self.cur = self.items.next().transpose()?;
+            self.cursor.advance(
+                |charge| charge_store(&mut ctx.gas, charge),
+                |_| self.items.next().transpose().map_err(Into::into),
+            )?;
         }
         self.started = true;
-        Ok(self.cur.clone())
+        Ok(self.cursor.current().cloned())
     }
 
     /// Every element without charging further gas (for callers that in Go
@@ -328,7 +319,7 @@ impl Iter {
     /// stores). Call it on a fresh iterator; prefer [`Self::next`].
     pub fn into_items(self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         debug_assert!(!self.started, "into_items after next");
-        let mut out: Vec<_> = self.cur.into_iter().collect();
+        let mut out: Vec<_> = self.cursor.into_current().into_iter().collect();
         for e in self.items {
             out.push(e?);
         }
