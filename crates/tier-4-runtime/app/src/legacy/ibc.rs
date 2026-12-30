@@ -428,25 +428,11 @@ fn v6_key_text(
     let v8 = format!("{{[{}]}}", path.key_path.join(" "));
     let v6: String = path.key_path.iter().fold(String::new(), |mut acc, k| {
         acc.push('/');
-        acc.push_str(&go_path_escape(k));
+        acc.push_str(&go_compat_url::path_escape(&gostr::to_go_bytes(k)));
         acc
     });
     e.log = e.log.replace(&v8, &v6);
     e
-}
-
-/// Go `url.PathEscape`.
-fn go_path_escape(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
 }
 
 /// v6 `MsgSubmitMisbehaviour.ValidateBasic`: it also requires the
@@ -1501,8 +1487,18 @@ mod tests {
             v6_key_text(e, &path).log,
             "The key used: /ibc/channelEnds%2Fports%2Ftransfer%2Fchannels%2Fchannel-3: invalid request"
         );
+        // A proof prefix is a Go byte string even for a non-UTF-8 key.
+        let raw = gostr::from_go_bytes(b"\xff/a");
+        let error = errs::invalid_request(format!("The key used: {{[{raw}]}}"));
+        let path = celestia_proto::ibc::core::commitment::v1::MerklePath {
+            key_path: vec![raw.into_owned()],
+        };
         assert_eq!(
-            go_path_escape("a b?c@d~,;$&+=:/"),
+            v6_key_text(error, &path).log,
+            "The key used: /%FF%2Fa: invalid request"
+        );
+        assert_eq!(
+            go_compat_url::path_escape(b"a b?c@d~,;$&+=:/"),
             "a%20b%3Fc@d~%2C%3B$&+=:%2F"
         );
     }
