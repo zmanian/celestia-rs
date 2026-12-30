@@ -12,6 +12,8 @@ use celestia_proto::ibc::lightclients::tendermint::v1::ConsensusState as TmConse
 use prost::{Message, Name};
 use sdk::{Context, Result, SdkError};
 
+use cosmos_sdk_ibc::client::{RecoveryError, RecoveryIdError};
+
 use crate::errors::{client as cerr, ibc as ierr};
 use crate::height;
 use crate::host;
@@ -979,39 +981,63 @@ pub fn upgrade_client(
     Ok(())
 }
 
-/// `RecoverClient`'s check that the substitute is ahead of the subject.
-fn check_recovery_heights(subject: &ClientState, substitute: &ClientState) -> Result<()> {
-    let (sh, uh) = (subject.latest_height(), substitute.latest_height());
-    if height::gte(&sh, &uh) {
-        return Err(cerr::invalid_height(format!(
-            "subject client state latest height is greater or equal to substitute client state latest height ({} >= {})",
-            height::to_string(&sh),
-            height::to_string(&uh)
-        )));
+/// Validate the two recovery identifiers after the application's signer check.
+pub fn validate_recovery_ids(ibc: host::IbcGo, subject: &str, substitute: &str) -> Result<()> {
+    ibc.validate_recovery_ids(
+        &gostr::to_go_bytes(subject),
+        &gostr::to_go_bytes(substitute),
+    )
+    .map_err(|e| match e {
+        RecoveryIdError::Subject(err) => host::err_invalid_id(&err.log(subject)),
+        RecoveryIdError::Substitute(err) => host::err_invalid_id(&err.log(substitute)),
+        RecoveryIdError::Same => {
+            cerr::invalid_substitute("subject and substitute clients must be different")
+        }
+    })
+}
+
+/// Attach the registered client error to the keeper's versioned diagnostic.
+#[must_use]
+pub fn recovery_error(error: RecoveryError) -> SdkError {
+    match error {
+        RecoveryError::ActiveSubject(log) => cerr::invalid_recovery_client(log),
+        RecoveryError::NonIncreasingHeight(log) => cerr::invalid_height(log),
+        RecoveryError::InactiveSubstitute(log) => cerr::client_not_active(log),
     }
-    Ok(())
+}
+
+fn check_recovery_substitute(
+    ctx: &mut Context<'_>,
+    subject: &ClientState,
+    substitute_id: &str,
+    substitute: &ClientState,
+) -> Result<()> {
+    host::DEFAULT_HOST.check_recovery_substitute(
+        substitute_id,
+        ctx,
+        |ctx| Ok(client_status(ctx, substitute_id, substitute)?.as_str()),
+        |_| {
+            Ok((
+                height::parts(&subject.latest_height()),
+                height::parts(&substitute.latest_height()),
+            ))
+        },
+        recovery_error,
+    )
 }
 
 /// Keeper `RecoverClient`.
 pub fn recover_client(ctx: &mut Context<'_>, subject_id: &str, substitute_id: &str) -> Result<()> {
     let subject = client_state(ctx, subject_id)?
         .ok_or_else(|| cerr::client_not_found(format!("subject client with ID {subject_id}")))?;
-    if client_status(ctx, subject_id, &subject)? == Status::Active {
-        return Err(cerr::invalid_recovery_client(
-            "cannot recover Active subject client",
-        ));
-    }
+    let status = client_status(ctx, subject_id, &subject)?;
+    host::DEFAULT_HOST
+        .check_recovery_subject(subject_id, status.as_str())
+        .map_err(recovery_error)?;
     let substitute = client_state(ctx, substitute_id)?.ok_or_else(|| {
         cerr::client_not_found(format!("substitute client with ID {substitute_id}"))
     })?;
-    check_recovery_heights(&subject, &substitute)?;
-    let status = client_status(ctx, substitute_id, &substitute)?;
-    if status != Status::Active {
-        return Err(cerr::client_not_active(format!(
-            "substitute client is not Active, status is {}",
-            status.as_str()
-        )));
-    }
+    check_recovery_substitute(ctx, &subject, substitute_id, &substitute)?;
     let res = match &subject {
         ClientState::Tendermint(c) => tmc::check_substitute_and_update_state(
             ctx,
@@ -1227,6 +1253,43 @@ mod tests {
         );
     }
 
+    /// v8 rejects an active subject before loading the substitute, then
+    /// compares heights even when the substitute is frozen.
+    #[test]
+    fn recovery_uses_the_v8_read_order() {
+        let mut ms = localhost_ctx_ms();
+        let mut ctx = sm_create_ctx(&mut ms);
+        let subject = "06-solomachine-1";
+        let substitute = "06-solomachine-2";
+        let solo = |sequence, is_frozen| {
+            ClientState::Solomachine(Box::new(sm::ClientState {
+                sequence,
+                is_frozen,
+                ..Default::default()
+            }))
+            .to_any()
+        };
+        set_client_state(&mut ctx, subject, &solo(10, false)).unwrap();
+        let active = recover_client(&mut ctx, subject, substitute).unwrap_err();
+        assert_eq!(active.code, 24);
+        assert_eq!(
+            active.log,
+            "cannot recover Active subject client: invalid recovery client"
+        );
+
+        set_client_state(&mut ctx, subject, &solo(10, true)).unwrap();
+        set_client_state(&mut ctx, substitute, &solo(10, true)).unwrap();
+        let equal = recover_client(&mut ctx, subject, substitute).unwrap_err();
+        assert_eq!(equal.code, 26);
+        set_client_state(&mut ctx, substitute, &solo(11, true)).unwrap();
+        let inactive = recover_client(&mut ctx, subject, substitute).unwrap_err();
+        assert_eq!(inactive.code, 29);
+        assert_eq!(
+            inactive.log,
+            "substitute client is not Active, status is Frozen: client state is not active"
+        );
+    }
+
     /// ibc-go v8.7.2 `RecoverClient` names both latest heights; a passed
     /// `MsgRecoverClient` proposal stores the text as `failed_reason`
     /// (fuzz-exec `ibc-upgrades` seed 93031, h=521, #884).
@@ -1238,14 +1301,17 @@ mod tests {
                 ..Default::default()
             }))
         };
-        let error = check_recovery_heights(&solo(1001), &solo(1001))
+        let mut ms = localhost_ctx_ms();
+        let mut ctx = sm_create_ctx(&mut ms);
+        let id = "06-solomachine-2";
+        let error = check_recovery_substitute(&mut ctx, &solo(1001), id, &solo(1001))
             .expect_err("equal heights are rejected");
         assert_eq!(
             error.log,
             "subject client state latest height is greater or equal to substitute client \
              state latest height (0-1001 >= 0-1001): invalid height"
         );
-        assert!(check_recovery_heights(&solo(1000), &solo(1001)).is_ok());
+        assert!(check_recovery_substitute(&mut ctx, &solo(1000), id, &solo(1001)).is_ok());
     }
 
     fn localhost_ctx_ms() -> sdk::MultiStore {

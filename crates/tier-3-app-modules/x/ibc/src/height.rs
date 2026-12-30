@@ -16,7 +16,7 @@ pub fn go_fmt_d(h: &Height) -> String {
     format!("{{{} {}}}", h.revision_number, h.revision_height)
 }
 
-pub use ibc_types::height::{cmp, gt, gte, is_zero, lt, lte, timeout_elapsed};
+pub use ibc_types::height::{cmp, gt, gte, is_zero, lt, lte, parts, timeout_elapsed};
 
 /// `ParseHeight`.
 pub fn parse(s: &str) -> Result<Height> {

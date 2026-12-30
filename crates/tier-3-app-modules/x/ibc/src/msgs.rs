@@ -155,14 +155,7 @@ pub fn validate_basic_for(ibc: host::IbcGo, msg: &Any) -> Option<Result<()>> {
     }
     vb!(clpb::MsgRecoverClient, |m: &clpb::MsgRecoverClient| {
         check_signer(&m.signer)?;
-        host::client_identifier_validator_for(ibc, &m.subject_client_id)?;
-        host::client_identifier_validator_for(ibc, &m.substitute_client_id)?;
-        if m.subject_client_id == m.substitute_client_id {
-            return Err(clerr::invalid_substitute(
-                "subject and substitute clients must be different",
-            ));
-        }
-        Ok(())
+        client::validate_recovery_ids(ibc, &m.subject_client_id, &m.substitute_client_id)
     });
     vb!(
         clpb::MsgIbcSoftwareUpgrade,
