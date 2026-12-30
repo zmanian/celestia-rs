@@ -194,15 +194,12 @@ pub fn new_coins_go(raw: &[pb::Coin]) -> Result<Coins> {
     if raw.iter().any(|c| c.amount.is_empty()) {
         return Err(nil_amount_panic());
     }
-    let mut coins = Coins::from_proto(raw).map_err(|e| crate::error::go_panic(e.log))?;
-    coins.0.retain(|c| !c.is_zero());
-    coins.0.sort_by(|a, b| a.denom.cmp(&b.denom));
-    if let Err(error) = raw_coins_validate(&coins.to_proto())? {
-        return Err(crate::error::go_panic(format!(
-            "invalid coin set {coins}: {error}"
-        )));
-    }
-    Ok(coins)
+    let coins = Coins::from_proto(raw).map_err(|e| crate::error::go_panic(e.log))?;
+    integer::new_coins(crate::version::sdk_version(0), coins.0, |c| {
+        (&c.denom, &c.amount)
+    })
+    .map(Coins)
+    .map_err(|e| crate::error::go_panic(e.to_string()))
 }
 
 impl Coins {
@@ -220,14 +217,10 @@ impl Coins {
     }
 
     /// `sdk.NewCoins`: sanitizes (drops zeros, sorts) and validates.
-    pub fn sanitized(mut v: Vec<Coin>) -> Result<Self> {
-        v.retain(|c| !c.is_zero());
-        v.sort_by(|a, b| a.denom.cmp(&b.denom));
-        let c = Self(v);
-        if !c.is_valid() {
-            return Err(sdk::invalid_coins(c.to_string()));
-        }
-        Ok(c)
+    pub fn sanitized(v: Vec<Coin>) -> Result<Self> {
+        integer::new_coins(crate::version::sdk_version(0), v, |c| (&c.denom, &c.amount))
+            .map(Self)
+            .map_err(|e| sdk::invalid_coins(e.coins))
     }
 
     /// To proto.
@@ -278,6 +271,19 @@ impl Coins {
         )
         .map(Self)
         .map_err(|err| crate::error::go_panic(err.to_string()))
+    }
+
+    /// `Coins.SafeSub` normalizes the payment before subtracting it.
+    pub fn safe_sub(&self, payment: &Self) -> Result<(Self, bool)> {
+        integer::safe_sub(
+            crate::version::sdk_version(0),
+            &self.0,
+            &payment.0,
+            |c| (&c.denom, &c.amount),
+            Coin::with_amount,
+        )
+        .map(|(diff, negative)| (Self(diff), negative))
+        .map_err(|e| crate::error::go_panic(e.to_string()))
     }
 }
 
