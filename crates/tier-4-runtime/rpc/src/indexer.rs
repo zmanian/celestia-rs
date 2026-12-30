@@ -587,11 +587,8 @@ impl TxIndexer {
     fn search_refs(&self, q: &Query) -> Result<HashMap<Vec<u8>, TxRef>, String> {
         // `lookForHash`.
         if let Some(c) = q.conds.iter().find(|c| c.tag == TX_HASH_KEY) {
-            let hash = hex::decode(c.value()).map_err(|e| {
-                format!(
-                    "error during searching for a hash in the query: {}",
-                    go_hex_error(c.value(), &e)
-                )
+            let hash = go_compat_hex::decode(c.value().as_bytes()).map_err(|error| {
+                format!("error during searching for a hash in the query: {error}")
             })?;
             return match self.get(&hash) {
                 Err(e) => Err(format!("error while retrieving the result: {e}")),
@@ -710,46 +707,6 @@ impl TxIndexer {
 fn parse_index_number(value: &str) -> Option<Dec> {
     // `big.Int.SetString(v, 10)` else `big.ParseFloat(v, 10, 125, …)`.
     Dec::parse_float(value)
-}
-
-/// Go's `hex.DecodeString` error text.
-#[must_use]
-pub fn go_hex_error(s: &str, e: &hex::FromHexError) -> String {
-    match e {
-        hex::FromHexError::InvalidHexCharacter { c, .. } => {
-            let mut buf = [0u8; 4];
-            let b = c.encode_utf8(&mut buf).as_bytes()[0];
-            format!(
-                "encoding/hex: invalid byte: U+{:04X} {}",
-                b,
-                go_rune_quote(b)
-            )
-        }
-        hex::FromHexError::OddLength | hex::FromHexError::InvalidStringLength => {
-            // Go reports an invalid byte before the odd length when one exists.
-            for b in s.bytes() {
-                if !b.is_ascii_hexdigit() {
-                    return format!("encoding/hex: invalid byte: U+{b:04X} {}", go_rune_quote(b));
-                }
-            }
-            "encoding/hex: odd length hex string".to_owned()
-        }
-    }
-}
-
-/// `%q` of a rune given as a byte (Go's `strconv.QuoteRune`).
-fn go_rune_quote(b: u8) -> String {
-    let c = char::from(b);
-    match c {
-        '\'' => "'\\''".to_owned(),
-        '\\' => "'\\\\'".to_owned(),
-        '\n' => "'\\n'".to_owned(),
-        '\r' => "'\\r'".to_owned(),
-        '\t' => "'\\t'".to_owned(),
-        c if (c as u32) < 0x20 || c as u32 == 0x7f => format!("'\\x{:02x}'", c as u32),
-        c if (0x80..0xa0).contains(&(c as u32)) => format!("'\\u{:04x}'", c as u32),
-        c => format!("'{c}'"),
-    }
 }
 
 // --- block indexer ---------------------------------------------------------
@@ -944,48 +901,12 @@ fn parse_event_seq(k: &[u8]) -> i64 {
 }
 
 fn varint_i64(v: i64) -> Vec<u8> {
-    // Go `binary.PutVarint` (zig-zag).
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "zig-zag encoding: Go's binary.PutVarint uses the same uint64 conversion"
-    )]
-    let mut u = ((v << 1) ^ (v >> 63)) as u64;
-    let mut out = Vec::new();
-    while u >= 0x80 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "varint bytes: Go's binary.PutVarint keeps the low byte the same way"
-        )]
-        out.push((u as u8) | 0x80);
-        u >>= 7;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "u is below 0x80 here, so it fits in a byte"
-    )]
-    out.push(u as u8);
-    out
+    go_compat_binary::varint_bytes(v).collect()
 }
 
 fn varint_decode(b: &[u8]) -> i64 {
-    let mut u: u64 = 0;
-    let mut shift = 0;
-    for &x in b {
-        u |= u64::from(x & 0x7f) << shift;
-        if x < 0x80 {
-            break;
-        }
-        shift += 7;
-        if shift > 63 {
-            break;
-        }
-    }
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "zig-zag decoding: Go's binary.Varint uses the same int64 conversion"
-    )]
-    let r = ((u >> 1) as i64) ^ -((u & 1) as i64);
-    r
+    // Celestia Core's int64FromBytes discards the consumed length.
+    go_compat_binary::varint(b).map_or(0, |(height, _)| height)
 }
 
 /// `indexer/block/kv.BlockerIndexer`.
@@ -1326,6 +1247,17 @@ mod tests {
         }
     }
 
+    // The search error identifies the first byte of a non-ASCII hex digit.
+    #[test]
+    fn go_hex_decoder_keeps_the_tx_hash_search_context() {
+        let txi = TxIndexer::new(Arc::new(kvdb::MemBackend::new()));
+        let query = Query::new("tx.hash = '00Ω'").unwrap();
+        assert_eq!(
+            txi.search_paged(&query, "asc", 0, 10).unwrap_err(),
+            "error during searching for a hash in the query: encoding/hex: invalid byte: U+00CE 'Î'"
+        );
+    }
+
     #[test]
     fn tx_search_cap_applies_after_intersection_in_sorted_range_order() {
         let db: Arc<dyn KvBackend> = Arc::new(kvdb::MemBackend::new());
@@ -1404,6 +1336,16 @@ mod tests {
         let mut b = Vec::new();
         oc_int64(&mut b, 0x10e);
         assert_eq!(b, vec![0xc1, 0x0e]);
+    }
+
+    #[test]
+    fn index_height_matches_go_varint_errors() {
+        // int64FromBytes keeps the value returned by binary.Varint even
+        // when the reported length indicates truncation or overflow.
+        assert_eq!(varint_decode(&[0x82]), 0);
+        assert_eq!(varint_decode(&[0xff; 10]), 0);
+        assert_eq!(varint_decode(&[0x82, 0x00, 0xff]), 1);
+        assert_eq!(varint_i64(-65), [0x81, 0x01]);
     }
 
     #[test]

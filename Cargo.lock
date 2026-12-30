@@ -6607,6 +6607,8 @@ dependencies = [
  "flate2",
  "futures-util",
  "go-compat-base64",
+ "go-compat-binary",
+ "go-compat-hex",
  "go-compat-time",
  "gostr",
  "grpc-reflection",
