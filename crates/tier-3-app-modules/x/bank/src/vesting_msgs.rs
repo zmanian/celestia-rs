@@ -176,3 +176,34 @@ fn store_lock(ctx: &mut Context<'_>, from: &[u8], to: &[u8], amount: &Coins) -> 
     x_auth::set_account(ctx, &account)?;
     send_coins(ctx, from, to, amount)
 }
+
+// The post-v0.46 Celestia handlers reject both messages before decoding
+// addresses or consulting stores. Empty requests on an unmounted store
+// distinguish that decision from a later validation error.
+#[cfg(test)]
+#[test]
+fn rejects_disabled_grants_before_addresses() {
+    use sdk::{ExecMode, Header, MultiStore};
+    let mut ms = MultiStore::new();
+    let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+    let lock = handle_create_permanent_locked_account(
+        &mut ctx,
+        &pb::MsgCreatePermanentLockedAccount::default(),
+    )
+    .unwrap_err();
+    assert_eq!(lock.code, 18);
+    assert_eq!(
+        lock.log,
+        "Permanent locked accounts are not supported: invalid request"
+    );
+    let periodic = handle_create_periodic_vesting_account(
+        &mut ctx,
+        &pb::MsgCreatePeriodicVestingAccount::default(),
+    )
+    .unwrap_err();
+    assert_eq!(periodic.code, 18);
+    assert_eq!(
+        periodic.log,
+        "Periodic vesting accounts are not supported: invalid request"
+    );
+}
