@@ -107,10 +107,7 @@ fn emit_forward_error(
 
 /// The text of PFM's `newErrorAcknowledgement(err)`.
 fn pfm_error_text(ctx: &Context<'_>, err: &str) -> String {
-    match pfm(ctx) {
-        Pfm::Upstream => format!("{ERROR_ACK_PREFIX}{err}"),
-        Pfm::Fork => FORK_ERROR_ACK_MESSAGE.to_owned(),
-    }
+    gostr::from_go_vec(pfm(ctx).error_message(&gostr::to_go_bytes(err)))
 }
 
 /// `newErrorAcknowledgement` for the received packet `p` (the fork's
@@ -130,22 +127,19 @@ fn error_ack(ctx: &mut Context<'_>, p: &Packet, err: &str) -> Acknowledgement {
     Acknowledgement::error_string(&pfm_error_text(ctx, err))
 }
 
-/// Whether the context executes app version 12 or later.
-fn is_v12(ctx: &Context<'_>) -> bool {
+/// Resolve both releases from the executing version, which can differ
+/// from the committed header on an upgrade height.
+fn keeper(ctx: &Context<'_>) -> cosmos_sdk_ibc::forward::Middleware {
     let v = ctx.consensus_params.version.as_ref().map_or(0, |v| v.app);
-    sdk::version::is_v12(sdk::version::executing(v))
+    memo::for_app(sdk::version::executing(v))
 }
 
-/// The PFM release of the executing app version: the Celestia fork from
-/// app version 12, upstream v8.2.0 before.
 fn pfm(ctx: &Context<'_>) -> Pfm {
-    use cosmos_sdk_ibc::forward::PacketForwardVersion;
-    let release = if is_v12(ctx) {
-        PacketForwardVersion::CelestiaV8_2_1
-    } else {
-        PacketForwardVersion::UpstreamV8_2_0
-    };
-    Pfm::for_release(release)
+    keeper(ctx).rules()
+}
+
+fn is_v12(ctx: &Context<'_>) -> bool {
+    pfm(ctx) == Pfm::Fork
 }
 
 /// celestia-app v12 `fixedPFMErrorAck`: the text of
@@ -247,21 +241,13 @@ pub fn original_packet(
 }
 
 /// `ForwardTransferPacket`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors Go's ForwardTransferPacket arguments"
-)]
 fn forward_transfer_packet(
     ctx: &mut Context<'_>,
-    in_flight: Option<InFlightPacket>,
-    src: &Packet,
-    src_sender: &str,
     receiver: &str,
     md: &ForwardMetadata,
     token: &Coin,
-    max_retries: u8,
     timeout: i64,
-    nonrefundable: bool,
+    in_flight: impl FnOnce() -> InFlightPacket,
 ) -> Result<()> {
     let msg = forward_msg_transfer(ctx, md, token, receiver, timeout)?;
     #[cfg(test)]
@@ -273,19 +259,8 @@ fn forward_transfer_packet(
             sdk::error::sdk::insufficient_funds(e.log)
         }
     })?;
-    let ifp = match in_flight {
-        Some(mut p) => {
-            p.retries_remaining -= 1;
-            p
-        }
-        None => original_packet(
-            src,
-            src_sender,
-            timeout.cast_unsigned(),
-            max_retries,
-            nonrefundable,
-        ),
-    };
+    // Persist the original or updated retry record only after Transfer succeeds.
+    let ifp = in_flight();
     let key = refund_packet_key(&md.channel, &md.port, res.sequence);
     ctx.set(STORE_KEY, key, ifp.encode_to_vec())
 }
@@ -535,15 +510,18 @@ fn timeout_should_retry(
         return Ok(None);
     }
     let bz = ctx.get(STORE_KEY, &key)?.unwrap_or_default();
-    let ifp = decode_in_flight(&bz)?;
-    if ifp.retries_remaining <= 0 {
-        let e = format!(
-            "giving up on packet on channel ({}) port ({}) after max retries",
-            ifp.refund_channel_id, ifp.refund_port_id
-        );
-        return Ok(Some((ifp, Some(e))));
+    let mut ifp = decode_in_flight(&bz)?;
+    match forward::remaining_after_retry(
+        ifp.retries_remaining,
+        &ifp.refund_channel_id,
+        &ifp.refund_port_id,
+    ) {
+        Ok(remaining) => {
+            ifp.retries_remaining = remaining;
+            Ok(Some((ifp, None)))
+        }
+        Err(e) => Ok(Some((ifp, Some(e)))),
     }
-    Ok(Some((ifp, None)))
 }
 
 /// `RemoveInFlightPacket`.
@@ -581,29 +559,11 @@ fn retry_timeout(
     let denom = x_transfer::ibc_denom(&relay::parse_denom_trace(&data.denom));
     let token = relay::new_coin(&denom, amount)?;
     #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint8(inFlightPacket.RetriesRemaining)"
-    )]
-    let retries = ifp.retries_remaining as u8;
-    #[expect(
         clippy::cast_possible_wrap,
         reason = "mirrors Go's time.Duration(inFlightPacket.Timeout)"
     )]
     let timeout = ifp.timeout as i64;
-    let nonrefundable = ifp.nonrefundable;
-    forward_transfer_packet(
-        ctx,
-        Some(ifp),
-        &Packet::default(),
-        "",
-        &data.sender,
-        &md,
-        &token,
-        retries,
-        timeout,
-        nonrefundable,
-    )
+    forward_transfer_packet(ctx, &data.sender, &md, &token, timeout, || ifp)
 }
 
 impl<A: IbcModule> PacketForwardMiddleware<A> {
@@ -735,7 +695,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         let Ok(data) = PacketData::decode(&p.data) else {
             return self.app.on_recv_packet(ctx, p, relayer);
         };
-        let md = match memo::on_recv(&data.memo, pfm(ctx)) {
+        let md = match memo::on_recv_with(&data.memo, keeper(ctx)) {
             Recv::NotForward => return self.app.on_recv_packet(ctx, p, relayer),
             Recv::Error(e) => return Ok(Some(error_ack(ctx, p, &e))),
             Recv::NilForwardPanic => {
@@ -769,18 +729,11 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         };
         let token = relay::new_coin(&denom, amount)?;
         let (timeout, retries) = self.timeout_and_retries(&md);
-        if let Err(e) = forward_transfer_packet(
-            ctx,
-            None,
-            p,
-            &data.sender,
-            &override_receiver,
-            &md,
-            &token,
-            retries,
-            timeout,
-            false,
-        ) {
+        if let Err(e) =
+            forward_transfer_packet(ctx, &override_receiver, &md, &token, timeout, || {
+                original_packet(p, &data.sender, timeout.cast_unsigned(), retries, false)
+            })
+        {
             if is_panic(&e) {
                 return Err(e);
             }
@@ -1360,6 +1313,27 @@ mod tests {
         .unwrap();
         let res = ok_module().on_timeout_packet(&mut ctx, &p, &[]);
         (res, forward_error_events(&ctx))
+    }
+
+    /// Before v12 the route error is part of the acknowledgement commitment.
+    /// The v4 and v5 binaries link upstream ibc-go, then v6 switches to the fork.
+    #[test]
+    fn identifier_ack_uses_the_executing_ibc_host() {
+        let memo = r#"{"forward":{"receiver":"alice","port":"","channel":"channel-7"}}"#;
+        for (app, host) in [
+            (4, "cosmos/ibc-go/v8@v8.7.0"),
+            (5, "cosmos/ibc-go/v8@v8.7.0"),
+            (6, "celestiaorg/ibc-go/v8@v8.7.2"),
+            (11, "celestiaorg/ibc-go/v8@v8.7.2"),
+        ] {
+            let (result, received) = recv(app, memo);
+            assert_eq!(received, 0);
+            let ack = result.unwrap().unwrap();
+            let expected = format!(
+                r#"{{"error":"packet-forward-middleware error: failed to validate metadata: identifier cannot be blank: invalid identifier [{host}/modules/core/24-host/validate.go:41]"}}"#
+            );
+            assert_eq!(String::from_utf8(ack.bytes).unwrap(), expected, "v{app}");
+        }
     }
 
     fn forward(fields: &str) -> String {

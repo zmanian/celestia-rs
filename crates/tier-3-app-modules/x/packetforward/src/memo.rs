@@ -1,6 +1,6 @@
 //! Packet-forward memo adapters for the shared Go JSON decoder and
 //! receive middleware. Celestia switches to v8.2.1-celestia from app
-//! version 12. The application still owns the retry path.
+//! version 12. The application still owns the packet store.
 
 use cosmos_sdk_ibc::{
     IbcVersion,
@@ -75,22 +75,42 @@ impl From<forward::ForwardMetadata> for ForwardMetadata {
     }
 }
 
-/// Celestia uses two packet-forward releases. Their linked IBC hosts
-/// contribute the file and line embedded in identifier diagnostics.
-const fn middleware(pfm: Pfm) -> Middleware {
+/// Use the linked host of the executing binary. Versions 4 and 5 link
+/// upstream ibc-go v8.7.0. Version 1 uses v9 rules outside its own driver.
+/// Keep the v12 gate for versions beyond the historical release table.
+pub(super) const fn for_app(app: u64) -> Middleware {
+    use sdk::version::{MAINLINE_RULES_FROM, Release, is_v12};
+
+    const EARLY: Middleware = Middleware::for_releases(
+        PacketForwardVersion::UpstreamV8_2_0,
+        Release::executing(4).ibc_go,
+    )
+    .expect("upstream middleware on the v4 and v5 host");
     const UPSTREAM: Middleware = Middleware::for_releases(
         PacketForwardVersion::UpstreamV8_2_0,
-        IbcVersion::CelestiaV8_7_2,
+        Release::executing(11).ibc_go,
     )
-    .expect("upstream packet forwarding on the Celestia v11 host");
+    .expect("upstream middleware on the Celestia v11 host");
     const FORK: Middleware = Middleware::for_releases(
         PacketForwardVersion::CelestiaV8_2_1,
-        IbcVersion::CelestiaV8_8_0,
+        Release::executing(MAINLINE_RULES_FROM).ibc_go,
     )
-    .expect("forked packet forwarding on the Celestia v12 host");
+    .expect("forked middleware on the Celestia v12 host");
+
+    if is_v12(app) {
+        FORK
+    } else if matches!(Release::executing(app).ibc_go, IbcVersion::UpstreamV8_7_0) {
+        EARLY
+    } else {
+        UPSTREAM
+    }
+}
+
+/// Standalone memo callers select the v11 or v12 comparison build.
+const fn middleware(pfm: Pfm) -> Middleware {
     match pfm {
-        Pfm::Upstream => UPSTREAM,
-        Pfm::Fork => FORK,
+        Pfm::Upstream => for_app(11),
+        Pfm::Fork => for_app(12),
     }
 }
 
@@ -160,13 +180,8 @@ pub fn on_recv_with(memo: &str, keeper: Middleware) -> Recv {
 /// `None` for the empty memo. Upstream decodes it (`Err`: the decode
 /// error) and re-encodes it when it forwards; the fork keeps it as is.
 pub fn retry_next(memo: &str, pfm: Pfm) -> Result<Option<Result<String, String>>, String> {
-    if memo.is_empty() {
-        return Ok(None);
-    }
-    match pfm {
-        Pfm::Upstream => unmarshal_next(memo).map(Some),
-        Pfm::Fork => Ok(Some(Ok(memo.to_owned()))),
-    }
+    pfm.retry_next(&gostr::to_go_bytes(memo))
+        .map(|next| next.map(|item| item.map(gostr::from_go_vec)))
 }
 
 /// `json.Unmarshal(memo, &map[string]interface{})` and the forward check:
