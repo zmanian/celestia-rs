@@ -7,7 +7,7 @@ use math::{Int, LegacyDec};
 use sdk::{Context, Result};
 
 use crate::keeper::{decode, parse_dec};
-use crate::{STORE_KEY, VOTES_PREFIX, get_params};
+use crate::{STORE_KEY, get_params};
 
 fn math_err(e: math::MathError) -> sdk::SdkError {
     sdk::error::go_panic(e.to_string())
@@ -98,8 +98,7 @@ pub fn count_votes(ctx: &mut Context<'_>, proposal_id: u64) -> Result<Counted> {
         );
     }
 
-    let mut prefix = vec![VOTES_PREFIX];
-    prefix.extend_from_slice(&proposal_id.to_be_bytes());
+    let prefix = cosmos_sdk_store::governance::votes(proposal_id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     while let Some((key, value)) = it.next(ctx)? {
         let vote: celestia_proto::cosmos::gov::v1::Vote = decode(&value)?;
