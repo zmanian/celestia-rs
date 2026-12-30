@@ -261,6 +261,11 @@ fn param_value(msg: &str, field: &services::Field, value: &str) -> Result<Value,
     match field.ty {
         // Pass the bytes through pbjson using its canonical spelling.
         ty::BYTES => return Ok(Value::String(STANDARD.encode(gateway_bytes(&raw)?))),
+        ty::BOOL => {
+            return go_compat_strconv::parse_bool(&raw)
+                .map(Value::Bool)
+                .map_err(|err| err.to_string());
+        }
         ty::INT32 | ty::SINT32 | ty::SFIXED32 => return Ok(Value::from(signed(32)?)),
         ty::INT64 | ty::SINT64 | ty::SFIXED64 => return Ok(Value::String(signed(64)?.to_string())),
         ty::UINT32 | ty::FIXED32 => return Ok(Value::from(unsigned(32)?)),
@@ -270,11 +275,6 @@ fn param_value(msg: &str, field: &services::Field, value: &str) -> Result<Value,
     let text = String::from_utf8_lossy(&raw);
     let value = text.as_ref();
     Ok(match field.ty {
-        ty::BOOL => match value {
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            other => Value::String(other.to_owned()),
-        },
         ty::DOUBLE | ty::FLOAT => value
             .parse::<f64>()
             .map_or_else(|_| Value::String(value.to_owned()), |n| json!(n)),
@@ -307,64 +307,74 @@ fn set_field(
     set_field_as(obj, msg, path, value, false)
 }
 
-/// [`set_field`]; `path_param` applies the gateway's path-parameter
-/// conversion (repeated values are comma separated, integers parsed
-/// strictly).
+// Walk the descriptor once, retaining the complete path for gateway diagnostics.
 fn set_field_as(
-    obj: &mut Map<String, Value>,
-    msg: &str,
+    mut obj: &mut Map<String, Value>,
+    mut msg: &str,
     path: &[&str],
     value: &str,
     path_param: bool,
 ) -> Result<(), String> {
-    let Some(schema) = services::message(msg) else {
-        return Ok(());
-    };
-    let Some((first, rest)) = path.split_first() else {
-        return Ok(());
-    };
-    let Some(field) = schema.field(first) else {
-        return Ok(());
-    };
-    let key = field.name.to_owned();
-    if rest.is_empty() && path_param {
-        let parsed = if field.repeated {
-            let values = value
-                .split(',')
-                .map(|part| param_value(msg, field, part))
-                .collect::<Result<Vec<_>, _>>()?;
-            Value::Array(values)
-        } else {
-            param_value(msg, field, value)?
-        };
-        obj.insert(key, parsed);
-        return Ok(());
-    }
-    if rest.is_empty() {
-        // PopulateQueryParameters takes the first value of a scalar key.
-        if !field.repeated && obj.contains_key(&key) {
+    for (index, name) in path.iter().enumerate() {
+        let Some(field) = services::message(msg).and_then(|schema| schema.field(name)) else {
+            // grpc-gateway ignores unknown query keys at any depth.
             return Ok(());
+        };
+        let Some(next) = path.get(index + 1) else {
+            return set_leaf(obj, msg, field, value, path_param);
+        };
+        if field.repeated || field.ty == ty::BYTES {
+            return Err(format!("unexpected repeated field in {}", path.join(".")));
         }
-        let v = param_value(msg, field, value)?;
-        if field.repeated {
-            match obj.entry(key).or_insert_with(|| Value::Array(Vec::new())) {
-                Value::Array(a) => a.push(v),
-                other => *other = Value::Array(vec![v]),
-            }
-        } else {
-            obj.insert(key, v);
+        if field.ty != ty::MESSAGE {
+            return Err(format!(
+                "unexpected nested field {next} in {}",
+                path[..=index].join(".")
+            ));
         }
+        let entry = obj
+            .entry(field.name)
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(inner) = entry else {
+            return Err(format!(
+                "non-aggregate type in the mid of path: {}",
+                path.join(".")
+            ));
+        };
+        obj = inner;
+        msg = field.type_name;
+    }
+    Ok(())
+}
+
+fn set_leaf(
+    obj: &mut Map<String, Value>,
+    msg: &str,
+    field: &services::Field,
+    value: &str,
+    path_param: bool,
+) -> Result<(), String> {
+    let key = field.name.to_owned();
+    if path_param && field.repeated {
+        let values = value
+            .split(',')
+            .map(|part| param_value(msg, field, part))
+            .collect::<Result<Vec<_>, _>>()?;
+        obj.insert(key, Value::Array(values));
         return Ok(());
     }
-    if field.ty != ty::MESSAGE || field.repeated {
+    // PopulateQueryParameters takes the first value of a scalar key.
+    if !path_param && !field.repeated && obj.contains_key(&key) {
         return Ok(());
     }
-    let entry = obj.entry(key).or_insert_with(|| Value::Object(Map::new()));
-    if !entry.is_object() {
-        *entry = Value::Object(Map::new());
-    }
-    if let Value::Object(inner) = entry {
-        set_field_as(inner, field.type_name, rest, value, path_param)?;
+    let parsed = param_value(msg, field, value)?;
+    if field.repeated {
+        match obj.entry(key).or_insert_with(|| Value::Array(Vec::new())) {
+            Value::Array(items) => items.push(parsed),
+            other => *other = Value::Array(vec![parsed]),
+        }
+    } else {
+        obj.insert(key, parsed);
     }
     Ok(())
 }
@@ -385,26 +395,54 @@ fn body_bytes(value: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_body_bytes(msg: &str, obj: &mut Map<String, Value>) -> Result<(), String> {
-    let Some(schema) = services::message(msg) else {
+// JSONPb chooses the JSON spelling before decoding its value and walks
+// fields in descriptor order. Unknown fields and nulls leave the defaults.
+fn normalize_body(msg: &str, obj: &mut Map<String, Value>) -> Result<(), String> {
+    let is_any = msg == "google.protobuf.Any";
+    let schema_name = if is_any {
+        // Any inlines the packed message. Keep its discriminator for the
+        // generated registry, which also diagnoses unknown type URLs.
+        let Some(url) = obj.get("@type").and_then(Value::as_str) else {
+            return Ok(());
+        };
+        url.rsplit('/').next().unwrap_or(url)
+    } else {
+        msg
+    };
+    // Well-known types can have a custom JSON representation.
+    if schema_name.starts_with("google.protobuf.") {
+        return Ok(());
+    }
+    let Some(schema) = services::message(schema_name) else {
         return Ok(());
     };
-    for (name, value) in obj {
-        let Some(field) = schema.field(name) else {
+    let mut raw = std::mem::take(obj);
+    if is_any && let Some(url) = raw.remove("@type") {
+        obj.insert("@type".to_owned(), url);
+    }
+    for field in schema.fields {
+        let Some(mut value) = raw
+            .remove(field.json_name)
+            .or_else(|| raw.remove(field.name))
+        else {
             continue;
         };
+        if value.is_null() {
+            continue;
+        }
         let normalize = |item: &mut Value| match (field.ty, item) {
             (ty::BYTES, v) => body_bytes(v),
-            (ty::MESSAGE, Value::Object(inner)) => normalize_body_bytes(field.type_name, inner),
+            (ty::MESSAGE, Value::Object(inner)) => normalize_body(field.type_name, inner),
             _ => Ok(()),
         };
         if field.repeated {
-            if let Value::Array(items) = value {
+            if let Value::Array(items) = &mut value {
                 items.iter_mut().try_for_each(normalize)?;
             }
         } else {
-            normalize(value)?;
+            normalize(&mut value)?;
         }
+        obj.insert(field.name.to_owned(), value);
     }
     Ok(())
 }
@@ -429,11 +467,12 @@ pub fn handle_with_metadata(req: &Request<'_>, call: CallWithMetadata<'_>) -> De
     if rule.body == "*" {
         match serde_json::from_slice::<Value>(req.body) {
             Ok(Value::Object(mut body)) => {
-                if let Err(e) = normalize_body_bytes(method.input, &mut body) {
+                if let Err(e) = normalize_body(method.input, &mut body) {
                     return error_reply(grpc_query::Code::InvalidArgument, &e).into();
                 }
                 obj = body;
             }
+            Ok(Value::Null) => {}
             Ok(_) | Err(_) if req.body.is_empty() => {}
             Ok(_) => {
                 return error_reply(grpc_query::Code::InvalidArgument, "unexpected request body")
@@ -738,6 +777,121 @@ mod tests {
                 }),
             }
         );
+    }
+
+    fn balances_request(query: &str) -> Request<'_> {
+        Request {
+            method: "GET",
+            path: "/cosmos/bank/v1beta1/balances/celestia1test",
+            query,
+            height: None,
+            body: &[],
+        }
+    }
+
+    // PopulateQueryParameters parses only the first occurrence of each scalar.
+    #[test]
+    fn gateway_boolean_syntax_and_repeated_values() {
+        use celestia_proto::cosmos::bank::v1beta1::{
+            QueryAllBalancesRequest, QueryAllBalancesResponse,
+        };
+        for (query, expected) in [
+            ("resolve_denom=1", true),
+            ("resolve_denom=T", true),
+            ("resolve_denom=True", true),
+            ("resolve_denom=TRUE&resolve_denom=yes", true),
+            ("resolve_denom=f&resolve_denom=true", false),
+            ("resolve_denom=0&pagination.unknown=x", false),
+        ] {
+            let reply = handle(&balances_request(query), &mut |_, data, _| {
+                let request = QueryAllBalancesRequest::decode(data).unwrap();
+                assert_eq!(request.resolve_denom, expected);
+                Ok((QueryAllBalancesResponse::default().encode_to_vec(), 20))
+            });
+            assert_eq!(reply.status, 200, "{query}: {reply:?}");
+        }
+    }
+
+    // Go rejects a nested scalar before dispatch and preserves the full dotted path.
+    #[test]
+    fn gateway_query_errors_keep_the_invalid_path_or_value() {
+        for (query, message) in [
+            (
+                "pagination.limit.foo=x",
+                "unexpected nested field foo in pagination.limit",
+            ),
+            (
+                "pagination.key.index=0",
+                "unexpected repeated field in pagination.key.index",
+            ),
+            (
+                "resolve_denom=yes&resolve_denom=true",
+                r#"strconv.ParseBool: parsing "yes": invalid syntax"#,
+            ),
+            (
+                "resolve_denom=%FF",
+                r#"strconv.ParseBool: parsing "\xff": invalid syntax"#,
+            ),
+        ] {
+            let reply = handle(&balances_request(query), &mut |_, _, _| {
+                panic!("invalid query reached the handler")
+            });
+            assert_eq!(reply.status, 400);
+            assert_eq!(reply.body["message"], message);
+        }
+    }
+
+    // JSONPb prefers the JSON name in either order, including when its value is null.
+    #[test]
+    fn gateway_body_uses_json_name_before_decoding_the_value() {
+        use celestia_proto::cosmos::tx::v1beta1::{BroadcastTxRequest, BroadcastTxResponse};
+        for (body, expected) in [
+            (r#"{"tx_bytes":"AQ==","txBytes":"Ag=="}"#, &[2][..]),
+            (r#"{"txBytes":"Ag==","tx_bytes":"invalid"}"#, &[2][..]),
+            (r#"{"txBytes":null,"tx_bytes":"AQ=="}"#, &[][..]),
+            (r#"{"mode":null,"extra":{"tx_bytes":"!"}}"#, &[][..]),
+            ("null", &[][..]),
+        ] {
+            let reply = handle(&broadcast_request(body.as_bytes()), &mut |_, data, _| {
+                let request = BroadcastTxRequest::decode(data).unwrap();
+                assert_eq!(request.tx_bytes, expected);
+                assert_eq!(request.mode, 0);
+                Ok((BroadcastTxResponse::default().encode_to_vec(), 20))
+            });
+            assert_eq!(reply.status, 200, "{body}: {reply:?}");
+        }
+    }
+
+    // JSONPb ignores unknown members and leaves null scalars at their defaults.
+    #[test]
+    fn gateway_body_normalizes_nested_messages() {
+        let mut body = json!({
+            "pagination": {"limit":null, "unknown":true, "key":"Z\rh=\n=", "countTotal":true},
+            "resolve_denom":null, "unknown":12
+        });
+        normalize_body(
+            "cosmos.bank.v1beta1.QueryAllBalancesRequest",
+            body.as_object_mut().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({"pagination":{"key":"Zg==", "count_total":true}})
+        );
+    }
+
+    // An inline Any keeps its discriminator and uses the packed message's schema.
+    #[test]
+    fn gateway_body_preserves_packed_messages() {
+        use celestia_proto::cosmos::bank::v1beta1::MsgSend;
+        let url = "/cosmos.bank.v1beta1.MsgSend";
+        let mut body = json!({"@type":url, "fromAddress":"from", "to_address":"to", "other":7});
+        normalize_body("google.protobuf.Any", body.as_object_mut().unwrap()).unwrap();
+        let any: celestia_proto::any::Any = serde_json::from_value(body).unwrap();
+        assert_eq!(any.type_url, url);
+        let msg = MsgSend::decode(any.value.as_slice()).unwrap();
+        assert_eq!(msg.from_address, "from");
+        assert_eq!(msg.to_address, "to");
     }
 
     #[test]

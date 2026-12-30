@@ -118,13 +118,6 @@ pub fn encode_delimited<M: prost::Message>(m: &M) -> Vec<u8> {
     out
 }
 
-fn uvarint_overflow() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        "binary: varint overflows a 64-bit integer",
-    )
-}
-
 /// Read a uvarint byte by byte (Go's `binary.ReadUvarint`); returns the value
 /// and the number of bytes consumed.
 pub async fn read_uvarint<R: ByteRead + ?Sized>(r: &mut R) -> io::Result<(u64, usize)> {
@@ -134,10 +127,14 @@ pub async fn read_uvarint<R: ByteRead + ?Sized>(r: &mut R) -> io::Result<(u64, u
         r.read_exact_bytes(&mut byte).await?;
         match decoder.push(byte[0]) {
             std::ops::ControlFlow::Continue(next) => decoder = next,
-            std::ops::ControlFlow::Break(result) => return result.map_err(|_| uvarint_overflow()),
+            std::ops::ControlFlow::Break(Ok(value)) => return Ok(value),
+            std::ops::ControlFlow::Break(Err(_)) => break,
         }
     }
-    Err(uvarint_overflow())
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        go_compat_binary::ReadError::<io::Error>::Overflow.to_string(),
+    ))
 }
 
 /// Read one length-delimited message body of at most `max` bytes

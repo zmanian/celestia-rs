@@ -731,6 +731,10 @@ async fn uvarint_and_delimited_limits() {
         read(vec![0x80]).await.unwrap_err().kind(),
         io::ErrorKind::UnexpectedEof
     );
+    // An incomplete body must propagate the reader's EOF after a valid prefix.
+    let mut short = Plain(&[2_u8, 1][..]);
+    let err = read_delimited(&mut short, 2).await.unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     // A length that does not fit Go's int is out of range, not "too large".
     let mut src = Plain(max.as_slice());
     let error = read_delimited(&mut src, usize::MAX).await.unwrap_err();
