@@ -3653,3 +3653,72 @@ fn v046_broken_staking_invariants_panic_with_go_messages() {
          \tsum tokens:              200000000\n\n"
     );
 }
+
+// v0.46 validates the amount first and lets the final signed end wrap.
+// ValidateBasic is independent of the message's legacy signer support.
+#[test]
+fn v046_periodic_amount_precedes_length_and_end_wraps() {
+    use celestia_proto::cosmos::vesting::v1beta1::{MsgCreatePeriodicVestingAccount, Period};
+    let _v046 = sdk::version::SdkV046Scope::enter(1);
+    let mut ms = v1_store();
+    let mut ctx = Context::new(&mut ms, sdk::Header::default(), sdk::ExecMode::Finalize);
+    ctx.consensus_params.version = Some(VersionParams { app: 1 });
+    write_mainnet_genesis_params(&mut ctx).unwrap();
+    let from = [1; 20];
+    let to = [2; 20];
+    let acc = x_auth::new_account_with_address(&mut ctx, &from).unwrap();
+    x_auth::set_account(&mut ctx, &acc).unwrap();
+    x_bank::set_balance(&mut ctx, &from, &sdk::coins::Coin::new("utia", 10)).unwrap();
+    let build = |length: i64, value: u64| {
+        celestia_proto::Any::pack(&MsgCreatePeriodicVestingAccount {
+            from_address: x_auth::bech32(&from).unwrap(),
+            to_address: x_auth::bech32(&to).unwrap(),
+            start_time: i64::MAX,
+            vesting_periods: vec![Period {
+                length,
+                amount: vec![sdk::coins::Coin::new("utia", value).to_proto()],
+            }],
+        })
+    };
+    let bad = msgs::validate_basic(&build(-1, 0)).unwrap_err();
+    assert_eq!(bad.codespace, "sdk");
+    assert_eq!(bad.code, 10);
+    let bad = msgs::validate_basic(&build(-1, 1)).unwrap_err();
+    assert_eq!(bad.codespace, "undefined");
+    assert_eq!(bad.code, 1);
+    // The v0.46 parameter list takes precedence over the default.
+    for (enabled, default) in [(false, true), (true, false)] {
+        params::set_bank(
+            &mut ctx,
+            &serde_json::json!({
+                "send_enabled":[{"denom":"utia","enabled":enabled}],
+                "default_send_enabled":default
+            }),
+        )
+        .unwrap();
+        let result = msgs::route(&mut ctx, &build(1, 3));
+        if enabled {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.codespace, "bank");
+            assert_eq!(error.code, 5);
+            assert!(!x_auth::has_account(&mut ctx, &to).unwrap());
+        }
+    }
+    let Some(x_auth::Account::PeriodicVesting(account)) =
+        x_auth::get_account(&mut ctx, &to).unwrap()
+    else {
+        panic!("missing periodic account")
+    };
+    let base = account.base_vesting_account.unwrap();
+    assert_eq!(base.end_time, i64::MIN);
+    assert_eq!(
+        base.original_vesting,
+        vec![sdk::coins::Coin::new("utia", 3).to_proto()]
+    );
+    assert_eq!(
+        x_bank::get_balance(&mut ctx, &to, "utia").unwrap(),
+        sdk::coins::Coin::new("utia", 3)
+    );
+}
