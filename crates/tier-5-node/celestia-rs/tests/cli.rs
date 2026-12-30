@@ -249,6 +249,65 @@ fn gentx_and_collect_match_go() {
 }
 
 #[test]
+fn genesis_validate_uses_the_bank_metadata_rule_for_the_genesis_release() {
+    let validate = |version: u64, metadata: Value| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("genesis.json");
+        let mut document = json(&Path::new(FIXTURE).join("expected-genesis.json"));
+        document["consensus"]["params"]["version"]["app"] = Value::String(version.to_string());
+        document["app_state"]["bank"]["denom_metadata"] = Value::Array(vec![metadata]);
+        genesis::write(&path, &document).unwrap();
+        genesis::validate(&path)
+    };
+    let ordinary = serde_json::json!({
+        "description": "",
+        "denomUnits": [{"denom": "uatom", "exponent": 0, "aliases": []}],
+        "base": "uatom",
+        "display": "uatom",
+        "name": "Atom",
+        "symbol": "ATOM",
+        "uri": "",
+        "uriHash": ""
+    });
+    let ordinary_v11 = validate(11, ordinary.clone());
+    assert!(
+        ordinary_v11.is_ok(),
+        "v11 ordinary metadata: {ordinary_v11:?}"
+    );
+    let ordinary_v12 = validate(12, ordinary);
+    assert!(
+        ordinary_v12.is_ok(),
+        "v12 ordinary metadata: {ordinary_v12:?}"
+    );
+
+    let display = "transfer/channel-7/uatom";
+    let voucher = serde_json::json!({
+        "description": format!("IBC token from {display}"),
+        "denomUnits": [{"denom": "uatom", "exponent": 0, "aliases": []}],
+        "base": "ibc/25418646C017D377ADF3202FF1E43590D0DAE3346E594E8D78176A139A928F88",
+        "display": display,
+        "name": format!("{display} IBC token"),
+        "symbol": "UATOM",
+        "uri": "",
+        "uriHash": ""
+    });
+    let invalid = validate(11, voucher.clone()).unwrap_err();
+    assert!(
+        invalid.to_string().contains("first denomination unit"),
+        "{invalid}"
+    );
+    assert!(validate(12, voucher.clone()).is_ok());
+
+    let mut malformed = voucher;
+    malformed["description"] = Value::String("wrong IBC description".into());
+    let invalid = validate(12, malformed).unwrap_err();
+    assert!(
+        invalid.to_string().contains("first denomination unit"),
+        "{invalid}"
+    );
+}
+
+#[test]
 fn add_genesis_account_like_go() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path();

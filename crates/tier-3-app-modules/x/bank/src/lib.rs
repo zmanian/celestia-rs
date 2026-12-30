@@ -14,6 +14,10 @@ pub mod vesting_msgs;
 use celestia_proto::cosmos::bank::v1beta1::{GenesisState, Metadata, Params};
 use cosmos_sdk_coins::bank::{SupplyChange, supply_write};
 use cosmos_sdk_store::bank::{self, BALANCES, DENOM_METADATA, PARAMS, SEND_ENABLED, SUPPLY, Write};
+use cosmos_sdk_types::{
+    DenomRules,
+    metadata::{GenesisMetadata, Metadata as SharedMetadata, Unit},
+};
 use prost::Message;
 use sdk::coins::{Amount, Coin, Coins, math_err};
 use sdk::error::sdk as errs;
@@ -726,6 +730,37 @@ pub fn init_genesis(ctx: &mut Context<'_>, genesis: &serde_json::Value) -> Resul
     Ok(())
 }
 
+/// Validate the bank metadata portion of Go's `GenesisState.Validate` for
+/// the SDK selected by the application release. The CLI calls this after
+/// InitChain so it does not change consensus initialization behavior.
+pub fn validate_genesis_metadata(
+    version: sdk::version::SdkVersion,
+    metadata: &[Metadata],
+) -> std::result::Result<(), String> {
+    for metadata in metadata {
+        let fields = GenesisMetadata {
+            metadata: SharedMetadata {
+                name: &metadata.name,
+                symbol: &metadata.symbol,
+                base: &metadata.base,
+                display: &metadata.display,
+            },
+            description: &metadata.description,
+            uri: &metadata.uri,
+            uri_hash: &metadata.uri_hash,
+        };
+        let units = metadata.denom_units.iter().map(|unit| Unit {
+            denom: &unit.denom,
+            exponent: unit.exponent,
+            aliases: &unit.aliases,
+        });
+        fields
+            .validate_genesis(version, DenomRules::for_sdk(version), units)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 /// `ExportGenesis`: params, balances grouped by address (address order),
 /// total supply (denom order), denom metadata and send-enabled entries.
 pub fn export_genesis(ctx: &mut Context<'_>) -> Result<GenesisState> {
@@ -793,6 +828,61 @@ pub fn export_genesis(ctx: &mut Context<'_>) -> Result<GenesisState> {
 mod tests {
     use super::*;
     use sdk::{ExecMode, Header, Kind, MultiStore};
+
+    #[test]
+    fn genesis_metadata_validation_uses_selected_sdk_only() {
+        use sdk::version::{CosmosSdk, SdkVersion};
+
+        let v11 = SdkVersion::Celestia(CosmosSdk::V0_52_12);
+        let v12 = SdkVersion::Celestia(CosmosSdk::V0_53_11);
+        let ordinary = Metadata {
+            description: String::new(),
+            denom_units: vec![celestia_proto::cosmos::bank::v1beta1::DenomUnit {
+                denom: "uatom".into(),
+                exponent: 0,
+                aliases: Vec::new(),
+            }],
+            base: "uatom".into(),
+            display: "uatom".into(),
+            name: "Atom".into(),
+            symbol: "ATOM".into(),
+            uri: String::new(),
+            uri_hash: String::new(),
+        };
+        assert!(validate_genesis_metadata(v11, std::slice::from_ref(&ordinary)).is_ok());
+        assert!(validate_genesis_metadata(v12, std::slice::from_ref(&ordinary)).is_ok());
+
+        let display = "transfer/channel-7/uatom";
+        let voucher = Metadata {
+            description: format!("IBC token from {display}"),
+            denom_units: vec![celestia_proto::cosmos::bank::v1beta1::DenomUnit {
+                denom: "uatom".into(),
+                exponent: 0,
+                aliases: Vec::new(),
+            }],
+            base: "ibc/25418646C017D377ADF3202FF1E43590D0DAE3346E594E8D78176A139A928F88".into(),
+            display: display.into(),
+            name: format!("{display} IBC token"),
+            symbol: "UATOM".into(),
+            uri: String::new(),
+            uri_hash: String::new(),
+        };
+        assert!(validate_genesis_metadata(v11, std::slice::from_ref(&voucher)).is_err());
+        assert!(validate_genesis_metadata(v12, std::slice::from_ref(&voucher)).is_ok());
+
+        let mut bad_hash = voucher.clone();
+        bad_hash.base =
+            "ibc/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+        assert!(validate_genesis_metadata(v12, &[bad_hash]).is_err());
+
+        let mut bad_description = voucher.clone();
+        bad_description.description = "IBC token".into();
+        assert!(validate_genesis_metadata(v12, &[bad_description]).is_err());
+
+        let mut bad_uri = voucher.clone();
+        bad_uri.uri = "https://example.invalid/token".into();
+        assert!(validate_genesis_metadata(v12, &[bad_uri]).is_err());
+    }
 
     // A delayed grant still validates the explicit start. Continuous
     // accounts store the supplied start even if the block is later.
