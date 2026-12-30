@@ -433,16 +433,22 @@ pub fn zero_custom_fields(cs: &ClientState) -> ClientState {
 
 /// `ClientState.Status`.
 pub fn status(ctx: &mut Context<'_>, client_id: &str, cs: &ClientState) -> Result<Status> {
-    if !height::is_zero(&frozen(cs)) {
-        return Ok(Status::Frozen);
-    }
-    let Some(cons) = get_consensus_state(ctx, client_id, &latest(cs))? else {
-        return Ok(Status::Expired);
-    };
-    if is_expired(cs, ts_nanos(cons.timestamp.as_ref()), block_time(ctx)) {
-        return Ok(Status::Expired);
-    }
-    Ok(Status::Active)
+    let status = history::status(
+        height::parts(&frozen(cs)),
+        trusting_period(cs),
+        block_time(ctx),
+        || {
+            Ok::<_, SdkError>(
+                get_consensus_state(ctx, client_id, &latest(cs))?
+                    .map(|cons| ts_nanos(cons.timestamp.as_ref())),
+            )
+        },
+    )?;
+    Ok(match status {
+        history::ClientStatus::Active { .. } => Status::Active,
+        history::ClientStatus::Expired => Status::Expired,
+        history::ClientStatus::Frozen => Status::Frozen,
+    })
 }
 
 /// `ClientState.GetTimestampAtHeight`.
@@ -1230,25 +1236,26 @@ pub fn ics23_proof(
     })
 }
 
-/// `IsMatchingClientState`.
-fn is_matching(subject: &ClientState, substitute: &ClientState) -> bool {
-    let strip = |c: &ClientState| {
-        let mut c = normalize_client_state(c.clone());
-        c.latest_height = Some(Height::default());
-        c.frozen_height = Some(Height::default());
-        c.trusting_period = Some(Duration::default());
-        c.chain_id = String::new();
-        #[expect(
-            deprecated,
-            reason = "Go's IsMatchingClientState also resets the deprecated allow_update_* fields"
-        )]
-        {
-            c.allow_update_after_expiry = true;
-            c.allow_update_after_misbehaviour = true;
-        }
-        c
-    };
-    strip(subject) == strip(substitute)
+// Use the non-nullable values seen by gogoproto. Proof specifications
+// and upgrade paths can be large, so compare them in the original state.
+#[expect(deprecated, reason = "the subject retains both flags on recovery")]
+fn recovery_state(
+    cs: &ClientState,
+) -> history::RecoveryState<'_, ics23::ProofSpec, Option<Duration>> {
+    let level = trust_level(cs);
+    history::RecoveryState {
+        chain_id: &cs.chain_id,
+        trust_level: (level.numerator, level.denominator),
+        trusting_period: cs.trusting_period,
+        unbonding_period_ns: dur_nanos(cs.unbonding_period.as_ref()),
+        max_clock_drift_ns: dur_nanos(cs.max_clock_drift.as_ref()),
+        frozen_height: height::parts(&frozen(cs)),
+        latest_height: height::parts(&latest(cs)),
+        proof_specs: &cs.proof_specs,
+        upgrade_path: &cs.upgrade_path,
+        allow_update_after_expiry: cs.allow_update_after_expiry,
+        allow_update_after_misbehaviour: cs.allow_update_after_misbehaviour,
+    }
 }
 
 /// `ClientState.CheckSubstituteAndUpdateState`.
@@ -1266,16 +1273,19 @@ pub fn check_substitute_and_update_state(
             decoded_substitute.go_type()
         )));
     };
-    if !is_matching(cs, &sub) {
-        return Err(cerr::invalid_substitute(
-            "subject client state does not match substitute client state",
-        ));
-    }
-    let mut cs = cs.clone();
-    if status(ctx, subject_id, &cs)? == Status::Frozen {
-        cs.frozen_height = Some(Height::default());
-    }
-    let h = latest(&sub);
+    let update = recovery_state(cs)
+        .recovered(recovery_state(&sub))
+        .ok_or_else(|| {
+            cerr::invalid_substitute("subject client state does not match substitute client state")
+        })?;
+    // The light client rechecks status after the keeper. Preserve that
+    // metered consensus lookup for an unfrozen subject.
+    status(ctx, subject_id, cs)?;
+    let proto = |h: cosmos_sdk_ibc::Height| Height {
+        revision_number: h.revision_number,
+        revision_height: h.revision_height,
+    };
+    let h = proto(update.latest_height);
     let cons = get_consensus_state(ctx, substitute_id, &h)?.ok_or_else(|| {
         cerr::consensus_state_not_found(
             "unable to retrieve latest consensus state for substitute client",
@@ -1293,9 +1303,11 @@ pub fn check_substitute_and_update_state(
         )
     })?;
     set_consensus_metadata_with_values(ctx, subject_id, &h, &ph, pt)?;
-    cs.latest_height = sub.latest_height;
-    cs.chain_id.clone_from(&sub.chain_id);
-    cs.trusting_period = sub.trusting_period;
+    let mut cs = cs.clone();
+    cs.frozen_height = Some(proto(update.frozen_height));
+    cs.latest_height = Some(h);
+    update.chain_id.clone_into(&mut cs.chain_id);
+    cs.trusting_period = update.trusting_period;
     set_client_state(ctx, subject_id, &cs)
 }
 
@@ -1378,6 +1390,81 @@ mod delay_tests {
         ms.mount(crate::STORE_KEY, sdk::Kind::Iavl)
             .expect("mount IBC store");
         (ms, sdk::Header::default())
+    }
+
+    // A recovered client keeps its own flags and gets the substitute's
+    // consensus record, including the original local processing time.
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "recovery retains the deprecated subject flags in stored state"
+    )]
+    fn recovery_copies_the_substitute_history_and_keeps_subject_flags() {
+        let (mut ms, header) = context();
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let subject = "07-tendermint-29";
+        let substitute = "07-tendermint-30";
+        let old = Height {
+            revision_number: 1,
+            revision_height: 8,
+        };
+        let latest = Height {
+            revision_number: 2,
+            revision_height: 1,
+        };
+        let processed = Height {
+            revision_number: 1,
+            revision_height: 123,
+        };
+        let original = ClientState {
+            chain_id: "source-1".into(),
+            frozen_height: Some(old),
+            latest_height: Some(old),
+            allow_update_after_expiry: true,
+            ..Default::default()
+        };
+        let other = ClientState {
+            chain_id: "new-2".into(),
+            latest_height: Some(latest),
+            trusting_period: Some(Duration {
+                seconds: 3600,
+                nanos: 1,
+            }),
+            allow_update_after_misbehaviour: true,
+            ..Default::default()
+        };
+        let cons = normalize_consensus_state(ConsensusState::default());
+        set_consensus_state(&mut ctx, substitute, &cons, &latest).unwrap();
+        set_consensus_metadata_with_values(&mut ctx, substitute, &latest, &processed, 23).unwrap();
+        check_substitute_and_update_state(
+            &mut ctx,
+            subject,
+            &original,
+            substitute,
+            &client_state_any(&other),
+        )
+        .unwrap();
+        let expected = ClientState {
+            chain_id: other.chain_id,
+            latest_height: Some(latest),
+            frozen_height: Some(Height::default()),
+            trusting_period: other.trusting_period,
+            ..original
+        };
+        let recovered = client::client_state(&mut ctx, subject).unwrap().unwrap();
+        assert_eq!(recovered.to_any(), client_state_any(&expected));
+        assert_eq!(
+            get_consensus_state(&mut ctx, subject, &latest).unwrap(),
+            Some(cons)
+        );
+        assert_eq!(
+            get_processed_height(&mut ctx, subject, &latest).unwrap(),
+            Some(processed)
+        );
+        assert_eq!(
+            get_processed_time(&mut ctx, subject, &latest).unwrap(),
+            Some(23)
+        );
     }
 
     // ibc-go's pruneOldestConsensusState removes only the first index
