@@ -1,6 +1,6 @@
 //! Packet-forward memo adapters for the shared Go JSON decoder and
 //! receive middleware. Celestia switches to v8.2.1-celestia from app
-//! version 12. The application still owns the ante limits and retry path.
+//! version 12. The application still owns the ante limits and packet store.
 
 use cosmos_sdk_ibc::{
     IbcVersion,
@@ -211,13 +211,8 @@ pub fn check_forward_limits(memo: &str) -> Result<(), String> {
 /// `None` for the empty memo. Upstream decodes it (`Err`: the decode
 /// error) and re-encodes it when it forwards; the fork keeps it as is.
 pub fn retry_next(memo: &str, pfm: Pfm) -> Result<Option<Result<String, String>>, String> {
-    if memo.is_empty() {
-        return Ok(None);
-    }
-    match pfm {
-        Pfm::Upstream => unmarshal_next(memo).map(Some),
-        Pfm::Fork => Ok(Some(Ok(memo.to_owned()))),
-    }
+    pfm.retry_next(&gostr::to_go_bytes(memo))
+        .map(|next| next.map(|item| item.map(gostr::from_go_vec)))
 }
 
 /// `json.Unmarshal(memo, &map[string]interface{})` and the forward check:

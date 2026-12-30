@@ -229,21 +229,13 @@ pub fn original_packet(
 }
 
 /// `ForwardTransferPacket`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors Go's ForwardTransferPacket arguments"
-)]
 fn forward_transfer_packet(
     ctx: &mut Context<'_>,
-    in_flight: Option<InFlightPacket>,
-    src: &Packet,
-    src_sender: &str,
     receiver: &str,
     md: &ForwardMetadata,
     token: &Coin,
-    max_retries: u8,
     timeout: i64,
-    nonrefundable: bool,
+    in_flight: impl FnOnce() -> InFlightPacket,
 ) -> Result<()> {
     let msg = forward_msg_transfer(ctx, md, token, receiver, timeout)?;
     #[cfg(test)]
@@ -255,19 +247,8 @@ fn forward_transfer_packet(
             sdk::error::sdk::insufficient_funds(e.log)
         }
     })?;
-    let ifp = match in_flight {
-        Some(mut p) => {
-            p.retries_remaining -= 1;
-            p
-        }
-        None => original_packet(
-            src,
-            src_sender,
-            timeout.cast_unsigned(),
-            max_retries,
-            nonrefundable,
-        ),
-    };
+    // Persist the original or updated retry record only after Transfer succeeds.
+    let ifp = in_flight();
     let key = refund_packet_key(&md.channel, &md.port, res.sequence);
     ctx.set(STORE_KEY, key, ifp.encode_to_vec())
 }
@@ -503,15 +484,18 @@ fn timeout_should_retry(
         return Ok(None);
     }
     let bz = ctx.get(STORE_KEY, &key)?.unwrap_or_default();
-    let ifp = decode_in_flight(&bz)?;
-    if ifp.retries_remaining <= 0 {
-        let e = format!(
-            "giving up on packet on channel ({}) port ({}) after max retries",
-            ifp.refund_channel_id, ifp.refund_port_id
-        );
-        return Ok(Some((ifp, Some(e))));
+    let mut ifp = decode_in_flight(&bz)?;
+    match forward::remaining_after_retry(
+        ifp.retries_remaining,
+        &ifp.refund_channel_id,
+        &ifp.refund_port_id,
+    ) {
+        Ok(remaining) => {
+            ifp.retries_remaining = remaining;
+            Ok(Some((ifp, None)))
+        }
+        Err(e) => Ok(Some((ifp, Some(e)))),
     }
-    Ok(Some((ifp, None)))
 }
 
 /// `RemoveInFlightPacket`.
@@ -549,29 +533,11 @@ fn retry_timeout(
     let denom = x_transfer::ibc_denom(&relay::parse_denom_trace(&data.denom));
     let token = relay::new_coin(&denom, amount)?;
     #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint8(inFlightPacket.RetriesRemaining)"
-    )]
-    let retries = ifp.retries_remaining as u8;
-    #[expect(
         clippy::cast_possible_wrap,
         reason = "mirrors Go's time.Duration(inFlightPacket.Timeout)"
     )]
     let timeout = ifp.timeout as i64;
-    let nonrefundable = ifp.nonrefundable;
-    forward_transfer_packet(
-        ctx,
-        Some(ifp),
-        &Packet::default(),
-        "",
-        &data.sender,
-        &md,
-        &token,
-        retries,
-        timeout,
-        nonrefundable,
-    )
+    forward_transfer_packet(ctx, &data.sender, &md, &token, timeout, || ifp)
 }
 
 impl<A: IbcModule> PacketForwardMiddleware<A> {
@@ -744,18 +710,11 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         };
         let token = relay::new_coin(&denom, amount)?;
         let (timeout, retries) = self.timeout_and_retries(&md);
-        if let Err(e) = forward_transfer_packet(
-            ctx,
-            None,
-            p,
-            &data.sender,
-            &override_receiver,
-            &md,
-            &token,
-            retries,
-            timeout,
-            false,
-        ) {
+        if let Err(e) =
+            forward_transfer_packet(ctx, &override_receiver, &md, &token, timeout, || {
+                original_packet(p, &data.sender, timeout.cast_unsigned(), retries, false)
+            })
+        {
             if is_panic(&e) {
                 return Err(e);
             }
