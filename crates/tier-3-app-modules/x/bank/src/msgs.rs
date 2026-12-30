@@ -55,37 +55,22 @@ fn all_positive(c: &Coins) -> bool {
     !c.is_empty() && c.iter().all(|c| c.amount.is_positive())
 }
 
-/// v0.46 bank `IsSendEnabledCoins`: each coin reads the params
-/// (`SendEnabledDenom`: the denom's entry, else the default).
-fn legacy_send_enabled(ctx: &mut Context<'_>, coins: &Coins) -> Result<()> {
-    for c in coins {
-        let p = get_params(ctx)?;
-        #[expect(
-            deprecated,
-            reason = "v0.46 reads the deprecated per-denom send_enabled list"
-        )]
-        let enabled = p
-            .send_enabled
-            .iter()
-            .find(|e| e.denom == c.denom)
-            .map_or(p.default_send_enabled, |e| e.enabled);
-        if !enabled {
-            return Err(errors::send_disabled(&c.denom));
-        }
-    }
-    Ok(())
-}
-
 /// `IsSendEnabledCoins`. Version 0.46 reads each denomination from the
 /// parameter list. Later releases read a default and individual overrides.
 pub fn is_send_enabled_coins(ctx: &mut Context<'_>, coins: &Coins) -> Result<()> {
-    if ctx.is_sdk_v046() {
-        return legacy_send_enabled(ctx, coins);
-    }
-    let disabled = cosmos_sdk_coins::bank::first_disabled(
+    let disabled = cosmos_sdk_coins::bank::first_disabled_for(
+        ctx.sdk_version(),
         ctx,
         coins.iter().map(|c| c.denom.as_str()),
-        |ctx| get_params(ctx).map(|p| p.default_send_enabled),
+        |ctx, lookup| {
+            let params = get_params(ctx)?;
+            #[expect(deprecated, reason = "v0.46 uses the per-denomination parameter list")]
+            let entries = params
+                .send_enabled
+                .iter()
+                .map(|entry| (entry.denom.as_str(), entry.enabled));
+            Ok::<_, sdk::SdkError>(lookup.resolve(params.default_send_enabled, entries))
+        },
         |ctx, denom| {
             let key = crate::denom_key(crate::SEND_ENABLED, denom);
             // Go charges Has even on a miss. Get is only metered for a
