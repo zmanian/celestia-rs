@@ -61,6 +61,9 @@ fn credit_error(
             };
             e.wrap(format!("failed to send coins to receiver {name}"))
         }
+        // Go reaches the refund handler's panic only for a returned
+        // error. A bank panic has already unwound through that handler.
+        Error::RefundSend(e) if e.is_panic() => e,
         Error::RefundSend(e) => sdk::error::go_panic(format!(
             "unable to send coins from module to account despite previously minting coins to module account: {}",
             e.log
@@ -68,5 +71,21 @@ fn credit_error(
         Error::Unescrow(e) => e.wrap(
             "unable to unescrow tokens, this may be caused by a malicious counterparty module or a bug: please open an issue on counterparty module",
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A panic already raised by the bank bypasses the refund error handler.
+    #[test]
+    fn credit_refund_keeps_the_original_bank_panic() {
+        for host in [IbcGo::V8, IbcGo::V10] {
+            let bank = sdk::error::go_panic("integer overflow");
+            let error = credit_error(Error::RefundSend(bank), host, &[], "");
+            assert!(error.is_panic());
+            assert_eq!(error.log, "integer overflow");
+        }
     }
 }
