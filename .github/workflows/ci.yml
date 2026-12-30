@@ -398,6 +398,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7.0.1
+      - name: Check the SDK and Go compatibility revisions
+        shell: python
+        run: |
+          from pathlib import Path
+          import tomllib
+
+          packages = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+          for prefix in ("cosmos-sdk-", "go-compat-"):
+              sources = {p.get("source", "local") for p in packages if p["name"].startswith(prefix)}
+              if len(sources) != 1:
+                  raise SystemExit(f"Expected one source for {prefix}* crates, found {sorted(sources)}")
       # cargo-deny >= 0.18 parses CVSS 4.0 advisories; accepted advisories
       # are listed with reasons in deny.toml and docs/security.md.
       # Installed from crates.io, not EmbarkStudios/cargo-deny-action: that

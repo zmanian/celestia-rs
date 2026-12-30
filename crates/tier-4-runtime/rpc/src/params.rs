@@ -229,10 +229,9 @@ pub fn cmtjson_decode(bz: &str, ty: ArgType) -> Result<Arg, String> {
             if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' {
                 return Err(format!("invalid hex string: {bz}"));
             }
-            let inner = &bz[1..bz.len() - 1];
-            hex::decode(inner)
+            go_compat_hex::decode(&b[1..b.len() - 1])
                 .map(Arg::Bytes)
-                .map_err(|e| crate::indexer::go_hex_error(inner, &e))
+                .map_err(|error| error.to_string())
         }
         ArgType::Bytes => decode_bytes(bz).map(|b| {
             if b.is_empty() {
@@ -308,7 +307,7 @@ pub fn uri_arg(ty: ArgType, arg: &str) -> Result<Arg, String> {
                 ty.go_kind()
             ));
         }
-        let v = hex::decode(&arg[2..]).map_err(|e| crate::indexer::go_hex_error(&arg[2..], &e))?;
+        let v = go_compat_hex::decode(&arg.as_bytes()[2..]).map_err(|error| error.to_string())?;
         if ty == ArgType::Str {
             return Ok(Arg::Str(String::from_utf8_lossy(&v).into_owned()));
         }
@@ -573,6 +572,31 @@ mod tests {
         assert_eq!(
             uri_arg(ArgType::Str, "0x6869").ok(),
             Some(Arg::Str("hi".into()))
+        );
+    }
+
+    #[test]
+    fn go_hex_decoders_use_the_first_invalid_byte() {
+        // Go's encoding/hex quotes printable byte values with %#U.
+        for (suffix, expected) in [
+            ("Ω", "invalid byte: U+00CE 'Î'"),
+            ("'A", "invalid byte: U+0027 '''"),
+            ("z", "invalid byte: U+007A 'z'"),
+            ("a", "odd length hex string"),
+        ] {
+            let error = format!("encoding/hex: {expected}");
+            let uri = format!("0x00{suffix}");
+            assert_eq!(uri_arg(ArgType::Bytes, &uri).unwrap_err(), error);
+            let json = format!(r#""00{suffix}""#);
+            assert_eq!(cmtjson_decode(&json, ArgType::HexBytes).unwrap_err(), error);
+        }
+        assert_eq!(
+            uri_arg(ArgType::Bytes, "0x00\t").unwrap_err(),
+            "encoding/hex: invalid byte: U+0009"
+        );
+        assert_eq!(
+            uri_arg(ArgType::Bytes, "0x00fF").unwrap().bytes(),
+            &[0, 255]
         );
     }
 
