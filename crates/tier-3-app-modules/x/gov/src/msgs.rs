@@ -463,6 +463,10 @@ pub fn legacy_submit_proposal(
             "runtime error: invalid memory address or nil pointer dereference",
         ));
     };
+    // An Any without a type URL has no cached content in the Go codec.
+    if content.type_url.is_empty() {
+        return Err(errors::invalid_proposal_content().wrap("missing content"));
+    }
     let (title, description) = legacy_content_title_description(content, router)?;
     let gov = x_auth::bech32(&keeper::module_address())?;
     let exec = v1::MsgExecLegacyContent {
@@ -708,6 +712,54 @@ fn go_seconds(nanos: i128) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::metadata_title_summary as meta;
+
+    /// Both message versions consult the decoded Any before reading params.
+    #[test]
+    fn message_without_type_url_fails_before_the_params_are_read() {
+        struct NoRoute;
+        impl crate::keeper::MsgRouter for NoRoute {
+            fn has_handler(&self, _: &str) -> bool {
+                false
+            }
+            fn validate_basic(&self, _: &celestia_proto::Any) -> sdk::Result<()> {
+                Ok(())
+            }
+            fn handle(
+                &self,
+                _: &mut sdk::Context<'_>,
+                _: &celestia_proto::Any,
+            ) -> sdk::Result<celestia_proto::Any> {
+                unreachable!()
+            }
+        }
+        // No store is mounted: a read of the params would fail.
+        let mut ms = sdk::MultiStore::new();
+        let mut ctx = sdk::Context::new(&mut ms, sdk::Header::default(), sdk::ExecMode::Finalize);
+        let msg = super::v1::MsgSubmitProposal {
+            messages: vec![celestia_proto::Any::default()],
+            proposer: sdk::address::to_bech32(sdk::address::ACC_PREFIX, &[7u8; 20]),
+            title: "title".into(),
+            summary: "summary".into(),
+            ..Default::default()
+        };
+        let err = super::submit_proposal(&mut ctx, &NoRoute, &msg).expect_err("Go fails");
+        assert_eq!(err.codespace, "undefined");
+        assert_eq!(err.code, 1);
+        assert_eq!(
+            err.log,
+            "any cached value is nil, sdk.MsgProposal messages must be correctly packed any values"
+        );
+        let legacy = super::v1beta1::MsgSubmitProposal {
+            content: Some(celestia_proto::Any::default()),
+            proposer: msg.proposer,
+            ..Default::default()
+        };
+        let error = super::legacy_submit_proposal(&mut ctx, &NoRoute, &legacy)
+            .expect_err("unpacked content is absent");
+        assert_eq!(error.codespace, "gov");
+        assert_eq!(error.code, 5);
+        assert_eq!(error.log, "missing content: invalid proposal content");
+    }
 
     /// v1beta1 `MsgSubmitProposal` runs the content's own `ValidateBasic`
     /// (cosmos-sdk v0.52.12 `legacyMsgServer.SubmitProposal`), not only
