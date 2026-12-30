@@ -15,9 +15,9 @@ use x_ibc::errors::{channel as cherr, ibc as ierr, port as porterr};
 use x_ibc::router::{Acknowledgement, IbcModule};
 
 use crate::{
-    MODULE_NAME, SCOPED_KEEPER, VERSION, denom_metadata, denom_trace_hash, escrow_address,
-    full_denom_path, get_denom_trace, get_params, get_port, get_total_escrow_for_denom, ibc_denom,
-    set_denom_trace, set_params, set_total_escrow_for_denom,
+    MODULE_NAME, SCOPED_KEEPER, VERSION, denom_metadata, denom_trace_hash, full_denom_path,
+    get_denom_trace, get_params, get_port, get_total_escrow_for_denom, ibc_denom, set_denom_trace,
+    set_params, set_total_escrow_for_denom,
 };
 
 /// `transfer` codespace errors (`types/errors.go`).
@@ -90,11 +90,15 @@ pub mod errors {
     }
 }
 
+mod credit;
+
+use cosmos_sdk_ibc::transfer::credit::{Credit, Flow};
 use cosmos_sdk_ibc::transfer::{self as ics20, DestinationError, VoucherError};
 pub use cosmos_sdk_ibc::transfer::{
     DENOM_PREFIX, MAX_MEMO_BYTES as MAXIMUM_MEMO_LENGTH,
     MAX_RECEIVER_BYTES as MAXIMUM_RECEIVER_LENGTH, SendAction,
 };
+pub use credit::{credit_blocked, credit_tokens};
 
 // ---------------------------------------------------------------------------
 // Packet data
@@ -374,20 +378,6 @@ fn escrow_token(ctx: &mut Context<'_>, sender: &[u8], escrow: &[u8], token: &Coi
     add_escrow(ctx, token)
 }
 
-/// `unescrowToken`.
-/// Send from the channel escrow and reduce the module total for the same local coin.
-pub fn unescrow_token(
-    ctx: &mut Context<'_>,
-    escrow: &[u8],
-    receiver: &[u8],
-    token: &Coin,
-) -> Result<()> {
-    x_bank::send_coins(ctx, escrow, receiver, &coins(token)).map_err(|e| {
-        e.wrap("unable to unescrow tokens, this may be caused by a malicious counterparty module or a bug: please open an issue on counterparty module")
-    })?;
-    sub_escrow(ctx, token)
-}
-
 // ---------------------------------------------------------------------------
 // MsgTransfer
 // ---------------------------------------------------------------------------
@@ -635,16 +625,21 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
         (&p.destination_port, &p.destination_channel),
         &data.denom,
     );
+    let credit = Credit {
+        host: x_ibc::host::DEFAULT_HOST,
+        flow: Flow::Receipt,
+        action: local.action,
+    };
+    let destination = (p.destination_port.as_str(), p.destination_channel.as_str());
     if local.action == ics20::ReceiveAction::Unescrow {
         let token = new_coin(&local.bank_denom(), amount)?;
-        if x_bank::is_blocked(&receiver) {
+        if credit_blocked(credit, &receiver) {
             return Err(ierr::unauthorized(format!(
                 "{} is not allowed to receive funds",
                 x_auth::bech32(&receiver)?
             )));
         }
-        let escrow = escrow_address(&p.destination_port, &p.destination_channel);
-        return unescrow_token(ctx, &escrow, &receiver, &token);
+        return credit_tokens(ctx, credit, destination, &receiver, &data.receiver, &token);
     }
     let trace = DenomTrace {
         path: local.path,
@@ -659,15 +654,13 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
         ],
     ));
     let voucher = new_coin(&voucher_denom, amount)?;
-    x_bank::mint_coins(ctx, MODULE_NAME, &coins(&voucher))
-        .map_err(|e| e.wrap("failed to mint IBC tokens"))?;
-    x_bank::send_from_module_to_account(ctx, MODULE_NAME, &receiver, &coins(&voucher)).map_err(
-        |e| {
-            e.wrap(format!(
-                "failed to send coins to receiver {}",
-                x_auth::bech32(&receiver).unwrap_or_default()
-            ))
-        },
+    credit_tokens(
+        ctx,
+        credit,
+        destination,
+        &receiver,
+        &data.receiver,
+        &voucher,
     )
 }
 
@@ -692,17 +685,19 @@ pub fn refund_packet_token(ctx: &mut Context<'_>, p: &Packet, data: &PacketData)
     })?;
     let token = new_coin(&local.bank_denom(), amount)?;
     let sender = acc_address(&data.sender)?;
-    if local.action == ics20::ReceiveAction::Unescrow {
-        let escrow = escrow_address(&p.source_port, &p.source_channel);
-        return unescrow_token(ctx, &escrow, &sender, &token);
-    }
-    x_bank::mint_coins(ctx, MODULE_NAME, &coins(&token))?;
-    x_bank::send_from_module_to_account(ctx, MODULE_NAME, &sender, &coins(&token)).map_err(|e| {
-        sdk::error::go_panic(format!(
-            "unable to send coins from module to account despite previously minting coins to module account: {}",
-            e.log
-        ))
-    })
+    let credit = Credit {
+        host: x_ibc::host::DEFAULT_HOST,
+        flow: Flow::Refund,
+        action: local.action,
+    };
+    credit_tokens(
+        ctx,
+        credit,
+        (&p.source_port, &p.source_channel),
+        &sender,
+        &data.sender,
+        &token,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1006,6 +1001,109 @@ mod tests {
             .get_bytes(),
             ..Default::default()
         }
+    }
+
+    fn credit_stores() -> Result<MultiStore> {
+        let mut store = MultiStore::new();
+        for name in [crate::STORE_KEY, x_bank::STORE_KEY, x_auth::STORE_KEY] {
+            store.mount(name, Kind::Iavl)?;
+        }
+        Ok(store)
+    }
+
+    // Escrow is local to the destination on receipt and the source on refund.
+    #[test]
+    fn credit_releases_from_the_receiving_or_refunding_channel() -> Result<()> {
+        let packet = packet();
+        let user = [7; 20];
+        for refund in [false, true] {
+            let mut store = credit_stores()?;
+            let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+            set_params(
+                &mut ctx,
+                &celestia_proto::ibc::applications::transfer::v1::Params {
+                    send_enabled: true,
+                    receive_enabled: true,
+                },
+            )?;
+            let (source, wire) = if refund {
+                (&packet.source_channel, "utia")
+            } else {
+                (&packet.destination_channel, "transfer/channel-0/utia")
+            };
+            let address = crate::escrow_address("transfer", source);
+            let escrow = Coin::new("utia", 11);
+            x_bank::set_balance(&mut ctx, &address, &escrow)?;
+            add_escrow(&mut ctx, &escrow)?;
+            let data = PacketData {
+                denom: wire.into(),
+                amount: "7".into(),
+                sender: x_auth::bech32(&user)?,
+                receiver: x_auth::bech32(&user)?,
+                memo: String::new(),
+            };
+            let deliver = if refund {
+                refund_packet_token
+            } else {
+                on_recv_packet
+            };
+            deliver(&mut ctx, &packet, &data)?;
+            assert_eq!(
+                x_bank::get_balance(&mut ctx, &user, "utia")?,
+                Coin::new("utia", 7)
+            );
+            assert_eq!(
+                x_bank::get_balance(&mut ctx, &address, "utia")?,
+                Coin::new("utia", 4)
+            );
+            let err = deliver(&mut ctx, &packet, &data).unwrap_err();
+            assert!(err.log.starts_with("unable to unescrow tokens"), "{err:?}");
+            assert_eq!(get_total_escrow_for_denom(&mut ctx, "utia")?.amount, "4");
+        }
+        Ok(())
+    }
+
+    // The v8 bank rejects this payout after minting. Only a refund panics.
+    #[test]
+    fn credit_minted_voucher_preserves_v8_payout_errors() -> Result<()> {
+        let blocked = x_auth::bech32(&x_auth::module_address(x_auth::FEE_COLLECTOR))?;
+        for refund in [false, true] {
+            let mut store = credit_stores()?;
+            let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+            set_params(
+                &mut ctx,
+                &celestia_proto::ibc::applications::transfer::v1::Params {
+                    send_enabled: true,
+                    receive_enabled: true,
+                },
+            )?;
+            let data = PacketData {
+                denom: if refund {
+                    "transfer/channel-0/utia"
+                } else {
+                    "utia"
+                }
+                .into(),
+                amount: "7".into(),
+                sender: blocked.clone(),
+                receiver: blocked.clone(),
+                memo: String::new(),
+            };
+            if refund {
+                let err = refund_packet_token(&mut ctx, &packet(), &data).unwrap_err();
+                assert!(err.is_panic(), "{err:?}");
+                assert!(err.log.contains("despite previously minting coins"));
+            } else {
+                let err = on_recv_packet(&mut ctx, &packet(), &data).unwrap_err();
+                assert!(!err.is_panic());
+                assert!(
+                    err.log
+                        .starts_with(&format!("failed to send coins to receiver {blocked}:")),
+                    "{err:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// `sdk.NewCoin` panics with `Coin.Validate`'s error: the denom

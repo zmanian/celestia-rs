@@ -529,6 +529,7 @@ mod tests {
     use super::effective_genesis_sdk_version;
     use sdk::version::{CosmosSdk, SdkVersion};
 
+    // The CLI must use InitChain's fallback for omitted or unknown versions.
     #[test]
     fn genesis_sdk_uses_init_chain_release_defaults() {
         assert_eq!(

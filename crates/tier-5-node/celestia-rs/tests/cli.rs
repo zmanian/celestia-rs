@@ -248,6 +248,7 @@ fn gentx_and_collect_match_go() {
     );
 }
 
+// The same voucher in an otherwise valid genesis changes status at v12.
 #[test]
 fn genesis_validate_uses_the_bank_metadata_rule_for_the_genesis_release() {
     let validate = |version: u64, metadata: Value| {

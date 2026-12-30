@@ -829,6 +829,7 @@ mod tests {
     use super::*;
     use sdk::{ExecMode, Header, Kind, MultiStore};
 
+    // Only the v12 SDK accepts a canonical voucher as a genesis record.
     #[test]
     fn genesis_metadata_validation_uses_selected_sdk_only() {
         use sdk::version::{CosmosSdk, SdkVersion};
