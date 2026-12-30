@@ -19,8 +19,10 @@ use prost::Message;
 use sdk::{Context, Result};
 use x_capability::ScopedKeeper;
 
-mod go_upper;
+mod registration;
 pub mod relay;
+
+pub use registration::register_voucher;
 
 /// Module name.
 pub const MODULE_NAME: &str = "transfer";
@@ -51,7 +53,10 @@ pub fn denom_metadata(t: &DenomTrace) -> Metadata {
         base: ibc_denom(t),
         display: full.clone(),
         name: format!("{full} IBC token"),
-        symbol: go_upper::to_upper(&t.base_denom),
+        symbol: gostr::from_go_vec(
+            cosmos_sdk_ibc::transfer::voucher::symbol(&gostr::to_go_bytes(&t.base_denom))
+                .into_bytes(),
+        ),
         uri: String::new(),
         uri_hash: String::new(),
     }
@@ -372,6 +377,42 @@ mod tests {
                 }
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    // A second receipt must keep the metadata that the bank has already stored.
+    #[test]
+    fn voucher_registration_matches_bank_and_trace_codecs() -> Result<()> {
+        let mut ms = ms();
+        ms.mount(x_bank::STORE_KEY, Kind::Iavl)?;
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        let trace = DenomTrace {
+            path: "transfer/channel-4/transfer/channel-1".into(),
+            base_denom: "factory/alice/ßᾀ".into(),
+        };
+        let hash = denom_trace_hash(&trace);
+        let bank = denom_metadata(&trace);
+        let registered = relay::register_remote(&mut ctx, &trace)?;
+        assert_eq!(registered.0, hash);
+        assert_eq!(registered.1, bank.base);
+        assert_eq!(get_denom_trace(&mut ctx, &hash)?, Some(trace.clone()));
+        let key = cosmos_sdk_store::bank::denom_key(
+            cosmos_sdk_store::bank::DENOM_METADATA,
+            bank.base.as_bytes(),
+        );
+        assert_eq!(
+            ctx.get(x_bank::STORE_KEY, &key)?,
+            Some(bank.encode_to_vec())
+        );
+
+        let mut custom = bank;
+        custom.name = "preserve local metadata".to_owned();
+        x_bank::set_denom_metadata(&mut ctx, &custom)?;
+        relay::register_remote(&mut ctx, &trace)?;
+        assert_eq!(
+            ctx.get(x_bank::STORE_KEY, &key)?,
+            Some(custom.encode_to_vec())
         );
         Ok(())
     }
