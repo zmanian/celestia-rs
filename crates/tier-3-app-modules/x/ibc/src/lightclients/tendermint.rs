@@ -1258,6 +1258,21 @@ fn recovery_state(
     }
 }
 
+fn substitute_error(error: history::RestoreError<SdkError>) -> SdkError {
+    use history::SubstituteError;
+    let reason = match error {
+        history::RestoreError::Source(e) => return e,
+        history::RestoreError::Keeper(reason) => reason,
+    };
+    match reason {
+        SubstituteError::Different => cerr::invalid_substitute(reason.detail()),
+        SubstituteError::MissingConsensus => cerr::consensus_state_not_found(reason.detail()),
+        SubstituteError::MissingHeight | SubstituteError::MissingTime => {
+            cerr::update_client_failed(reason.detail())
+        }
+    }
+}
+
 /// `ClientState.CheckSubstituteAndUpdateState`.
 pub fn check_substitute_and_update_state(
     ctx: &mut Context<'_>,
@@ -1273,36 +1288,42 @@ pub fn check_substitute_and_update_state(
             decoded_substitute.go_type()
         )));
     };
-    let update = recovery_state(cs)
-        .recovered(recovery_state(&sub))
-        .ok_or_else(|| {
-            cerr::invalid_substitute("subject client state does not match substitute client state")
-        })?;
-    // The light client rechecks status after the keeper. Preserve that
-    // metered consensus lookup for an unfrozen subject.
-    status(ctx, subject_id, cs)?;
     let proto = |h: cosmos_sdk_ibc::Height| Height {
         revision_number: h.revision_number,
         revision_height: h.revision_height,
     };
+    let restored = recovery_state(cs)
+        .restore(
+            recovery_state(&sub),
+            ctx,
+            // The light client rechecks the subject even after the host
+            // has admitted it. The extra consensus read consumes gas.
+            |ctx| status(ctx, subject_id, cs).map(|_| ()),
+            |ctx, height| {
+                let h = proto(height);
+                let Some(consensus) = get_consensus_state(ctx, substitute_id, &h)? else {
+                    return Ok(false);
+                };
+                set_consensus_state(ctx, subject_id, &consensus, &h)?;
+                Ok(true)
+            },
+            |ctx, h| {
+                Ok(get_processed_height(ctx, substitute_id, &proto(h))?
+                    .as_ref()
+                    .map(height::parts))
+            },
+            |ctx, h| get_processed_time(ctx, substitute_id, &proto(h)),
+        )
+        .map_err(substitute_error)?;
+    let update = restored.client;
     let h = proto(update.latest_height);
-    let cons = get_consensus_state(ctx, substitute_id, &h)?.ok_or_else(|| {
-        cerr::consensus_state_not_found(
-            "unable to retrieve latest consensus state for substitute client",
-        )
-    })?;
-    set_consensus_state(ctx, subject_id, &cons, &h)?;
-    let ph = get_processed_height(ctx, substitute_id, &h)?.ok_or_else(|| {
-        cerr::update_client_failed(
-            "unable to retrieve processed height for substitute client latest height",
-        )
-    })?;
-    let pt = get_processed_time(ctx, substitute_id, &h)?.ok_or_else(|| {
-        cerr::update_client_failed(
-            "unable to retrieve processed time for substitute client latest height",
-        )
-    })?;
-    set_consensus_metadata_with_values(ctx, subject_id, &h, &ph, pt)?;
+    set_consensus_metadata_with_values(
+        ctx,
+        subject_id,
+        &h,
+        &proto(restored.processed_height),
+        restored.processed_time_ns,
+    )?;
     let mut cs = cs.clone();
     cs.frozen_height = Some(proto(update.frozen_height));
     cs.latest_height = Some(h);
@@ -1390,6 +1411,63 @@ mod delay_tests {
         ms.mount(crate::STORE_KEY, sdk::Kind::Iavl)
             .expect("mount IBC store");
         (ms, sdk::Header::default())
+    }
+
+    // The keeper writes the consensus state in the proposal cache first.
+    // It must still fail when processing height or time cannot be retrieved.
+    #[test]
+    fn recovery_requires_height_before_time_in_the_proposal_cache() {
+        let (mut ms, header) = context();
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let subject = "07-tendermint-29";
+        let substitute = "07-tendermint-30";
+        let latest = Height {
+            revision_number: 2,
+            revision_height: 1,
+        };
+        let old = ClientState {
+            chain_id: "source-1".into(),
+            frozen_height: Some(FROZEN_HEIGHT),
+            ..Default::default()
+        };
+        let next = client_state_any(&ClientState {
+            chain_id: "new-2".into(),
+            latest_height: Some(latest),
+            ..Default::default()
+        });
+        let state = normalize_consensus_state(ConsensusState::default());
+        set_consensus_state(&mut ctx, substitute, &state, &latest).unwrap();
+        let height_key = ckey(substitute, &processed_height_key(&latest));
+        for (input, field) in [("bad", "height"), ("1-123", "time")] {
+            ctx.set(
+                crate::STORE_KEY,
+                height_key.clone(),
+                input.as_bytes().to_vec(),
+            )
+            .unwrap();
+            let cache = ctx.branch();
+            let error =
+                check_substitute_and_update_state(&mut ctx, subject, &old, substitute, &next)
+                    .unwrap_err();
+            assert_eq!(error.code, 23);
+            assert!(
+                error
+                    .log
+                    .contains(&format!("unable to retrieve processed {field}"))
+            );
+            assert_eq!(
+                get_consensus_state(&mut ctx, subject, &latest)
+                    .unwrap()
+                    .as_ref(),
+                Some(&state)
+            );
+            ctx.discard(cache);
+            assert!(
+                get_consensus_state(&mut ctx, subject, &latest)
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     // A recovered client keeps its own flags and gets the substitute's
