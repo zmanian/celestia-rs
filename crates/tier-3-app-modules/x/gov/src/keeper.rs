@@ -4,7 +4,7 @@ use celestia_proto::Any;
 use celestia_proto::cosmos::gov::v1::{
     Deposit, Params, Proposal, ProposalStatus, TallyResult, Vote, WeightedVoteOption,
 };
-use cosmos_sdk_coins::governance::{self, DepositRule};
+use cosmos_sdk_coins::governance::{self, CancelError, ChargeDestination, DepositRule};
 use cosmos_sdk_store::governance as keys;
 use cosmos_sdk_types::governance::{LengthError, Limits};
 use math::LegacyDec;
@@ -432,15 +432,13 @@ pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) ->
         let depositor = sdk::address::acc_from_bech32(&d.depositor)?;
         let mut remaining = CoinTotals::default();
         for c in &Coins::from_proto(&d.amount)? {
-            let burn = c
-                .amount
-                .to_legacy_dec()
-                .checked_mul(&rate)
-                .map_err(math_err)?
-                .truncate_int();
-            let rest = c.amount.checked_sub(&burn).map_err(math_err)?;
-            remaining.add(c.denom.clone(), rest).map_err(add_panic)?;
-            charges.add(c.denom.clone(), burn).map_err(add_panic)?;
+            let split = governance::cancellation_payment(&c.amount, &rate).map_err(math_err)?;
+            remaining
+                .add(c.denom.clone(), split.refund)
+                .map_err(add_panic)?;
+            charges
+                .add(c.denom.clone(), split.charge)
+                .map_err(add_panic)?;
         }
         let remaining = Coins::from(remaining);
         if !remaining.is_empty() {
@@ -451,13 +449,15 @@ pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) ->
     let charges = Coins::from(charges);
     if !charges.is_empty() {
         let distr = x_auth::bech32(&x_auth::module_address("distribution"))?;
-        if dest.is_empty() {
-            x_bank::burn_coins(ctx, MODULE_NAME, &charges)?;
-        } else if dest == distr {
-            x_distribution::keeper::fund_community_pool(ctx, &charges, &module_address())?;
-        } else {
-            let to = sdk::address::acc_from_bech32(dest)?;
-            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, &charges)?;
+        match ChargeDestination::resolve(dest, &distr) {
+            ChargeDestination::Burn => x_bank::burn_coins(ctx, MODULE_NAME, &charges)?,
+            ChargeDestination::CommunityPool => {
+                x_distribution::keeper::fund_community_pool(ctx, &charges, &module_address())?;
+            }
+            ChargeDestination::Account(address) => {
+                let to = sdk::address::acc_from_bech32(address)?;
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, &charges)?;
+            }
         }
     }
     Ok(())
@@ -493,28 +493,23 @@ pub fn delete_proposal(ctx: &mut Context<'_>, id: u64) -> Result<()> {
 /// `CancelProposal`.
 pub fn cancel_proposal(ctx: &mut Context<'_>, id: u64, proposer: &str) -> Result<()> {
     let p = must_get_proposal(ctx, id)?;
-    if p.proposer.is_empty() {
-        return Err(errors::invalid_proposal().wrap(format!(
-            "proposal {id} doesn't have proposer {proposer}, so cannot be canceled"
-        )));
-    }
-    if p.proposer != proposer {
-        return Err(errors::invalid_proposer().wrap(format!("invalid proposer {proposer}")));
-    }
-    if p.status != ProposalStatus::DepositPeriod as i32
-        && p.status != ProposalStatus::VotingPeriod as i32
-    {
-        return Err(
-            errors::invalid_proposal().wrap("proposal should be in the deposit or voting period")
-        );
-    }
-    if let Some(end) = &p.voting_end_time
-        && sdk::time::before(end, &ctx.header.time)
-    {
-        return Err(errors::voting_period_ended().wrap(format!(
-            "voting period is already ended for this proposal {id}"
-        )));
-    }
+    let now = ctx.header.time;
+    let end = p.voting_end_time.map(|t| (t.seconds, t.nanos));
+    governance::check_cancellation(
+        &p.proposer,
+        proposer,
+        p.status,
+        end,
+        (now.seconds, now.nanos),
+    )
+    .map_err(|error| {
+        let sdk_error = match error {
+            CancelError::MissingProposer | CancelError::Inactive => errors::invalid_proposal(),
+            CancelError::WrongProposer => errors::invalid_proposer(),
+            CancelError::VotingEnded => errors::voting_period_ended(),
+        };
+        sdk_error.wrap(error.detail(id, proposer))
+    })?;
     let params = get_params(ctx)?;
     charge_deposit(
         ctx,

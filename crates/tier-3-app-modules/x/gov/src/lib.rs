@@ -721,6 +721,73 @@ mod tests {
         }
     }
 
+    // Cancellation at the deadline charges each deposit separately, including rounding.
+    #[test]
+    fn cancellation_refunds_each_depositor_at_the_voting_deadline() -> Result<()> {
+        let mut ms = ms();
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        init_genesis_json(&mut ctx, &devnet_genesis())?;
+        let recipient = [4; 20];
+        let mut params = get_params(&mut ctx)?;
+        params.proposal_cancel_dest = sdk::address::to_bech32("celestia", &recipient);
+        params.proposal_cancel_ratio = "0.5".to_owned();
+        set_params(&mut ctx, &params)?;
+        let id = 7;
+        let end = Timestamp {
+            seconds: 100,
+            nanos: 3,
+        };
+        let mut proposal = unsupported_proposal(id, end, true);
+        proposal.messages.clear();
+        set_proposal(&mut ctx, &proposal)?;
+        insert_queue(&mut ctx, ACTIVE_QUEUE_PREFIX, &end, id)?;
+        let voter = [9; 20];
+        set_vote(
+            &mut ctx,
+            &Vote {
+                proposal_id: id,
+                voter: sdk::address::to_bech32("celestia", &voter),
+                ..Vote::default()
+            },
+        )?;
+        x_bank::set_balance(&mut ctx, &keeper::module_address(), &Coin::new("utia", 24))?;
+        for (addr, n) in [([8; 20], "11"), (voter, "13")] {
+            set_deposit(
+                &mut ctx,
+                &Deposit {
+                    proposal_id: id,
+                    depositor: sdk::address::to_bech32("celestia", &addr),
+                    amount: vec![celestia_proto::cosmos::base::v1beta1::Coin {
+                        denom: "utia".to_owned(),
+                        amount: n.to_owned(),
+                    }],
+                },
+            )?;
+        }
+        ctx.header.time = Timestamp { nanos: 4, ..end };
+        let proposer = &proposal.proposer;
+        let wrong = sdk::address::to_bech32("celestia", &recipient);
+        let err = keeper::cancel_proposal(&mut ctx, id, &wrong).expect_err("another proposer");
+        assert_eq!(err.code, 18);
+        let err = keeper::cancel_proposal(&mut ctx, id, proposer).expect_err("voting ended");
+        assert_eq!(err.code, 20);
+        assert_eq!(keeper::get_deposits(&mut ctx, id)?.len(), 2);
+        ctx.header.time = end;
+        keeper::cancel_proposal(&mut ctx, id, proposer)?;
+        assert!(keeper::get_proposal(&mut ctx, id)?.is_none());
+        assert!(keeper::get_deposits(&mut ctx, id)?.is_empty());
+        assert!(!ctx.has(STORE_KEY, &keeper::vote_key(id, &voter))?);
+        assert!(!ctx.has(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, &end, id))?);
+        // Two independent half-coin remainders stay with the owners.
+        for (addr, n) in [([8; 20], 6), (voter, 7), (recipient, 11)] {
+            assert_eq!(
+                x_bank::get_balance(&mut ctx, &addr, "utia")?,
+                Coin::new("utia", n)
+            );
+        }
+        Ok(())
+    }
+
     // A failed expedited tally defers settlement. Count the ordinary
     // voting period from the original start, including its fractional second.
     #[test]
