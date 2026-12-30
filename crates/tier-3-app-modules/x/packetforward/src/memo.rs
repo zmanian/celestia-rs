@@ -40,35 +40,17 @@ pub use cosmos_sdk_ibc::forward::{MemoRules as Pfm, go_f64_to_i64};
 /// `transfertypes.MaximumMemoLength`, in Go bytes.
 pub const MAX_FORWARD_MEMO_LENGTH: usize = x_transfer::relay::MAXIMUM_MEMO_LENGTH;
 
-/// `types.ForwardMetadata`.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ForwardMetadata {
-    /// `receiver`.
-    pub receiver: String,
-    /// `port`.
-    pub port: String,
-    /// `channel`.
-    pub channel: String,
-    /// `timeout` (nanoseconds).
-    pub timeout: i64,
-    /// `retries`.
-    pub retries: Option<u8>,
-    /// `next`: the next hop's memo. Upstream, `json.Marshal(metadata.Next)`
-    /// (or the marshaling error Go returns when it forwards); in the fork,
-    /// `metadata.Next.Memo()`, never an error.
-    pub next: Option<Result<String, String>>,
-}
+/// Forwarding metadata with the next memo in the node's lossless Go string form.
+pub type ForwardMetadata = forward::ForwardMetadata<String>;
 
-impl From<forward::ForwardMetadata> for ForwardMetadata {
-    fn from(m: forward::ForwardMetadata) -> Self {
-        Self {
-            receiver: go(&m.receiver),
-            port: go(&m.port),
-            channel: go(&m.channel),
-            timeout: m.timeout,
-            retries: m.retries,
-            next: m.next.map(|result| result.map(gostr::from_go_vec)),
-        }
+fn local_metadata(m: forward::ForwardMetadata) -> ForwardMetadata {
+    ForwardMetadata {
+        receiver: go(&m.receiver),
+        port: go(&m.port),
+        channel: go(&m.channel),
+        timeout: m.timeout,
+        retries: m.retries,
+        next: m.next.map(|result| result.map(gostr::from_go_vec)),
     }
 }
 
@@ -157,7 +139,7 @@ pub fn on_recv_with(memo: &str, keeper: Middleware) -> Recv {
         Receive::NotForward => Recv::NotForward,
         Receive::NilForwardPanic => Recv::NilForwardPanic,
         Receive::Error(error) => Recv::Error(go(&error)),
-        Receive::Forward(metadata) => Recv::Forward(metadata.into()),
+        Receive::Forward(metadata) => Recv::Forward(local_metadata(metadata)),
     }
 }
 
@@ -182,7 +164,7 @@ fn forward_root(src: &[u8]) -> Option<Value> {
 /// `json.Unmarshal(memo, &PacketMetadata{})` of a forward memo.
 fn decode_metadata(root: &Value, src: &[u8], pfm: Pfm) -> Memo {
     match pfm.decode_metadata(root, src) {
-        Ok(Some(metadata)) => Memo::Forward(metadata.into()),
+        Ok(Some(metadata)) => Memo::Forward(local_metadata(metadata)),
         Ok(None) => Memo::NilForward,
         Err(error) => Memo::ParseError(go(&error)),
     }
