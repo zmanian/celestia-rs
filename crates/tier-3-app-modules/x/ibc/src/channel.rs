@@ -529,6 +529,23 @@ fn channel_event(
     with_message(sdk::event::event(ty, attrs))
 }
 
+/// Borrow the wire fields of a packet. Event callers supply the channel context.
+#[must_use]
+pub fn packet_fields(p: &Packet) -> events::Packet<'_> {
+    events::Packet {
+        sequence: p.sequence,
+        source_port: &p.source_port,
+        source_channel: &p.source_channel,
+        destination_port: &p.destination_port,
+        destination_channel: &p.destination_channel,
+        data: &p.data,
+        timeout_height: ibc_types::height::parts(&p.timeout_height.unwrap_or_default()),
+        timeout_timestamp: p.timeout_timestamp,
+        ordering: "",
+        connection: "",
+    }
+}
+
 /// Build both keeper events before the application decides whether to
 /// publish, cache or discard them. Go strings retain arbitrary data bytes.
 #[must_use]
@@ -540,16 +557,9 @@ pub fn packet_event_for(
 ) -> [Event; 2] {
     let ordering = order_name(ch.ordering);
     let packet = events::Packet {
-        sequence: p.sequence,
-        source_port: &p.source_port,
-        source_channel: &p.source_channel,
-        destination_port: &p.destination_port,
-        destination_channel: &p.destination_channel,
-        data: &p.data,
-        timeout_height: ibc_types::height::parts(&p.timeout_height.unwrap_or_default()),
-        timeout_timestamp: p.timeout_timestamp,
         ordering: &ordering,
         connection: ch.connection_hops.first().map_or("", String::as_str),
+        ..packet_fields(p)
     };
     let attrs = ibc.packet_attributes(operation, &packet);
     let attrs = attrs.into_iter().map(|(key, value)| {

@@ -178,21 +178,34 @@ pub fn forward_msg_transfer(
     sender: &str,
     timeout: i64,
 ) -> Result<MsgTransfer> {
-    let memo = match &md.next {
-        Some(Ok(s)) => s.clone(),
-        Some(Err(e)) => return Err(sdk::error::sdk::json_marshal(e.clone())),
-        None => String::new(),
-    };
+    forward_msg_transfer_with(keeper(ctx), ctx, md, token, sender, timeout)
+}
+
+/// Build the transfer for an explicit middleware and IBC host pair.
+pub fn forward_msg_transfer_with(
+    middleware: forward::Middleware,
+    ctx: &Context<'_>,
+    md: &ForwardMetadata,
+    token: &Coin,
+    sender: &str,
+    timeout: i64,
+) -> Result<MsgTransfer> {
     let now = x_ibc::lightclients::tendermint::block_time(ctx);
+    let transfer = middleware
+        .forward_transfer(md, token.to_proto(), sender, now, timeout, false)
+        .map_err(sdk::error::sdk::json_marshal)?;
     Ok(MsgTransfer {
-        source_port: md.port.clone(),
-        source_channel: md.channel.clone(),
-        token: Some(token.to_proto()),
-        sender: sender.to_owned(),
-        receiver: md.receiver.clone(),
-        timeout_height: Some(Height::default()),
-        timeout_timestamp: forward::timeout_timestamp(now, timeout),
-        memo,
+        source_port: transfer.port.to_owned(),
+        source_channel: transfer.channel.to_owned(),
+        token: Some(transfer.token),
+        sender: transfer.sender.to_owned(),
+        receiver: transfer.receiver.to_owned(),
+        timeout_height: Some(Height {
+            revision_number: transfer.timeout_height.revision_number,
+            revision_height: transfer.timeout_height.revision_height,
+        }),
+        timeout_timestamp: transfer.timeout_timestamp,
+        memo: transfer.memo.cloned().unwrap_or_default(),
     })
 }
 
@@ -202,30 +215,23 @@ thread_local! {
     static SENT: std::cell::RefCell<Vec<MsgTransfer>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Save the original packet before its receiver and memo are changed.
+/// Borrow the original packet before its receiver and memo are changed.
 /// Retries keep this record and decrement the remaining retry count.
 #[must_use]
-pub fn original_packet(
-    src: &Packet,
-    sender: &str,
+pub fn original_packet<'a>(
+    src: &'a Packet,
+    sender: &'a str,
     timeout_ns: u64,
     retries: u8,
     nonrefundable: bool,
-) -> InFlightPacket {
-    InFlightPacket {
-        original_sender_address: sender.to_owned(),
-        refund_channel_id: src.destination_channel.clone(),
-        refund_port_id: src.destination_port.clone(),
-        packet_src_channel_id: src.source_channel.clone(),
-        packet_src_port_id: src.source_port.clone(),
-        packet_timeout_timestamp: src.timeout_timestamp,
-        packet_timeout_height: x_ibc::height::to_string(&src.timeout_height.unwrap_or_default()),
-        packet_data: src.data.clone(),
-        refund_sequence: src.sequence,
-        retries_remaining: i32::from(retries),
-        timeout: timeout_ns,
+) -> forward::InFlight<'a> {
+    forward::InFlight::from_packet(
+        x_ibc::channel::packet_fields(src),
+        sender,
+        timeout_ns,
+        retries,
         nonrefundable,
-    }
+    )
 }
 
 /// `ForwardTransferPacket`.
@@ -235,22 +241,26 @@ fn forward_transfer_packet(
     md: &ForwardMetadata,
     token: &Coin,
     timeout: i64,
-    in_flight: impl FnOnce() -> InFlightPacket,
+    in_flight: impl FnOnce() -> Vec<u8>,
 ) -> Result<()> {
     let msg = forward_msg_transfer(ctx, md, token, receiver, timeout)?;
     #[cfg(test)]
     SENT.with(|s| s.borrow_mut().push(msg.clone()));
-    let res = relay::transfer(ctx, &msg).map_err(|e| {
-        if is_panic(&e) {
-            e
-        } else {
-            sdk::error::sdk::insufficient_funds(e.log)
-        }
-    })?;
-    // Persist the original or updated retry record only after Transfer succeeds.
-    let ifp = in_flight();
-    let key = refund_packet_key(&md.channel, &md.port, res.sequence);
-    ctx.set(STORE_KEY, key, ifp.encode_to_vec())
+    md.send_then_record(
+        ctx,
+        |ctx| {
+            relay::transfer(ctx, &msg)
+                .map(|sent| sent.sequence)
+                .map_err(|e| {
+                    if is_panic(&e) {
+                        e
+                    } else {
+                        sdk::error::sdk::insufficient_funds(e.log)
+                    }
+                })
+        },
+        |ctx, key| ctx.set(STORE_KEY, key, in_flight()),
+    )
 }
 
 fn decode_in_flight(bz: &[u8]) -> Result<InFlightPacket> {
@@ -349,7 +359,7 @@ fn write_ack_for_forwarded_packet(
     ctx: &mut Context<'_>,
     p: &Packet,
     data: &PacketData,
-    ifp: &InFlightPacket,
+    ifp: InFlightPacket,
     ack: &AckResponse,
     nil_result: bool,
 ) -> Result<()> {
@@ -359,7 +369,7 @@ fn write_ack_for_forwarded_packet(
     let mut ack = ack.clone();
     if !ack.success() {
         if ifp.nonrefundable {
-            move_funds_to_user_recoverable_account(ctx, p, data, ifp)?;
+            move_funds_to_user_recoverable_account(ctx, p, data, &ifp)?;
             let err = match &ack {
                 AckResponse::Error(e) => e.clone(),
                 _ => String::new(),
@@ -447,6 +457,22 @@ fn write_ack_for_forwarded_packet(
     write_refund_ack(ctx, &cap, ifp, &ack, nil_result)
 }
 
+/// Restore the incoming packet after the host parses its timeout height.
+/// Moving the saved fields keeps the packet data in its original allocation.
+#[must_use]
+pub fn refund_packet(ifp: InFlightPacket, timeout_height: Height) -> Packet {
+    Packet {
+        sequence: ifp.refund_sequence,
+        source_port: ifp.packet_src_port_id,
+        source_channel: ifp.packet_src_channel_id,
+        destination_port: ifp.refund_port_id,
+        destination_channel: ifp.refund_channel_id,
+        data: ifp.packet_data,
+        timeout_height: Some(timeout_height),
+        timeout_timestamp: ifp.packet_timeout_timestamp,
+    }
+}
+
 /// `ics4Wrapper.WriteAcknowledgement` on the reconstructed inbound packet:
 /// it writes `ack.Acknowledgement()`, so a nil `result` (`nil_result`)
 /// stays `{"result":null}`.
@@ -457,22 +483,13 @@ fn write_ack_for_forwarded_packet(
 fn write_refund_ack(
     ctx: &mut Context<'_>,
     cap: &Capability,
-    ifp: &InFlightPacket,
+    ifp: InFlightPacket,
     ack: &AckResponse,
     nil_result: bool,
 ) -> Result<()> {
     let timeout_height = x_ibc::height::parse(&ifp.packet_timeout_height)
         .map_err(|e| sdk::error::go_panic(format!("MustParseHeight: {}", e.log)))?;
-    let packet = Packet {
-        sequence: ifp.refund_sequence,
-        source_port: ifp.packet_src_port_id.clone(),
-        source_channel: ifp.packet_src_channel_id.clone(),
-        destination_port: ifp.refund_port_id.clone(),
-        destination_channel: ifp.refund_channel_id.clone(),
-        data: ifp.packet_data.clone(),
-        timeout_height: Some(timeout_height),
-        timeout_timestamp: ifp.packet_timeout_timestamp,
-    };
+    let packet = refund_packet(ifp, timeout_height);
     let bz = x_ibc::channel::marshal_acknowledgement_go(ack, nil_result);
     x_ibc::channel::write_acknowledgement(ctx, cap, &packet, &bz)
 }
@@ -541,7 +558,9 @@ fn retry_timeout(
         reason = "mirrors Go's time.Duration(inFlightPacket.Timeout)"
     )]
     let timeout = ifp.timeout as i64;
-    forward_transfer_packet(ctx, &data.sender, &md, &token, timeout, || ifp)
+    forward_transfer_packet(ctx, &data.sender, &md, &token, timeout, || {
+        ifp.encode_to_vec()
+    })
 }
 
 impl<A: IbcModule> PacketForwardMiddleware<A> {
@@ -717,6 +736,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         if let Err(e) =
             forward_transfer_packet(ctx, &override_receiver, &md, &token, timeout, || {
                 original_packet(p, &data.sender, timeout.cast_unsigned(), retries, false)
+                    .encode_to_vec()
             })
         {
             if is_panic(&e) {
@@ -748,7 +768,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         if let Some(ifp) =
             get_and_clear_in_flight_packet(ctx, &p.source_channel, &p.source_port, p.sequence)?
         {
-            return write_ack_for_forwarded_packet(ctx, p, &data, &ifp, &ack, nil_result);
+            return write_ack_for_forwarded_packet(ctx, p, &data, ifp, &ack, nil_result);
         }
         self.app
             .on_acknowledgement_packet(ctx, p, acknowledgement, relayer)
@@ -773,7 +793,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
                 &e,
             );
             let ack = AckResponse::Error(pfm_error_text(ctx, &e));
-            return write_ack_for_forwarded_packet(ctx, p, &data, &ifp, &ack, false);
+            return write_ack_for_forwarded_packet(ctx, p, &data, ifp, &ack, false);
         }
         self.app.on_timeout_packet(ctx, p, relayer)?;
         retry_timeout(ctx, &p.source_channel, &p.source_port, &data, ifp)
@@ -788,6 +808,33 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A forwarded packet can outlive the active middleware release.
+    #[test]
+    fn stored_packet_restores_the_original_channel_and_opaque_payload() {
+        let packet = Packet {
+            sequence: 123,
+            source_port: "source".into(),
+            source_channel: "channel-3".into(),
+            destination_port: "transfer".into(),
+            destination_channel: "channel-7".into(),
+            data: vec![0, 1, 255],
+            timeout_height: Some(Height {
+                revision_number: 2,
+                revision_height: 42,
+            }),
+            timeout_timestamp: 12_345,
+        };
+        let encoded = original_packet(&packet, "sender", 33, 2, true).encode_to_vec();
+        let stored = InFlightPacket::decode(encoded.as_slice()).unwrap();
+        assert_eq!(stored.original_sender_address, "sender");
+        assert_eq!(stored.retries_remaining, 2);
+        assert_eq!(stored.timeout, 33);
+        assert!(stored.nonrefundable);
+        assert_eq!(stored.encode_to_vec(), encoded);
+        let height = x_ibc::height::parse(&stored.packet_timeout_height).unwrap();
+        assert_eq!(refund_packet(stored, height), packet);
+    }
 
     #[test]
     fn invalid_metadata_acknowledgements_match_pinned_go_bytes() {
