@@ -128,19 +128,19 @@ needless_pass_by_value = "allow"
 unnecessary_wraps = "allow"
 
 [workspace.dependencies]
-cosmos-sdk-capability = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-snapshots = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-signing = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-gas = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-proofs = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-json = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-ibc = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-types = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-math = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-slashing = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-coins = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-store = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
-cosmos-sdk-version = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "003bb3d1410266ffe6b6b2b8417dd2d7bf0b6c3f" }
+cosmos-sdk-capability = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-snapshots = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-signing = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-gas = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-proofs = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-json = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-ibc = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-types = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-math = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-slashing = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-coins = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-store = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
+cosmos-sdk-version = { git = "https://github.com/iqlusioninc/cosmos-sdk-rs", rev = "8d4742d1c7c7ef84e41a9f1307355a2b9bdd3ab1" }
 anyhow = "1"
 # No `color` feature: it only styles help and error text, and costs six
 # crates (anstream and its helpers) in the node binary.

@@ -17,54 +17,42 @@ fn invalid_address(what: &str, e: &sdk::SdkError) -> sdk::SdkError {
     sdkerr::invalid_address(format!("invalid {what} address: {}", e.log))
 }
 
-/// `json.Unmarshal(metadata, &govtypes.ProposalMetadata{})` on the
-/// metadata's bytes: `Some((title, summary))` (Go forms) when it succeeds.
-///
-/// Go validates the whole input first (at most 10 000 nested levels, any
-/// length: `SubmitProposal` parses before the metadata length check), then
-/// decodes the members in order: a key matches a field exactly or by
-/// `EqualFold`, a later key overwrites an earlier one, `null` leaves a
-/// string as it was, and a type error fails the call even when a later key
-/// fixes the field. Unknown keys are skipped whatever they hold.
+/// Decode the v0.52.12 metadata used by the JSON conformance oracle.
 #[must_use]
 pub fn metadata_title_summary(metadata: &[u8]) -> Option<(String, String)> {
-    use gojson::Kind;
-    /// `ProposalMetadata`'s JSON names; `authors` is the `[]string`.
-    const FIELDS: [&str; 6] = [
-        "title",
-        "authors",
-        "summary",
-        "details",
-        "proposal_forum_url",
-        "vote_option_context",
-    ];
-    let v = gojson::parse(metadata).ok()?;
-    let members = match &v.kind {
-        Kind::Null => return Some(Default::default()),
-        Kind::Object(m) => m,
-        _ => return None,
-    };
-    let (mut title, mut summary, mut ok) = (String::new(), String::new(), true);
-    for (k, val) in members {
-        let Some(f) = gojson::ascii_field_index(k, FIELDS) else {
-            continue;
-        };
-        match (FIELDS[f], &val.kind) {
-            (_, Kind::Null) => {}
-            ("authors", Kind::Array(items)) => {
-                ok &= items
-                    .iter()
-                    .all(|x| matches!(x.kind, Kind::String(_) | Kind::Null));
-            }
-            ("title", Kind::String(s)) => title = gostr::from_go_bytes(s.as_bytes()).into_owned(),
-            ("summary", Kind::String(s)) => {
-                summary = gostr::from_go_bytes(s.as_bytes()).into_owned();
-            }
-            (name, Kind::String(_)) if name != "authors" => {}
-            _ => ok = false,
+    let sdk = sdk::version::CosmosSdk::V0_52_12.into();
+    let (title, summary) = cosmos_sdk_json::governance::metadata_title_summary(sdk, metadata)?;
+    Some((
+        gostr::from_go_vec(title.into_bytes()),
+        gostr::from_go_vec(summary.into_bytes()),
+    ))
+}
+
+fn check_metadata(ctx: &Context<'_>, msg: &v1::MsgSubmitProposal) -> Result<()> {
+    use cosmos_sdk_json::governance::{MetadataError, check_metadata as validate};
+
+    validate(
+        ctx.sdk_version(),
+        !msg.messages.is_empty(),
+        &gostr::to_go_bytes(&msg.metadata),
+        &gostr::to_go_bytes(&msg.title),
+        &gostr::to_go_bytes(&msg.summary),
+    )
+    .map_err(|error| match error {
+        MetadataError::NoMessages => {
+            errors::no_proposal_msgs().wrap("either metadata or Msgs length must be non-nil")
         }
-    }
-    ok.then_some((title, summary))
+        MetadataError::Title(title) => errors::invalid_proposal_content().wrap(format!(
+            "metadata title '{}' must equal proposal title '{}'",
+            gostr::from_go_vec(title.into_bytes()),
+            msg.title
+        )),
+        MetadataError::Summary(summary) => errors::invalid_proposal_content().wrap(format!(
+            "metadata summary '{}' must equal proposal summary '{}'",
+            gostr::from_go_vec(summary.into_bytes()),
+            msg.summary
+        )),
+    })
 }
 
 /// `MsgSubmitProposal`.
@@ -81,27 +69,7 @@ pub fn submit_proposal(
     }
     let proposer = sdk::address::acc_codec_to_bytes(&msg.proposer)
         .map_err(|e| invalid_address("proposer", &e))?;
-    if msg.messages.is_empty() && msg.metadata.is_empty() {
-        return Err(
-            errors::no_proposal_msgs().wrap("either metadata or Msgs length must be non-nil")
-        );
-    }
-    if !msg.metadata.is_empty()
-        && let Some((title, summary)) = metadata_title_summary(&gostr::to_go_bytes(&msg.metadata))
-    {
-        if title != msg.title {
-            return Err(errors::invalid_proposal_content().wrap(format!(
-                "metadata title '{title}' must equal proposal title '{}'",
-                msg.title
-            )));
-        }
-        if summary != msg.summary {
-            return Err(errors::invalid_proposal_content().wrap(format!(
-                "metadata summary '{summary}' must equal proposal summary '{}'",
-                msg.summary
-            )));
-        }
-    }
+    check_metadata(ctx, msg)?;
     // `GetMsgs`: Go holds no value for an `Any` with an empty type URL.
     if msg.messages.iter().any(|m| m.type_url.is_empty()) {
         return Err(undefined(
