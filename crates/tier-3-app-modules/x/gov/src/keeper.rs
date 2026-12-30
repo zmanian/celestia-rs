@@ -4,6 +4,7 @@ use celestia_proto::Any;
 use celestia_proto::cosmos::gov::v1::{
     Deposit, Params, Proposal, ProposalStatus, TallyResult, Vote, WeightedVoteOption,
 };
+use cosmos_sdk_coins::governance::{self, DepositRule};
 use math::LegacyDec;
 use prost::Message;
 use sdk::address::undefined;
@@ -11,6 +12,7 @@ use sdk::coins::{Coin, CoinTotals, Coins, add_panic, math_err};
 use sdk::error::sdk as sdkerr;
 use sdk::event::event;
 use sdk::time::add_duration;
+use sdk::version::SdkVersion;
 use sdk::{Context, Result};
 
 use crate::errors;
@@ -205,20 +207,22 @@ pub fn min_deposit(p: &Proposal, params: &Params) -> Result<Coins> {
     })
 }
 
+fn parts(coins: &Coins) -> impl Iterator<Item = (&str, &math::Int)> {
+    coins.iter().map(|c| (c.denom.as_str(), &c.amount))
+}
+
 /// `validateDepositDenom`.
-pub fn validate_deposit_denom(params: &Params, amount: &Coins) -> Result<()> {
-    let denoms: Vec<&str> = params
-        .min_deposit
-        .iter()
-        .map(|c| c.denom.as_str())
-        .collect();
-    for c in amount {
-        if !denoms.contains(&c.denom.as_str()) {
-            return Err(errors::invalid_deposit_denom().wrap(format!(
-                "deposited {amount}, but gov accepts only the following denom(s): [{}]",
-                denoms.join(" ")
-            )));
-        }
+pub fn validate_deposit_denom(sdk: SdkVersion, params: &Params, amount: &Coins) -> Result<()> {
+    let allowed = params.min_deposit.iter().map(|c| c.denom.as_str());
+    if !governance::deposit_denoms_allowed(
+        sdk,
+        allowed.clone(),
+        amount.iter().map(|c| c.denom.as_str()),
+    ) {
+        return Err(errors::invalid_deposit_denom().wrap(format!(
+            "deposited {amount}, but gov accepts only the following denom(s): [{}]",
+            allowed.collect::<Vec<_>>().join(" ")
+        )));
     }
     Ok(())
 }
@@ -226,13 +230,16 @@ pub fn validate_deposit_denom(params: &Params, amount: &Coins) -> Result<()> {
 /// Go `Coins.IsAllGTE`.
 #[must_use]
 pub fn is_all_gte(a: &Coins, b: &Coins) -> bool {
-    if b.is_empty() {
-        return true;
-    }
-    if a.is_empty() {
-        return false;
-    }
-    b.iter().all(|c| c.amount <= a.amount_of(&c.denom))
+    governance::is_all_gte(parts(a), parts(b))
+}
+
+fn thresholds(required: Vec<(&str, math::Int)>) -> Coins {
+    Coins(
+        required
+            .into_iter()
+            .map(|(d, n)| Coin::with_amount(d, n))
+            .collect(),
+    )
 }
 
 /// Parses a `LegacyDec` param string (`LegacyNewDecFromStr`).
@@ -241,7 +248,12 @@ pub fn parse_dec(s: &str) -> Result<LegacyDec> {
 }
 
 /// `validateInitialDeposit`.
-pub fn validate_initial_deposit(params: &Params, initial: &Coins, expedited: bool) -> Result<()> {
+pub fn validate_initial_deposit(
+    sdk: SdkVersion,
+    params: &Params,
+    initial: &Coins,
+    expedited: bool,
+) -> Result<()> {
     if !initial.is_valid() || initial.iter().any(|c| c.amount.is_negative()) {
         return Err(sdkerr::invalid_coins(initial.to_string()));
     }
@@ -254,18 +266,16 @@ pub fn validate_initial_deposit(params: &Params, initial: &Coins, expedited: boo
     } else {
         &params.min_deposit
     })?;
-    let mut min = Vec::new();
-    for c in &base {
-        let amt = c
-            .amount
-            .to_legacy_dec()
-            .checked_mul(&ratio)
-            .and_then(|d| d.round_int())
-            .map_err(math_err)?;
-        min.push(Coin::with_amount(c.denom.clone(), amt));
-    }
-    let min = Coins(min);
-    if !is_all_gte(initial, &min) {
+    if let Some(required) = governance::deposit_shortfall(
+        sdk,
+        DepositRule::Initial,
+        parts(initial),
+        parts(&base),
+        &ratio,
+    )
+    .map_err(math_err)?
+    {
+        let min = thresholds(required);
         return Err(errors::min_deposit_too_small().wrap(format!("was ({initial}), need ({min})")));
     }
     Ok(())
@@ -322,32 +332,16 @@ pub fn add_deposit(
     let params = get_params(ctx)?;
     let min = min_deposit(&proposal, &params)?;
     let ratio = parse_dec(&params.min_deposit_ratio)?;
-    validate_deposit_denom(&params, amount)?;
-    if !ratio.is_zero() {
-        let mut met = false;
-        let mut thresholds = Vec::new();
-        for m in &min {
-            let t = m
-                .amount
-                .to_legacy_dec()
-                .checked_mul(&ratio)
-                .map_err(math_err)?
-                .truncate_int();
-            thresholds.push(Coin::with_amount(m.denom.clone(), t.clone()).to_string());
-            let Some(dep) = amount.iter().find(|c| c.denom == m.denom) else {
-                continue;
-            };
-            if dep.amount >= t {
-                met = true;
-                break;
-            }
-        }
-        if !met {
-            return Err(errors::min_deposit_too_small().wrap(format!(
-                "received {amount} but need at least one of the following: {}",
-                thresholds.join(",")
-            )));
-        }
+    let sdk = ctx.sdk_version();
+    validate_deposit_denom(sdk, &params, amount)?;
+    if let Some(required) =
+        governance::deposit_shortfall(sdk, DepositRule::Each, parts(amount), parts(&min), &ratio)
+            .map_err(math_err)?
+    {
+        return Err(errors::min_deposit_too_small().wrap(format!(
+            "received {amount} but need at least one of the following: {}",
+            thresholds(required)
+        )));
     }
     x_bank::send_from_account_to_module(ctx, depositor, MODULE_NAME, amount)?;
     let total = Coins::sanitized(Coins::from_proto(&proposal.total_deposit)?.0)?.add(amount)?;

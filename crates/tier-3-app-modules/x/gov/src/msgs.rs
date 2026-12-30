@@ -120,8 +120,8 @@ pub fn submit_proposal(
         )));
     }
     let initial = Coins::from_proto(&msg.initial_deposit)?;
-    keeper::validate_initial_deposit(&params, &initial, msg.expedited)?;
-    keeper::validate_deposit_denom(&params, &initial)?;
+    keeper::validate_initial_deposit(ctx.sdk_version(), &params, &initial, msg.expedited)?;
+    keeper::validate_deposit_denom(ctx.sdk_version(), &params, &initial)?;
     let proposal = keeper::submit_proposal(
         ctx,
         router,
