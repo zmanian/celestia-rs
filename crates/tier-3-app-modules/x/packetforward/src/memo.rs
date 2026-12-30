@@ -2,7 +2,7 @@
 //! receive middleware. Celestia switches to v8.2.1-celestia from app
 //! version 12. The application still owns the ante limits and packet store.
 
-use cosmos_sdk_ibc::forward::{self, Middleware, Receive};
+use cosmos_sdk_ibc::forward::{self, Middleware, Receive, ReceiveRules};
 use gojson::Value;
 
 /// The Go form of a decoded (valid UTF-8) JSON string.
@@ -141,7 +141,25 @@ pub fn on_recv(memo: &str, pfm: Pfm) -> Recv {
 /// middleware and IBC host directly.
 #[must_use]
 pub fn on_recv_with(memo: &str, keeper: Middleware) -> Recv {
-    match keeper.on_recv(&gostr::to_go_bytes(memo)) {
+    receive(memo, keeper.receive_rules())
+}
+
+/// The v3.13.0 legacy driver runs PFM only at app versions 2 and 3.
+/// Both link ibc-go v6.3.0. Use the declared modules here because the
+/// modern driver falls back to v9 rules at these heights.
+#[must_use]
+pub fn on_recv_v6(memo: &str) -> Recv {
+    const RULES: ReceiveRules = ReceiveRules::for_modules(
+        sdk::version::Release::for_app_version(2)
+            .expect("legacy forwarding release")
+            .modules(),
+    )
+    .expect("v6 packet-forward receiver");
+    receive(memo, RULES)
+}
+
+fn receive(memo: &str, rules: ReceiveRules) -> Recv {
+    match rules.on_recv(&gostr::to_go_bytes(memo)) {
         Receive::NotForward => Recv::NotForward,
         Receive::NilForwardPanic => Recv::NilForwardPanic,
         Receive::Error(error) => Recv::Error(go(&error)),

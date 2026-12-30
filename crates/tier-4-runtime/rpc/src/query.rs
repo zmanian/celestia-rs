@@ -149,20 +149,7 @@ fn is_tag_rune(c: char) -> bool {
 }
 
 fn is_first_tag_rune(c: char) -> bool {
-    if c.is_ascii() {
-        return c == '_' || c.is_ascii_alphanumeric();
-    }
-    // Go accepts Unicode Letter and Decimal_Number. An odd count of range
-    // boundaries at or below the code point places it inside a member range.
-    let boundaries = crate::query_tag_ranges::BOUNDARIES;
-    boundaries.partition_point(|&boundary| boundary <= u32::from(c)) % 2 == 1
-}
-
-fn is_go_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{85}' | '\u{a0}'
-    ) || (!c.is_ascii() && c.is_whitespace())
+    c == '_' || gostr::is_letter(c) || gostr::is_digit(c)
 }
 
 impl<'a> Scanner<'a> {
@@ -208,7 +195,7 @@ impl<'a> Scanner<'a> {
             let Some(ch) = self.rune() else {
                 return Ok(false);
             };
-            if is_go_space(ch) {
+            if gostr::is_space(ch) {
                 self.pos = self.end;
                 continue;
             }
