@@ -637,6 +637,53 @@ mod tests {
         }
     }
 
+    // A failed expedited tally defers settlement. Count the ordinary
+    // voting period from the original start, including its fractional second.
+    #[test]
+    fn expedited_failure_keeps_the_deposit_and_uses_the_original_start() -> Result<()> {
+        let mut ms = ms();
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        let mut g = devnet_genesis();
+        g["proposals"] = serde_json::json!([{
+            "id": "1", "messages": [], "status": "PROPOSAL_STATUS_VOTING_PERIOD",
+            "voting_start_time": "1970-01-01T00:00:10.123456789Z",
+            "voting_end_time": "1970-01-02T00:00:10.123456789Z",
+            "expedited": true, "total_deposit": [{"denom": "utia", "amount": "17"}]
+        }]);
+        init_genesis_json(&mut ctx, &g)?;
+        let addr = [9u8; 20];
+        set_deposit(
+            &mut ctx,
+            &Deposit {
+                proposal_id: 1,
+                depositor: sdk::address::to_bech32("celestia", &addr),
+                amount: vec![celestia_proto::cosmos::base::v1beta1::Coin {
+                    denom: "utia".to_owned(),
+                    amount: "17".to_owned(),
+                }],
+            },
+        )?;
+        let old = Timestamp {
+            seconds: 86_410,
+            nanos: 123_456_789,
+        };
+        let extended = Timestamp {
+            seconds: 604_810,
+            nanos: 123_456_789,
+        };
+        ctx.header.time = old;
+        end_block(&mut ctx, &NoRouter)?;
+        let proposal = keeper::must_get_proposal(&mut ctx, 1)?;
+        assert_eq!(proposal.status, ProposalStatus::VotingPeriod as i32);
+        assert!(!proposal.expedited);
+        assert_eq!(proposal.voting_end_time, Some(extended));
+        assert_eq!(proposal.final_tally_result, Some(keeper::empty_tally()));
+        assert!(ctx.has(STORE_KEY, &keeper::deposit_key(1, &addr))?);
+        assert!(!ctx.has(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, &old, 1))?);
+        assert!(ctx.has(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, &extended, 1))?);
+        Ok(())
+    }
+
     #[test]
     fn queues_and_end_block() -> Result<()> {
         let mut ms = ms();

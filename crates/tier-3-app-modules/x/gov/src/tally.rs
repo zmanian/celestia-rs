@@ -2,7 +2,8 @@
 
 use celestia_proto::cosmos::gov::v1::{Proposal, TallyResult, WeightedVoteOption};
 use cosmos_sdk_coins::governance::{
-    CountError, Tally as VoteTally, TallyParams, ValidatorPower, VoteCounter, defer_vote_removal,
+    CountError, Decision, Tally as VoteTally, TallyParams, ValidatorPower, VoteCounter,
+    defer_vote_removal,
 };
 use math::LegacyDec;
 use sdk::version::{CosmosSdk, SdkVersion};
@@ -18,10 +19,8 @@ fn math_err(e: math::MathError) -> sdk::SdkError {
 /// Outcome of a tally.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tally {
-    /// The proposal passes.
-    pub passes: bool,
-    /// Deposits are burned.
-    pub burn_deposits: bool,
+    /// Shared approval and deposit decision, before expedited conversion.
+    pub decision: Decision,
     /// Final tally.
     pub result: TallyResult,
 }
@@ -66,8 +65,7 @@ impl Counted {
             math_err,
         )?;
         Ok(Tally {
-            passes: decision.passes,
-            burn_deposits: decision.burn_deposits,
+            decision,
             result: self.result(),
         })
     }

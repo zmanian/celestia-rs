@@ -1,6 +1,7 @@
 //! Gov `EndBlocker` (`x/gov/abci.go`).
 
 use celestia_proto::cosmos::gov::v1::{Proposal, ProposalStatus};
+use cosmos_sdk_coins::governance::{DepositDisposition, VotingOutcome};
 use sdk::event::event;
 use sdk::time::add_duration;
 use sdk::{Context, Result};
@@ -8,6 +9,14 @@ use sdk::{Context, Result};
 use crate::keeper::{self, MsgRouter};
 use crate::tally::tally;
 use crate::{ACTIVE_QUEUE_PREFIX, INACTIVE_QUEUE_PREFIX, get_params, queue_key, set_proposal};
+
+fn settle_deposits(ctx: &mut Context<'_>, id: u64, deposits: DepositDisposition) -> Result<()> {
+    match deposits {
+        DepositDisposition::Refund => keeper::refund_and_delete_deposits(ctx, id),
+        DepositDisposition::Burn => keeper::delete_and_burn_deposits(ctx, id),
+        DepositDisposition::Retain => Ok(()),
+    }
+}
 
 /// Loads and interface-unpacks a queued proposal. Encoding failures retain
 /// the decoded proposal so the caller can fail it like Go.
@@ -99,11 +108,9 @@ pub fn end_block(ctx: &mut Context<'_>, router: &dyn MsgRouter) -> Result<()> {
         };
         keeper::delete_proposal(ctx, proposal.id)?;
         let params = get_params(ctx)?;
-        if params.burn_proposal_deposit_prevote {
-            keeper::delete_and_burn_deposits(ctx, proposal.id)?;
-        } else {
-            keeper::refund_and_delete_deposits(ctx, proposal.id)?;
-        }
+        let deposits =
+            DepositDisposition::inactive(ctx.sdk_version(), params.burn_proposal_deposit_prevote);
+        settle_deposits(ctx, proposal.id, deposits)?;
         ctx.events.emit(event(
             "inactive_proposal",
             [
@@ -124,13 +131,8 @@ pub fn end_block(ctx: &mut Context<'_>, router: &dyn MsgRouter) -> Result<()> {
             }
         };
         let t = tally(ctx, &proposal)?;
-        if !proposal.expedited || t.passes {
-            if t.burn_deposits {
-                keeper::delete_and_burn_deposits(ctx, proposal.id)?;
-            } else {
-                keeper::refund_and_delete_deposits(ctx, proposal.id)?;
-            }
-        }
+        let settlement = t.decision.settle(ctx.sdk_version(), proposal.expedited);
+        settle_deposits(ctx, proposal.id, settlement.deposits)?;
         let end = proposal.voting_end_time.unwrap_or_default();
         ctx.delete(
             crate::STORE_KEY,
@@ -138,7 +140,7 @@ pub fn end_block(ctx: &mut Context<'_>, router: &dyn MsgRouter) -> Result<()> {
         )?;
 
         let (tag, log);
-        if t.passes {
+        if settlement.outcome == VotingOutcome::Execute {
             let cp = ctx.branch();
             let mut failure = None;
             for (idx, msg) in proposal.messages.iter().enumerate() {
@@ -183,7 +185,7 @@ pub fn end_block(ctx: &mut Context<'_>, router: &dyn MsgRouter) -> Result<()> {
                     );
                 }
             }
-        } else if proposal.expedited {
+        } else if settlement.outcome == VotingOutcome::Extend {
             proposal.expedited = false;
             let params = get_params(ctx)?;
             let start = proposal.voting_start_time.unwrap_or_default();

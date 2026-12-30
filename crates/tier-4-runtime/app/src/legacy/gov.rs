@@ -1076,12 +1076,6 @@ fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
     Ok(())
 }
 
-/// `Keeper.Tally` (v0.46): passes, burn deposits, the tally result.
-fn tally(ctx: &mut Context<'_>, p: &v1::Proposal) -> Result<(bool, bool, v1::TallyResult)> {
-    let tally = x_gov::tally::tally_legacy(ctx, p.id, tally_params)?;
-    Ok((tally.passes, tally.burn_deposits, tally.result))
-}
-
 /// cosmos-sdk v0.46 gov `EndBlocker`.
 pub fn end_block(ctx: &mut Context<'_>) -> Result<()> {
     let now: Timestamp = ctx.header.time;
@@ -1112,13 +1106,13 @@ pub fn end_block(ctx: &mut Context<'_>) -> Result<()> {
     }
     for (_, id) in x_gov::expired_queue_entries(ctx, x_gov::ACTIVE_QUEUE_PREFIX, &now)? {
         let mut p = must_get_proposal(ctx, id)?;
-        let (passes, burn, result) = tally(ctx, &p)?;
-        if burn {
+        let tally = x_gov::tally::tally_legacy(ctx, p.id, tally_params)?;
+        if tally.decision.burn_deposits {
             delete_and_burn_deposits(ctx, id)?;
         } else {
             refund_and_delete_deposits(ctx, id)?;
         }
-        let tag = if passes {
+        let tag = if tally.decision.passes {
             let cp = ctx.branch();
             let outer = std::mem::take(&mut ctx.events);
             let mut events = Vec::new();
@@ -1163,7 +1157,7 @@ pub fn end_block(ctx: &mut Context<'_>) -> Result<()> {
             p.status = v1::ProposalStatus::Rejected as i32;
             "proposal_rejected"
         };
-        p.final_tally_result = Some(result);
+        p.final_tally_result = Some(tally.result);
         set_proposal(ctx, &p)?;
         let vend = p.voting_end_time.unwrap_or_default();
         ctx.delete(
