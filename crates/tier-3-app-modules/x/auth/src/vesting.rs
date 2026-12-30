@@ -24,16 +24,7 @@ fn coins(c: &[PbCoin]) -> Result<Coins> {
 
 /// `Coins.SafeSub`: `(a - b, any negative)`; zeros removed, sorted.
 pub fn safe_sub(a: &Coins, b: &Coins) -> Result<(Coins, bool)> {
-    let neg: Vec<Coin> = b
-        .iter()
-        .filter(|c| !c.is_zero())
-        .map(|c| Coin::with_amount(c.denom.clone(), c.amount.neg()))
-        .collect();
-    let mut neg = neg;
-    neg.sort_by(|x, y| x.denom.cmp(&y.denom));
-    let d = a.add(&Coins(neg))?;
-    let n = d.iter().any(|c| c.amount.is_negative());
-    Ok((d, n))
+    a.safe_sub(b)
 }
 
 fn amounts(values: &[PbCoin]) -> Result<Amounts> {
@@ -434,6 +425,31 @@ mod tests {
         let expected = Coins(vec![Coin::new("uatom", 0), Coin::new("utia", 1)]);
         assert_eq!(vested_coins(&acc, &ts(101))?, expected);
         assert_eq!(locked_coins(&acc, &ts(101))?, Some(utia(16)));
+        Ok(())
+    }
+
+    // SafeSub applies NewCoins to the payment before checking the balance.
+    #[test]
+    fn safe_sub_normalizes_the_payment_like_new_coins() -> Result<()> {
+        let balance = Coins(vec![
+            Coin::new("uatom", 2),
+            Coin::new("uatom", 3),
+            Coin::new("utia", 5),
+        ]);
+        let payment = Coins(vec![
+            Coin::new("utia", 6),
+            Coin::new("x", 0),
+            Coin::new("uatom", 5),
+        ]);
+        let (remaining, negative) = safe_sub(&balance, &payment)?;
+        assert!(negative);
+        assert_eq!(remaining.to_string(), "-1utia");
+        let repeated = Coins(vec![Coin::new("utia", 2), Coin::new("utia", 3)]);
+        let err = safe_sub(&balance, &repeated).unwrap_err();
+        assert_eq!(
+            err.log,
+            "invalid coin set 2utia,3utia: duplicate denomination utia"
+        );
         Ok(())
     }
 }

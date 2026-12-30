@@ -80,39 +80,20 @@ impl Coins {
     /// `sdk.NewCoins`: removes zero coins, sorts, validates (Go panics on an
     /// invalid set).
     pub fn new(coins: impl IntoIterator<Item = Coin>) -> Result<Self> {
-        let mut v: Vec<Coin> = coins.into_iter().filter(|c| !c.amount.is_zero()).collect();
-        v.sort_by(|a, b| a.denom.cmp(&b.denom));
-        let c = Self(v);
-        c.validate()
-            .map_err(|e| panic_err(format!("invalid coin set {c}: {e}")))?;
-        Ok(c)
+        sdk::coins::integer::new_coins(
+            sdk::version::sdk_version(0),
+            coins.into_iter().collect(),
+            |c: &Coin| (&c.denom, &c.amount),
+        )
+        .map(Self)
+        .map_err(|e| panic_err(e.to_string()))
     }
 
     /// `Coins.Validate`.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let mut prev: Option<&str> = None;
-        for c in &self.0 {
-            validate_denom(&c.denom)?;
-            if let Some(p) = prev {
-                if c.denom.as_str() < p {
-                    return Err(format!("denomination {} is not sorted", c.denom));
-                }
-                if c.denom == p {
-                    return Err(format!("duplicate denomination {}", c.denom));
-                }
-            }
-            if !c.amount.is_positive() {
-                // Go's single-coin case prints the coin (`%s` of
-                // `coins[0]`), later coins only their denom.
-                return Err(if prev.is_none() {
-                    format!("coin {c} amount is not positive")
-                } else {
-                    format!("coin {} amount is not positive", c.denom)
-                });
-            }
-            prev = Some(&c.denom);
-        }
-        Ok(())
+        sdk::coins::integer::validate(sdk::version::sdk_version(0), &self.0, |c| {
+            (&c.denom, &c.amount)
+        })
     }
 
     /// From protobuf coins as stored (no re-validation, like gogoproto).
@@ -147,52 +128,29 @@ impl Coins {
         sdk::coins::find(&self.0, denom, |c| &c.denom).map_or_else(Int::zero, |c| c.amount.clone())
     }
 
-    fn is_sorted(&self) -> bool {
-        self.0.windows(2).all(|w| w[0].denom <= w[1].denom)
-    }
-
-    fn safe_add(&self, other: &Self) -> Result<Self> {
-        if !self.is_sorted() || !other.is_sorted() {
-            return Err(panic_err("Coins must be sorted"));
-        }
-        let mut map: std::collections::BTreeMap<&str, Int> = std::collections::BTreeMap::new();
-        for c in self.0.iter().chain(&other.0) {
-            let e = map.entry(c.denom.as_str()).or_insert_with(Int::zero);
-            *e = e
-                .checked_add(&c.amount)
-                .map_err(|e| panic_err(e.to_string()))?;
-        }
-        Ok(Self(
-            map.into_iter()
-                .filter(|(_, a)| !a.is_zero())
-                .map(|(d, a)| Coin {
-                    denom: d.to_string(),
-                    amount: a,
-                })
-                .collect(),
-        ))
-    }
-
     /// `Add`.
     pub fn add(&self, other: &Self) -> Result<Self> {
-        self.safe_add(other)
+        sdk::coins::integer::add(
+            &self.0,
+            &other.0,
+            |c| (&c.denom, &c.amount),
+            |denom, amount| Coin { denom, amount },
+        )
+        .map(Self)
+        .map_err(|e| panic_err(e.to_string()))
     }
 
     /// `SafeSub`: returns the difference and whether any amount is negative.
     pub fn safe_sub(&self, other: &Self) -> Result<(Self, bool)> {
-        let neg = Self::new(other.0.iter().cloned())?;
-        let neg = Self(
-            neg.0
-                .into_iter()
-                .map(|c| Coin {
-                    denom: c.denom,
-                    amount: c.amount.neg(),
-                })
-                .collect(),
-        );
-        let diff = self.safe_add(&neg)?;
-        let any_neg = diff.0.iter().any(|c| c.amount.is_negative());
-        Ok((diff, any_neg))
+        sdk::coins::integer::safe_sub(
+            sdk::version::sdk_version(0),
+            &self.0,
+            &other.0,
+            |c| (&c.denom, &c.amount),
+            |denom, amount| Coin { denom, amount },
+        )
+        .map(|(diff, negative)| (Self(diff), negative))
+        .map_err(|e| panic_err(e.to_string()))
     }
 
     /// `IsAllGTE`.
@@ -314,5 +272,36 @@ mod tests {
         let raw = Coins(vec![c("utia", 1), middle.clone(), c("utia", 1)]);
         assert_eq!(raw.amount_of("utia"), middle.amount);
         assert!(raw.amount_of("uatom").is_zero());
+    }
+    // Coins.Add groups repeated denominations and checks the left ordering first.
+    #[test]
+    fn add_groups_repeated_denominations_like_the_sdk() -> Result<()> {
+        let left = Coins(vec![c("uatom", 1), c("uatom", 2), c("utia", 4)]);
+        let right = Coins(vec![c("uatom", 3), c("utia", 5)]);
+        let total = left.add(&right)?;
+        assert_eq!(total, Coins(vec![c("uatom", 6), c("utia", 9)]));
+        let descending = Coins(vec![c("utia", 2), c("uatom", 1)]);
+        let err = descending.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Coins (self) must be sorted");
+        let err = left.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Wrong argument: coins must be sorted");
+        Ok(())
+    }
+
+    // SafeSub applies NewCoins to the payment before checking the balance.
+    #[test]
+    fn safe_sub_normalizes_the_payment_like_new_coins() -> Result<()> {
+        let balance = Coins(vec![c("uatom", 2), c("uatom", 3), c("utia", 5)]);
+        let payment = Coins(vec![c("utia", 6), c("x", 0), c("uatom", 5)]);
+        let (remaining, negative) = balance.safe_sub(&payment)?;
+        assert!(negative);
+        assert_eq!(remaining.to_string(), "-1utia");
+        let repeated = Coins(vec![c("utia", 2), c("utia", 3)]);
+        let err = balance.safe_sub(&repeated).unwrap_err();
+        assert_eq!(
+            err.log,
+            "invalid coin set 2utia,3utia: duplicate denomination utia"
+        );
+        Ok(())
     }
 }
