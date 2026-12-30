@@ -144,10 +144,7 @@ impl Coins {
     /// `AmountOf`.
     #[must_use]
     pub fn amount_of(&self, denom: &str) -> Int {
-        self.0
-            .iter()
-            .find(|c| c.denom == denom)
-            .map_or_else(Int::zero, |c| c.amount.clone())
+        sdk::coins::find(&self.0, denom, |c| &c.denom).map_or_else(Int::zero, |c| c.amount.clone())
     }
 
     fn is_sorted(&self) -> bool {
@@ -309,5 +306,13 @@ mod tests {
         assert!(!b.is_any_gt(&Coins::default()));
         assert!(Coins::default().is_all_gte(&Coins::default()));
         assert!(!Coins::default().is_all_gte(&a));
+    }
+    // A duplicate on either side of the midpoint exposes which match Go returns.
+    #[test]
+    fn amount_of_selects_the_sdk_midpoint() {
+        let middle = c("utia", 2);
+        let raw = Coins(vec![c("utia", 1), middle.clone(), c("utia", 1)]);
+        assert_eq!(raw.amount_of("utia"), middle.amount);
+        assert!(raw.amount_of("uatom").is_zero());
     }
 }

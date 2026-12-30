@@ -6,9 +6,9 @@
 
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::vesting::v1beta1 as pb;
-use cosmos_sdk_coins::vesting::{Delegated, DelegatedCoins, Release, Schedule};
+use cosmos_sdk_coins::vesting::{self, Amounts, BalanceError, Delegated, DelegatedCoins, Schedule};
 use protobuf_wkt::Timestamp;
-use sdk::coins::{Amount, Coin, Coins};
+use sdk::coins::{Coin, Coins};
 use sdk::{Result, SdkError};
 
 use crate::Account;
@@ -17,6 +17,7 @@ fn panic(msg: impl Into<String>) -> SdkError {
     sdk::error::go_panic(msg)
 }
 
+#[cfg(test)]
 fn coins(c: &[PbCoin]) -> Result<Coins> {
     Coins::from_proto(c)
 }
@@ -35,13 +36,20 @@ pub fn safe_sub(a: &Coins, b: &Coins) -> Result<(Coins, bool)> {
     Ok((d, n))
 }
 
-/// `Coins.Sub` (panics on a negative result).
-fn sub(a: &Coins, b: &Coins) -> Result<Coins> {
-    let (d, neg) = safe_sub(a, b)?;
-    if neg {
-        return Err(panic("negative coin amount"));
-    }
-    Ok(d)
+fn amounts(values: &[PbCoin]) -> Result<Amounts> {
+    values
+        .iter()
+        .map(|c| Coin::from_proto(c).map(|coin| (coin.denom, coin.amount)))
+        .collect()
+}
+
+fn into_coins(values: Amounts) -> Coins {
+    Coins(
+        values
+            .into_iter()
+            .map(|(d, n)| Coin::with_amount(d, n))
+            .collect(),
+    )
 }
 
 fn base_vesting(acc: &Account) -> Option<&pb::BaseVestingAccount> {
@@ -93,64 +101,43 @@ fn schedule(acc: &Account, end: i64) -> Schedule {
     }
 }
 
+fn released(acc: &Account, now: i64, end: i64, original: &Amounts) -> Result<Amounts> {
+    let periods = match acc {
+        Account::PeriodicVesting(a) => a.vesting_periods.as_slice(),
+        _ => &[],
+    };
+    schedule(acc, end)
+        .vested(now, original, periods, |p| p.length, |p| amounts(&p.amount))
+        .map_err(|e| match e {
+            BalanceError::Period(err) => err,
+            other => panic(other.to_string()),
+        })
+}
+
+fn remaining(acc: &Account, now: i64, base: &pb::BaseVestingAccount) -> Result<Amounts> {
+    let original = amounts(&base.original_vesting)?;
+    if matches!(acc, Account::PermanentLocked(_)) {
+        return Ok(original);
+    }
+    let vested = released(acc, now, base.end_time, &original)?;
+    vesting::unvested(&original, vested).map_err(|e| panic(e.to_string()))
+}
+
 /// `GetVestedCoins(blockTime)`.
 pub fn vested_coins(acc: &Account, now: &Timestamp) -> Result<Coins> {
     let Some(base) = base_vesting(acc) else {
         return Ok(Coins::new());
     };
-    let original = coins(&base.original_vesting)?;
-    let periods = match acc {
-        Account::PeriodicVesting(a) => a.vesting_periods.as_slice(),
-        _ => &[],
-    };
-    let release = schedule(acc, base.end_time)
-        .release(now.seconds, periods.iter().map(|p| p.length))
-        .map_err(|e| panic(e.panic_message()))?;
-    match release {
-        Release::None => Ok(Coins::new()),
-        Release::Full => Ok(original),
-        Release::Fraction(scalar) => {
-            // Go keeps rounded zeros here and removes them on subtraction.
-            let mut vested = original;
-            for coin in &mut vested.0 {
-                coin.amount = scalar
-                    .apply(&coin.amount)
-                    .map_err(|e| panic(e.to_string()))?;
-            }
-            Ok(vested)
-        }
-        Release::Periods(n) => {
-            let mut vested = Coins::new();
-            for period in &periods[..n] {
-                vested = vested.add(&coins(&period.amount)?)?;
-            }
-            Ok(vested)
-        }
-    }
+    let original = amounts(&base.original_vesting)?;
+    released(acc, now.seconds, base.end_time, &original).map(into_coins)
 }
 
 /// `GetVestingCoins(blockTime)`.
 pub fn vesting_coins(acc: &Account, now: &Timestamp) -> Result<Coins> {
-    let Some(bva) = base_vesting(acc) else {
+    let Some(base) = base_vesting(acc) else {
         return Ok(Coins::new());
     };
-    let original = coins(&bva.original_vesting)?;
-    if matches!(acc, Account::PermanentLocked(_)) {
-        return Ok(original);
-    }
-    let mut vested = vested_coins(acc, now)?.0;
-    vested.retain(|c| !c.is_zero());
-    vested.sort_by(|a, b| a.denom.cmp(&b.denom));
-    sub(&original, &Coins(vested))
-}
-
-/// Sorted SDK coins use binary search, including when the requested
-/// denomination has no entry in a delegated balance.
-fn lookup(coins: &Coins, denom: &str) -> Amount {
-    coins
-        .0
-        .binary_search_by(|c| c.denom.as_str().cmp(denom))
-        .map_or_else(|_| Amount::zero(), |i| coins.0[i].amount.clone())
+    remaining(acc, now.seconds, base).map(into_coins)
 }
 
 /// `LockedCoins(blockTime)` returns no value for non-vesting accounts.
@@ -158,19 +145,10 @@ pub fn locked_coins(acc: &Account, now: &Timestamp) -> Result<Option<Coins>> {
     let Some(base) = base_vesting(acc) else {
         return Ok(None);
     };
-    let mut locked = vesting_coins(acc, now)?;
-    let delegated = coins(&base.delegated_vesting)?;
-    for coin in &mut locked.0 {
-        let state = Delegated {
-            vesting: lookup(&delegated, &coin.denom),
-            free: Amount::zero(),
-        };
-        coin.amount = state
-            .locked(&coin.amount)
-            .map_err(|e| panic(e.to_string()))?;
-    }
-    locked.0.retain(|c| !c.is_zero());
-    Ok(Some(locked))
+    let unvested = remaining(acc, now.seconds, base)?;
+    let delegated = amounts(&base.delegated_vesting)?;
+    let locked = vesting::locked(unvested, &delegated).map_err(|e| panic(e.to_string()))?;
+    Ok(Some(into_coins(locked)))
 }
 
 fn track(
@@ -183,10 +161,9 @@ fn track(
     }
     // Decode each collection once. Assemble the two sorted SDK coin sets
     // only after every denomination has passed its balance checks.
-    let amounts = |values: Coins| values.0.into_iter().map(|c| (c.denom, c.amount));
     let tracked = DelegatedCoins::track(
-        amounts(coins(&base.delegated_vesting)?),
-        amounts(coins(&base.delegated_free)?),
+        amounts(&base.delegated_vesting)?,
+        amounts(&base.delegated_free)?,
         amount.iter().map(|coin| (coin.denom.as_str(), coin)),
         change,
     )?;
@@ -209,8 +186,8 @@ pub fn track_delegation(
     track(base, amount, |state, coin| {
         state
             .delegate(
-                &lookup(balance, &coin.denom),
-                &lookup(&unvested, &coin.denom),
+                &balance.amount_of(&coin.denom),
+                &unvested.amount_of(&coin.denom),
                 &coin.amount,
             )
             .map_err(|e| panic(e.to_string()))
@@ -249,7 +226,7 @@ pub fn update_schedule_for(
         return Ok(());
     };
     for coin in &mut base.original_vesting {
-        let reward = lookup(amount, &coin.denom);
+        let reward = amount.amount_of(&coin.denom);
         if reward.is_zero() {
             continue;
         }
@@ -395,6 +372,68 @@ mod tests {
             base_vesting_account: Some(bva(5, 0)),
         });
         assert_eq!(locked_coins(&acc, &ts(1_000_000))?, Some(utia(5)));
+        Ok(())
+    }
+    // The SDK validates completed periods only until the entire grant has vested.
+    #[test]
+    fn checked_periods_stop_at_the_release_boundary() -> Result<()> {
+        let mut base = bva(17, 112);
+        base.original_vesting
+            .insert(0, Coin::new("uatom", 1).to_proto());
+        base.delegated_vesting.push(Coin::new("utia", 5).to_proto());
+        let acc = Account::PeriodicVesting(pb::PeriodicVestingAccount {
+            base_vesting_account: Some(base),
+            start_time: 100,
+            vesting_periods: vec![
+                pb::Period {
+                    length: 1,
+                    amount: vec![Coin::new("utia", 2).to_proto()],
+                },
+                pb::Period {
+                    length: 3,
+                    amount: vec![Coin::new("utia", 7).to_proto()],
+                },
+                pb::Period {
+                    length: 2,
+                    amount: vec![
+                        Coin::new("utia", 6).to_proto(),
+                        Coin::new("uatom", 1).to_proto(),
+                    ],
+                },
+                pb::Period {
+                    length: 6,
+                    amount: vec![Coin::new("utia", 2).to_proto()],
+                },
+            ],
+        });
+        assert_eq!(vested_coins(&acc, &ts(104))?, utia(9));
+        let expected = Coins(vec![Coin::new("uatom", 1), Coin::new("utia", 3)]);
+        assert_eq!(locked_coins(&acc, &ts(105))?, Some(expected));
+        // Go checks the argument to Coins.Add only for completed periods.
+        let err = vested_coins(&acc, &ts(106)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Wrong argument: coins must be sorted")
+        );
+        assert_eq!(vesting_coins(&acc, &ts(112))?, Coins::new());
+        Ok(())
+    }
+
+    // A rounded zero stays visible in the payment but contributes no locked balance.
+    #[test]
+    fn continuous_keeps_rounded_zeros_only_in_the_vested_set() -> Result<()> {
+        let mut base = bva(17, 112);
+        base.original_vesting
+            .insert(0, Coin::new("uatom", 1).to_proto());
+        base.delegated_vesting
+            .push(Coin::new("uatom", 1).to_proto());
+        let acc = Account::ContinuousVesting(pb::ContinuousVestingAccount {
+            base_vesting_account: Some(base),
+            start_time: 100,
+        });
+        let expected = Coins(vec![Coin::new("uatom", 0), Coin::new("utia", 1)]);
+        assert_eq!(vested_coins(&acc, &ts(101))?, expected);
+        assert_eq!(locked_coins(&acc, &ts(101))?, Some(utia(16)));
         Ok(())
     }
 }

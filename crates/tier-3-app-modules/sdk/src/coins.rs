@@ -6,6 +6,7 @@ use std::fmt;
 
 use celestia_proto::cosmos::base::v1beta1 as pb;
 pub use cosmos_sdk_coins::CoinTotals;
+pub use cosmos_sdk_types::coins::find;
 use cosmos_sdk_types::{DenomRules, coins::CoinError};
 
 use crate::error::{Result, sdk};
@@ -253,10 +254,7 @@ impl Coins {
     /// Amount of `denom` (zero if absent).
     #[must_use]
     pub fn amount_of(&self, denom: &str) -> Amount {
-        self.0
-            .iter()
-            .find(|c| c.denom == denom)
-            .map_or_else(Amount::zero, |c| c.amount.clone())
+        find(&self.0, denom, |c| &c.denom).map_or_else(Amount::zero, |c| c.amount.clone())
     }
 
     /// True when empty.
@@ -429,5 +427,17 @@ mod tests {
         ));
         assert!(!is_valid_denom("u"));
         assert!(!is_valid_denom("1abc"));
+    }
+    // A duplicate on either side of the midpoint exposes which match Go returns.
+    #[test]
+    fn amount_of_selects_the_sdk_midpoint() {
+        let middle = Coin::new("utia", 2);
+        let raw = Coins(vec![
+            Coin::new("utia", 1),
+            middle.clone(),
+            Coin::new("utia", 1),
+        ]);
+        assert_eq!(raw.amount_of("utia"), middle.amount);
+        assert!(raw.amount_of("uatom").is_zero());
     }
 }
