@@ -18,8 +18,8 @@ use sdk::{Context, Result};
 use crate::errors;
 use crate::{
     ACTIVE_QUEUE_PREFIX, DEPOSITS_PREFIX, INACTIVE_QUEUE_PREFIX, MODULE_NAME, PROPOSALS_PREFIX,
-    STORE_KEY, VOTES_PREFIX, VOTING_PERIOD_PROPOSAL_PREFIX, get_params, insert_queue,
-    peek_proposal_id, queue_key, set_proposal, set_proposal_id,
+    STORE_KEY, VOTING_PERIOD_PROPOSAL_PREFIX, get_params, insert_queue, peek_proposal_id,
+    queue_key, set_proposal, set_proposal_id,
 };
 
 /// `types.DefaultConfig().MaxMetadataLen`.
@@ -300,10 +300,10 @@ fn deposit_key(id: u64, depositor: &[u8]) -> Vec<u8> {
     k
 }
 
-fn vote_key(id: u64, voter: &[u8]) -> Vec<u8> {
-    let mut k = id_key(VOTES_PREFIX, id);
-    k.extend_from_slice(&sdk::codec::length_prefixed(voter));
-    k
+/// The same proposal and voter identify a replacement vote on every SDK.
+#[must_use]
+pub fn vote_key(id: u64, voter: &[u8]) -> Vec<u8> {
+    cosmos_sdk_store::governance::vote(id, &sdk::codec::length_prefixed(voter))
 }
 
 /// `ActivateVotingPeriod`.
@@ -497,7 +497,7 @@ pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) ->
 
 /// `deleteVotes` (`Votes.Clear`: collect keys, then delete).
 pub fn delete_votes(ctx: &mut Context<'_>, id: u64) -> Result<()> {
-    let prefix = id_key(VOTES_PREFIX, id);
+    let prefix = cosmos_sdk_store::governance::votes(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut keys = Vec::new();
     while let Some((k, _)) = it.next(ctx)? {
@@ -563,16 +563,13 @@ pub fn cancel_proposal(ctx: &mut Context<'_>, id: u64, proposer: &str) -> Result
 /// `v1.ValidVoteOption`.
 #[must_use]
 pub fn valid_vote_option(o: i32) -> bool {
-    (1..=4).contains(&o)
+    cosmos_sdk_coins::governance::valid_option(o)
 }
 
 /// `ValidWeightedVoteOption`.
 #[must_use]
 pub fn valid_weighted_option(o: &WeightedVoteOption) -> bool {
-    match LegacyDec::from_str_go(&o.weight) {
-        Ok(w) => w.is_positive() && w <= LegacyDec::one() && valid_vote_option(o.option),
-        Err(_) => false,
-    }
+    cosmos_sdk_coins::governance::valid_weighted_option(o.option, &o.weight)
 }
 
 /// `VoteOption.String()`.

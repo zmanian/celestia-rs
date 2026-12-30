@@ -53,11 +53,11 @@ pub const INACTIVE_QUEUE_PREFIX: u8 = 0x02;
 /// `ProposalIDKey`.
 pub const PROPOSAL_ID_KEY: u8 = 0x03;
 /// `VotingPeriodProposalKeyPrefix`.
-pub const VOTING_PERIOD_PROPOSAL_PREFIX: u8 = 0x04;
+pub const VOTING_PERIOD_PROPOSAL_PREFIX: u8 = cosmos_sdk_store::governance::VOTING_PERIOD;
 /// `DepositsKeyPrefix`.
 pub const DEPOSITS_PREFIX: u8 = 0x10;
 /// `VotesKeyPrefix`.
-pub const VOTES_PREFIX: u8 = 0x20;
+pub const VOTES_PREFIX: u8 = cosmos_sdk_store::governance::VOTES;
 /// `ParamsKey`.
 pub const PARAMS_KEY: u8 = 0x30;
 /// `ConstitutionKey`.
@@ -124,7 +124,7 @@ pub fn set_vote(ctx: &mut Context<'_>, v: &Vote) -> Result<()> {
     let addr = acc_from_bech32(&v.voter)?;
     ctx.set(
         STORE_KEY,
-        pair_addr_key(VOTES_PREFIX, v.proposal_id, &addr),
+        keeper::vote_key(v.proposal_id, &addr),
         v.encode_to_vec(),
     )
 }

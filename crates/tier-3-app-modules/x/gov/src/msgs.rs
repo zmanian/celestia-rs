@@ -222,10 +222,31 @@ pub fn vote(ctx: &mut Context<'_>, msg: &v1::MsgVote) -> Result<v1::MsgVoteRespo
     }
     let opts = [v1::WeightedVoteOption {
         option: msg.option,
-        weight: math::LegacyDec::one().to_string(),
+        weight: cosmos_sdk_coins::governance::SINGLE_WEIGHT.to_owned(),
     }];
     keeper::add_vote(ctx, msg.proposal_id, &voter, &opts, &msg.metadata)?;
     Ok(v1::MsgVoteResponse {})
+}
+
+/// ValidateBasic for v0.46 and the modern v1 message server check the
+/// same ballot before reading the proposal. The caller supplies its
+/// empty-list rendering, which also depends on the message type.
+pub fn validate_weighted_options(
+    sdk: sdk::version::SdkVersion,
+    options: &[v1::WeightedVoteOption],
+    no_options: &str,
+) -> Result<()> {
+    use cosmos_sdk_coins::governance::{VoteError, validate_weighted};
+
+    validate_weighted(options.iter().map(|o| (o.option, o.weight.as_str()))).map_err(|error| {
+        match error {
+            VoteError::Empty => sdkerr::invalid_request(no_options),
+            VoteError::Invalid(index) => {
+                errors::invalid_vote().wrap(keeper::weighted_option_string(&options[index]))
+            }
+            other => errors::invalid_vote().wrap(other.detail(sdk).unwrap_or_default()),
+        }
+    })
 }
 
 /// `MsgVoteWeighted`.
@@ -246,31 +267,7 @@ fn vote_weighted_from(
 ) -> Result<v1::MsgVoteWeightedResponse> {
     let voter =
         sdk::address::acc_codec_to_bytes(&msg.voter).map_err(|e| invalid_address("voter", &e))?;
-    if msg.options.is_empty() {
-        return Err(sdkerr::invalid_request(no_options));
-    }
-    let mut total = math::LegacyDec::zero();
-    let mut used = Vec::new();
-    for o in &msg.options {
-        if !keeper::valid_weighted_option(o) {
-            return Err(errors::invalid_vote().wrap(keeper::weighted_option_string(o)));
-        }
-        let w = math::LegacyDec::from_str_go(&o.weight)
-            .map_err(|e| errors::invalid_vote().wrap(format!("invalid weight: {e}")))?;
-        total = total
-            .checked_add(&w)
-            .map_err(|e| sdk::error::go_panic(e.to_string()))?;
-        if used.contains(&o.option) {
-            return Err(errors::invalid_vote().wrap("duplicated vote option"));
-        }
-        used.push(o.option);
-    }
-    if total > math::LegacyDec::one() {
-        return Err(errors::invalid_vote().wrap("total weight overflow 1.00"));
-    }
-    if total < math::LegacyDec::one() {
-        return Err(errors::invalid_vote().wrap("total weight lower than 1.00"));
-    }
+    validate_weighted_options(ctx.sdk_version(), &msg.options, no_options)?;
     keeper::add_vote(ctx, msg.proposal_id, &voter, &msg.options, &msg.metadata)?;
     Ok(v1::MsgVoteWeightedResponse {})
 }

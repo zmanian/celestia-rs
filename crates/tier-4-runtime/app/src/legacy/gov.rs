@@ -67,7 +67,7 @@ fn proposal_key(id: u64) -> Vec<u8> {
     k
 }
 
-/// `DepositKey` / `VoteKey`: prefix, id, length-prefixed address.
+/// `DepositKey`: prefix, id, length-prefixed address.
 fn pair_key(prefix: u8, id: u64, addr: &[u8]) -> Vec<u8> {
     let mut k = vec![prefix];
     k.extend_from_slice(&id.to_be_bytes());
@@ -262,31 +262,9 @@ fn options_string(opts: &[v1::WeightedVoteOption]) -> String {
 /// the weights as `sdk.Dec` already).
 fn validate_vote_weighted(voter: &str, opts: &[v1::WeightedVoteOption]) -> Result<()> {
     super::msgs::acc_address(voter, "voter")?;
-    if opts.is_empty() {
-        return Err(errs::invalid_request(options_string(opts)));
-    }
-    let mut total = LegacyDec::zero();
-    let mut used = std::collections::HashSet::new();
-    for o in opts {
-        if !x_gov::keeper::valid_weighted_option(o) {
-            return Err(gerr::invalid_vote().wrap(x_gov::keeper::weighted_option_string(o)));
-        }
-        let w = LegacyDec::from_str_go(&o.weight)
-            .map_err(|e| gerr::invalid_vote().wrap(format!("Invalid weight: {e}")))?;
-        total = total
-            .checked_add(&w)
-            .map_err(|e| sdk::error::go_panic(e.to_string()))?;
-        if !used.insert(o.option) {
-            return Err(gerr::invalid_vote().wrap("Duplicated vote option"));
-        }
-    }
-    if total > LegacyDec::one() {
-        return Err(gerr::invalid_vote().wrap("Total weight overflow 1.00"));
-    }
-    if total < LegacyDec::one() {
-        return Err(gerr::invalid_vote().wrap("Total weight lower than 1.00"));
-    }
-    Ok(())
+    // An empty WeightedVoteOptions.String() is the empty string.
+    let sdk = sdk::version::SdkVersion::Celestia(sdk::version::CosmosSdk::V0_46);
+    x_gov::msgs::validate_weighted_options(sdk, opts, "")
 }
 
 /// v1beta1 weighted options as the v1 server receives them
@@ -887,7 +865,7 @@ fn add_vote(
     };
     ctx.set(
         x_gov::STORE_KEY,
-        pair_key(x_gov::VOTES_PREFIX, id, voter),
+        x_gov::keeper::vote_key(id, voter),
         vote.encode_to_vec(),
     )?;
     ctx.events.emit(event(
