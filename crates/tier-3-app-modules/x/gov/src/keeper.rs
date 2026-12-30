@@ -8,6 +8,7 @@ use celestia_proto::cosmos::gov::v1::{
 };
 use cosmos_sdk_coins::governance::{self, DepositRule};
 use cosmos_sdk_store::governance as keys;
+use cosmos_sdk_types::governance::{LengthError, Limits};
 use math::LegacyDec;
 use prost::Message;
 use sdk::address::undefined;
@@ -84,20 +85,19 @@ pub fn module_address() -> Vec<u8> {
     x_auth::module_address(MODULE_NAME)
 }
 
-fn assert_metadata_length(metadata: &str) -> Result<()> {
-    let len = gostr::go_len(metadata);
-    if !metadata.is_empty() && len > max_metadata_len() {
-        return Err(errors::metadata_too_long().wrap(format!("got metadata with length {len}")));
-    }
-    Ok(())
+fn limits(ctx: &Context<'_>) -> Limits {
+    Limits::new(ctx.sdk_version(), max_metadata_len())
 }
 
-fn assert_summary_length(summary: &str) -> Result<()> {
-    let len = gostr::go_len(summary);
-    if !summary.is_empty() && len > 40 * max_metadata_len() {
-        return Err(errors::summary_too_long().wrap(format!("got summary with length {len}")));
+fn length_error(error: LengthError) -> sdk::SdkError {
+    match error {
+        LengthError::Metadata(len) => {
+            errors::metadata_too_long().wrap(format!("got metadata with length {len}"))
+        }
+        LengthError::Summary(len) => {
+            errors::summary_too_long().wrap(format!("got summary with length {len}"))
+        }
     }
-    Ok(())
 }
 
 /// Signer address bytes of a message (`GetMsgV1Signers`).
@@ -131,9 +131,13 @@ pub fn submit_proposal(
     proposer: &[u8],
     expedited: bool,
 ) -> Result<Proposal> {
-    assert_metadata_length(metadata)?;
-    assert_summary_length(summary)?;
-    assert_metadata_length(title)?;
+    limits(ctx)
+        .check_proposal(
+            gostr::go_len(metadata),
+            gostr::go_len(title),
+            gostr::go_len(summary),
+        )
+        .map_err(length_error)?;
 
     let mut msgs_str = String::new();
     for msg in messages {
@@ -622,7 +626,9 @@ pub fn add_vote(
     if !ctx.has(STORE_KEY, &keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))? {
         return Err(errors::inactive_proposal().wrap(id.to_string()));
     }
-    assert_metadata_length(metadata)?;
+    limits(ctx)
+        .check_metadata(gostr::go_len(metadata))
+        .map_err(length_error)?;
     for o in options {
         if !valid_weighted_option(o) {
             return Err(errors::invalid_vote().wrap(weighted_option_string(o)));

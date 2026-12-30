@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 cosmos-sdk-coins.workspace = true
 cosmos-sdk-store.workspace = true
+cosmos-sdk-types.workspace = true
 cosmos-sdk-json.workspace = true
 gostr = { path = "../../../tier-0-primitives/gostr" }
 celestia-proto = { path = "../../../tier-1-protocol-types/celestia-proto" }

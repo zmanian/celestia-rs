@@ -420,6 +420,40 @@ mod tests {
         }
     }
 
+    /// The keeper counts original Go bytes and checks metadata before the
+    /// summary, then the title. A rejected field needs no store reads.
+    #[test]
+    fn proposal_limits_measure_go_bytes_and_preserve_error_order() {
+        let mut stores = MultiStore::new();
+        let mut ctx = Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+        let mut check = |metadata: &str, title: &str, summary: &str| {
+            keeper::submit_proposal(
+                &mut ctx,
+                &NoRouter,
+                &[],
+                metadata,
+                title,
+                summary,
+                &[1; 20],
+                false,
+            )
+            .expect_err("field limit before store access")
+        };
+        let limit = keeper::MAX_METADATA_LEN;
+        let exact = gostr::from_go_vec(vec![0xff; limit]);
+        let over = "m".repeat(limit + 1);
+        let summary = "s".repeat(40 * limit + 1);
+        let err = check(&over, &over, &summary);
+        assert_eq!(err.code, 15);
+        assert_eq!(err.log, "got metadata with length 256: metadata too long");
+        let err = check(&exact, &over, &summary);
+        assert_eq!(err.code, 22);
+        assert_eq!(err.log, "got summary with length 10201: summary too long");
+        let err = check(&exact, &over, &summary[..40 * limit]);
+        assert_eq!(err.code, 15);
+        assert_eq!(err.log, "got metadata with length 256: metadata too long");
+    }
+
     fn ms() -> MultiStore {
         let mut ms = MultiStore::new();
         for s in [
