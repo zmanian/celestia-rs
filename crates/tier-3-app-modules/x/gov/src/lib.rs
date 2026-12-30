@@ -29,13 +29,13 @@ pub use keeper::MsgRouter;
 use celestia_proto::cosmos::gov::v1::{
     Deposit, GenesisState, Params, Proposal, ProposalStatus, Vote,
 };
+use cosmos_sdk_store::governance as keys;
 use prost::Message;
 use protobuf_wkt::Timestamp;
 use sdk::address::{acc_from_bech32, undefined};
-use sdk::codec::{length_prefixed, u64_key};
+use sdk::codec::u64_key;
 use sdk::coins::Coins;
 use sdk::error::sdk as sdkerr;
-use sdk::time::format_time_bytes;
 use sdk::{Context, Result};
 
 /// Store key.
@@ -45,21 +45,21 @@ pub const MODULE_NAME: &str = "gov";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
 /// `ProposalsKeyPrefix`.
-pub const PROPOSALS_PREFIX: u8 = 0x00;
+pub const PROPOSALS_PREFIX: u8 = keys::PROPOSALS;
 /// `ActiveProposalQueuePrefix`.
-pub const ACTIVE_QUEUE_PREFIX: u8 = 0x01;
+pub const ACTIVE_QUEUE_PREFIX: u8 = keys::ACTIVE_QUEUE;
 /// `InactiveProposalQueuePrefix`.
-pub const INACTIVE_QUEUE_PREFIX: u8 = 0x02;
+pub const INACTIVE_QUEUE_PREFIX: u8 = keys::INACTIVE_QUEUE;
 /// `ProposalIDKey`.
-pub const PROPOSAL_ID_KEY: u8 = 0x03;
+pub const PROPOSAL_ID_KEY: u8 = keys::PROPOSAL_ID;
 /// `VotingPeriodProposalKeyPrefix`.
-pub const VOTING_PERIOD_PROPOSAL_PREFIX: u8 = cosmos_sdk_store::governance::VOTING_PERIOD;
+pub const VOTING_PERIOD_PROPOSAL_PREFIX: u8 = keys::VOTING_PERIOD;
 /// `DepositsKeyPrefix`.
-pub const DEPOSITS_PREFIX: u8 = 0x10;
+pub const DEPOSITS_PREFIX: u8 = keys::DEPOSITS;
 /// `VotesKeyPrefix`.
-pub const VOTES_PREFIX: u8 = cosmos_sdk_store::governance::VOTES;
+pub const VOTES_PREFIX: u8 = keys::VOTES;
 /// `ParamsKey`.
-pub const PARAMS_KEY: u8 = 0x30;
+pub const PARAMS_KEY: u8 = keys::PARAMS;
 /// `ConstitutionKey`.
 pub const CONSTITUTION_KEY: u8 = 0x31;
 
@@ -102,19 +102,12 @@ pub fn set_constitution(ctx: &mut Context<'_>, c: &str) -> Result<()> {
     )
 }
 
-fn pair_addr_key(prefix: u8, id: u64, addr: &[u8]) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&u64_key(id));
-    k.extend_from_slice(&length_prefixed(addr));
-    k
-}
-
 /// `SetDeposit`.
 pub fn set_deposit(ctx: &mut Context<'_>, d: &Deposit) -> Result<()> {
     let addr = acc_from_bech32(&d.depositor)?;
     ctx.set(
         STORE_KEY,
-        pair_addr_key(DEPOSITS_PREFIX, d.proposal_id, &addr),
+        keeper::deposit_key(d.proposal_id, &addr),
         d.encode_to_vec(),
     )
 }
@@ -132,10 +125,7 @@ pub fn set_vote(ctx: &mut Context<'_>, v: &Vote) -> Result<()> {
 /// Proposal queue key: `prefix || time(end) || u64(id)`.
 #[must_use]
 pub fn queue_key(prefix: u8, end: &Timestamp, id: u64) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&format_time_bytes(end));
-    k.extend_from_slice(&u64_key(id));
-    k
+    keys::queue_key(prefix, end.seconds, end.nanos, id)
 }
 
 /// `ActiveProposalsQueue.Set` / `InactiveProposalsQueue.Set`.
@@ -145,15 +135,13 @@ pub fn insert_queue(ctx: &mut Context<'_>, prefix: u8, end: &Timestamp, id: u64)
 
 /// `SetProposal` (also maintains the voting-period index).
 pub fn set_proposal(ctx: &mut Context<'_>, p: &Proposal) -> Result<()> {
-    let mut vk = vec![VOTING_PERIOD_PROPOSAL_PREFIX];
-    vk.extend_from_slice(&u64_key(p.id));
+    let vk = keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, p.id);
     if p.status == ProposalStatus::VotingPeriod as i32 {
-        ctx.set(STORE_KEY, vk, vec![1])?;
+        ctx.set(STORE_KEY, vk.to_vec(), vec![1])?;
     } else {
         ctx.delete(STORE_KEY, &vk)?;
     }
-    let mut k = vec![PROPOSALS_PREFIX];
-    k.extend_from_slice(&u64_key(p.id));
+    let k = keys::proposal(p.id).to_vec();
     ctx.set(STORE_KEY, k, p.encode_to_vec())
 }
 
@@ -324,8 +312,7 @@ pub fn init_genesis(ctx: &mut Context<'_>, gs: &GenesisState) -> Result<()> {
         }
         if legacy {
             // v0.46 `SetProposal` has no voting-period index.
-            let mut k = vec![PROPOSALS_PREFIX];
-            k.extend_from_slice(&u64_key(p.id));
+            let k = keys::proposal(p.id).to_vec();
             ctx.set(STORE_KEY, k, p.encode_to_vec())?;
         } else {
             set_proposal(ctx, p)?;
@@ -422,9 +409,7 @@ pub fn expired_queue_entries(
     prefix: u8,
     until: &Timestamp,
 ) -> Result<Vec<(Vec<u8>, u64)>> {
-    let mut upto = vec![prefix];
-    upto.extend_from_slice(&format_time_bytes(until));
-    let end = sdk::context::prefix_end(&upto);
+    let end = keys::queue_end(prefix, until.seconds, until.nanos);
     let mut it = ctx.iterator(STORE_KEY, Some(&[prefix]), end.as_deref())?;
     let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
@@ -837,7 +822,7 @@ mod tests {
             metadata: String::new(),
         };
         set_vote(&mut ctx, &vote)?;
-        let vote_key = pair_addr_key(VOTES_PREFIX, id, &[9; 20]);
+        let vote_key = keeper::vote_key(id, &[9; 20]);
 
         end_block(&mut ctx, &NoRouter)?;
 

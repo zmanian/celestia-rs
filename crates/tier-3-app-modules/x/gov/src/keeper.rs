@@ -5,6 +5,7 @@ use celestia_proto::cosmos::gov::v1::{
     Deposit, Params, Proposal, ProposalStatus, TallyResult, Vote, WeightedVoteOption,
 };
 use cosmos_sdk_coins::governance::{self, DepositRule};
+use cosmos_sdk_store::governance as keys;
 use math::LegacyDec;
 use prost::Message;
 use sdk::address::undefined;
@@ -17,9 +18,9 @@ use sdk::{Context, Result};
 
 use crate::errors;
 use crate::{
-    ACTIVE_QUEUE_PREFIX, DEPOSITS_PREFIX, INACTIVE_QUEUE_PREFIX, MODULE_NAME, PROPOSALS_PREFIX,
-    STORE_KEY, VOTING_PERIOD_PROPOSAL_PREFIX, get_params, insert_queue, peek_proposal_id,
-    queue_key, set_proposal, set_proposal_id,
+    ACTIVE_QUEUE_PREFIX, INACTIVE_QUEUE_PREFIX, MODULE_NAME, STORE_KEY,
+    VOTING_PERIOD_PROPOSAL_PREFIX, get_params, insert_queue, peek_proposal_id, queue_key,
+    set_proposal, set_proposal_id,
 };
 
 /// `types.DefaultConfig().MaxMetadataLen`.
@@ -31,15 +32,9 @@ pub(crate) fn decode<M: Message + Default>(bz: &[u8]) -> Result<M> {
     M::decode(bz).map_err(|e| undefined(e.to_string()))
 }
 
-fn id_key(prefix: u8, id: u64) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&id.to_be_bytes());
-    k
-}
-
 /// `Proposals.Get` (`Ok(None)` is `collections.ErrNotFound`).
 pub fn get_proposal(ctx: &mut Context<'_>, id: u64) -> Result<Option<Proposal>> {
-    ctx.get(STORE_KEY, &id_key(PROPOSALS_PREFIX, id))?
+    ctx.get(STORE_KEY, &keys::proposal(id))?
         .map(|b| decode(&b))
         .transpose()
 }
@@ -281,16 +276,14 @@ pub fn validate_initial_deposit(
     Ok(())
 }
 
-fn deposit_key(id: u64, depositor: &[u8]) -> Vec<u8> {
-    let mut k = id_key(DEPOSITS_PREFIX, id);
-    k.extend_from_slice(&sdk::codec::length_prefixed(depositor));
-    k
+pub(super) fn deposit_key(id: u64, depositor: &[u8]) -> Vec<u8> {
+    keys::deposit(id, &sdk::codec::length_prefixed(depositor))
 }
 
 /// The same proposal and voter identify a replacement vote on every SDK.
 #[must_use]
 pub fn vote_key(id: u64, voter: &[u8]) -> Vec<u8> {
-    cosmos_sdk_store::governance::vote(id, &sdk::codec::length_prefixed(voter))
+    keys::vote(id, &sdk::codec::length_prefixed(voter))
 }
 
 /// `ActivateVotingPeriod`.
@@ -382,7 +375,7 @@ pub fn add_deposit(
 
 /// Deposits of a proposal in store order (`IterateDeposits`).
 pub fn get_deposits(ctx: &mut Context<'_>, id: u64) -> Result<Vec<(Vec<u8>, Deposit)>> {
-    let prefix = id_key(DEPOSITS_PREFIX, id);
+    let prefix = keys::deposits(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
@@ -397,7 +390,7 @@ fn depositor_from_key(prefix_len: usize, key: &[u8]) -> Vec<u8> {
 
 /// `RefundAndDeleteDeposits` (refund and delete inside one walk).
 pub fn refund_and_delete_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
-    let prefix = id_key(DEPOSITS_PREFIX, id);
+    let prefix = keys::deposits(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     while let Some((k, v)) = it.next(ctx)? {
         let d: Deposit = decode(&v)?;
@@ -415,7 +408,7 @@ pub fn refund_and_delete_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> 
 
 /// `DeleteAndBurnDeposits`.
 pub fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
-    let prefix = id_key(DEPOSITS_PREFIX, id);
+    let prefix = keys::deposits(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut burn = Coins::new();
     while let Some((k, v)) = it.next(ctx)? {
@@ -488,9 +481,9 @@ pub fn delete_proposal(ctx: &mut Context<'_>, id: u64) -> Result<()> {
     }
     if let Some(t) = &p.voting_end_time {
         ctx.delete(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, t, id))?;
-        ctx.delete(STORE_KEY, &id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))?;
+        ctx.delete(STORE_KEY, &keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))?;
     }
-    ctx.delete(STORE_KEY, &id_key(PROPOSALS_PREFIX, id))
+    ctx.delete(STORE_KEY, &keys::proposal(id))
 }
 
 /// `CancelProposal`.
@@ -603,7 +596,7 @@ pub fn add_vote(
     options: &[WeightedVoteOption],
     metadata: &str,
 ) -> Result<()> {
-    if !ctx.has(STORE_KEY, &id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))? {
+    if !ctx.has(STORE_KEY, &keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))? {
         return Err(errors::inactive_proposal().wrap(id.to_string()));
     }
     assert_metadata_length(metadata)?;
