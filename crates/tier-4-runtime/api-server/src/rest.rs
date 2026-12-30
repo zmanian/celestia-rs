@@ -7,6 +7,7 @@
 //! path and rendered as Go's `jsonpb` with `OrigName` and `EmitDefaults`
 //! ([`crate::jsonpb`]). Unmatched routes get grpc-gateway's 501.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use celestia_proto::services::{self, HttpRule, Method};
 use celestia_proto::wire_table::ty;
 use serde_json::{Map, Value, json};
@@ -233,68 +234,13 @@ fn route(method: &str, path: &str) -> Option<(&'static Method, &'static HttpRule
     best.map(|(_, m, r, v)| (m, r, v))
 }
 
-/// Go `base64.Encoding.DecodeString` (padded, non-strict) with its
-/// `CorruptInputError` offset.
-fn go_base64(s: &str, alphabet: &[u8; 64]) -> Result<Vec<u8>, usize> {
-    let src = s.as_bytes();
-    let val = |c: u8| alphabet.iter().position(|a| *a == c);
-    let mut out = Vec::new();
-    let mut si = 0;
-    loop {
-        let mut buf = [0u8; 4];
-        let mut j = 0;
-        let mut dlen = 4;
-        while j < 4 {
-            if si == src.len() {
-                if j == 0 {
-                    return Ok(out);
-                }
-                return Err(si - j);
-            }
-            let c = src[si];
-            si += 1;
-            if let Some(v) = val(c) {
-                buf[j] = u8::try_from(v).unwrap_or_default();
-                j += 1;
-                continue;
-            }
-            if c != b'=' || j < 2 {
-                return Err(si - 1);
-            }
-            if j == 2 {
-                if si == src.len() {
-                    return Err(src.len());
-                }
-                if src[si] != b'=' {
-                    return Err(si - 1);
-                }
-                si += 1;
-            }
-            if si < src.len() {
-                return Err(si);
-            }
-            dlen = j;
-            break;
-        }
-        let n = (u32::from(buf[0]) << 18)
-            | (u32::from(buf[1]) << 12)
-            | (u32::from(buf[2]) << 6)
-            | u32::from(buf[3]);
-        let bytes = n.to_be_bytes();
-        out.extend_from_slice(&bytes[1..dlen]);
-        if dlen < 4 {
-            return Ok(out);
-        }
-    }
-}
-
-/// `runtime.Bytes`: standard, then URL base64 (the URL error is reported).
-fn gateway_bytes(v: &str) -> Result<Vec<u8>, String> {
-    const STD: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    const URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    go_base64(v, STD)
-        .or_else(|_| go_base64(v, URL))
-        .map_err(|i| format!("illegal base64 data at input byte {i}"))
+/// The gateway tries padded standard base64, then the URL alphabet.
+/// The second error wins if neither alphabet matches.
+fn gateway_bytes(v: &[u8]) -> Result<Vec<u8>, String> {
+    go_compat_base64::STD
+        .decode(v)
+        .or_else(|_| go_compat_base64::URL.decode(v))
+        .map_err(|failure| failure.to_string())
 }
 
 /// Gogo-only enums the gateway cannot resolve by name: it falls back to
@@ -313,6 +259,8 @@ fn param_value(msg: &str, field: &services::Field, value: &str) -> Result<Value,
     let unsigned =
         |bits| go_compat_strconv::parse_uint(&raw, 0, bits).map_err(|err| err.to_string());
     match field.ty {
+        // Pass the bytes through pbjson using its canonical spelling.
+        ty::BYTES => return Ok(Value::String(STANDARD.encode(gateway_bytes(&raw)?))),
         ty::INT32 | ty::SINT32 | ty::SFIXED32 => return Ok(Value::from(signed(32)?)),
         ty::INT64 | ty::SINT64 | ty::SFIXED64 => return Ok(Value::String(signed(64)?.to_string())),
         ty::UINT32 | ty::FIXED32 => return Ok(Value::from(unsigned(32)?)),
@@ -330,10 +278,6 @@ fn param_value(msg: &str, field: &services::Field, value: &str) -> Result<Value,
         ty::DOUBLE | ty::FLOAT => value
             .parse::<f64>()
             .map_or_else(|_| Value::String(value.to_owned()), |n| json!(n)),
-        ty::BYTES => {
-            gateway_bytes(value)?;
-            Value::String(value.to_owned())
-        }
         ty::ENUM
             if NUMERIC_OR_NAMED_ENUM_PACKAGES
                 .iter()
@@ -425,42 +369,41 @@ fn set_field_as(
     Ok(())
 }
 
-/// Validates JSON byte fields with grpc-gateway's Go base64 decoder before
-/// pbjson turns the request into protobuf bytes. This preserves Go's exact
-/// corrupt-input offset and message for request bodies as well as URL/query
-/// parameters.
-fn validate_body_bytes(msg: &str, value: &Value) -> Result<(), String> {
-    let (Some(schema), Value::Object(obj)) = (services::message(msg), value) else {
+// Gogo JSONPb uses encoding/json for a byte slice. Its strings use
+// only the standard alphabet. Arrays can also represent byte slices.
+fn body_bytes(value: &mut Value) -> Result<(), String> {
+    let bytes = if let Value::String(text) = value {
+        go_compat_base64::STD
+            .decode(text.as_bytes())
+            .map_err(|failure| failure.to_string())?
+    } else {
+        use cosmos_sdk_json::decode;
+        let raw = value.take().to_string();
+        decode::bytes_value(&decode::parse(raw.as_bytes())?)?.unwrap_or_default()
+    };
+    *value = Value::String(STANDARD.encode(bytes));
+    Ok(())
+}
+
+fn normalize_body_bytes(msg: &str, obj: &mut Map<String, Value>) -> Result<(), String> {
+    let Some(schema) = services::message(msg) else {
         return Ok(());
     };
     for (name, value) in obj {
         let Some(field) = schema.field(name) else {
             continue;
         };
-        match field.ty {
-            ty::BYTES if field.repeated => {
-                if let Value::Array(values) = value {
-                    for value in values {
-                        if let Value::String(value) = value {
-                            gateway_bytes(value)?;
-                        }
-                    }
-                }
+        let normalize = |item: &mut Value| match (field.ty, item) {
+            (ty::BYTES, v) => body_bytes(v),
+            (ty::MESSAGE, Value::Object(inner)) => normalize_body_bytes(field.type_name, inner),
+            _ => Ok(()),
+        };
+        if field.repeated {
+            if let Value::Array(items) = value {
+                items.iter_mut().try_for_each(normalize)?;
             }
-            ty::BYTES => {
-                if let Value::String(value) = value {
-                    gateway_bytes(value)?;
-                }
-            }
-            ty::MESSAGE if field.repeated => {
-                if let Value::Array(values) = value {
-                    for value in values {
-                        validate_body_bytes(field.type_name, value)?;
-                    }
-                }
-            }
-            ty::MESSAGE => validate_body_bytes(field.type_name, value)?,
-            _ => {}
+        } else {
+            normalize(value)?;
         }
     }
     Ok(())
@@ -485,7 +428,12 @@ pub fn handle_with_metadata(req: &Request<'_>, call: CallWithMetadata<'_>) -> De
     let mut obj = Map::new();
     if rule.body == "*" {
         match serde_json::from_slice::<Value>(req.body) {
-            Ok(Value::Object(m)) => obj = m,
+            Ok(Value::Object(mut body)) => {
+                if let Err(e) = normalize_body_bytes(method.input, &mut body) {
+                    return error_reply(grpc_query::Code::InvalidArgument, &e).into();
+                }
+                obj = body;
+            }
             Ok(_) | Err(_) if req.body.is_empty() => {}
             Ok(_) => {
                 return error_reply(grpc_query::Code::InvalidArgument, "unexpected request body")
@@ -519,9 +467,6 @@ pub fn handle_with_metadata(req: &Request<'_>, call: CallWithMetadata<'_>) -> De
                 return error_reply(grpc_query::Code::InvalidArgument, &e).into();
             }
         }
-    }
-    if let Err(e) = validate_body_bytes(method.input, &Value::Object(obj.clone())) {
-        return error_reply(grpc_query::Code::InvalidArgument, &e).into();
     }
     let data = match celestia_proto::registry::json_to_any_value(
         &format!("/{}", method.input),
@@ -695,12 +640,79 @@ mod tests {
 
     #[test]
     fn go_base64_errors() {
-        assert_eq!(gateway_bytes("AAEC").unwrap(), vec![0, 1, 2]);
-        assert_eq!(gateway_bytes("AQ==").unwrap(), vec![1]);
+        assert_eq!(gateway_bytes(b"AAEC").unwrap(), vec![0, 1, 2]);
+        assert_eq!(gateway_bytes(b"AQ==").unwrap(), vec![1]);
         assert_eq!(
-            gateway_bytes("celestia10d07y265gmmuvt4z0w9aw880jnsr700jtgz4v7").unwrap_err(),
+            gateway_bytes(b"celestia10d07y265gmmuvt4z0w9aw880jnsr700jtgz4v7").unwrap_err(),
             "illegal base64 data at input byte 44"
         );
+    }
+
+    // Both query alphabets must reach the bank handler with the same binary key.
+    #[test]
+    fn go_decoder_gateway_passes_decoded_query_bytes_to_the_handler() {
+        use celestia_proto::cosmos::bank::v1beta1::{
+            QueryAllBalancesRequest, QueryAllBalancesResponse,
+        };
+        for query in ["pagination.key=%2B%2F9%3D", "pagination.key=-%0A_9%3D"] {
+            let request = Request {
+                method: "GET",
+                path: "/cosmos/bank/v1beta1/balances/osmo1test",
+                query,
+                height: None,
+                body: &[],
+            };
+            let reply = handle(&request, &mut |_, data, _| {
+                let parsed = QueryAllBalancesRequest::decode(data).unwrap();
+                assert_eq!(parsed.pagination.unwrap().key, [251, 255]);
+                Ok((QueryAllBalancesResponse::default().encode_to_vec(), 20))
+            });
+            assert_eq!(reply.status, 200, "{reply:?}");
+        }
+    }
+
+    // The gateway preserves bytes when a client wraps a padded transaction.
+    #[test]
+    fn go_decoder_body_passes_noncanonical_pad_bits_to_the_handler() {
+        use celestia_proto::cosmos::tx::v1beta1::{BroadcastTxRequest, BroadcastTxResponse};
+        let req = broadcast_request(br#"{"tx_bytes":"Z\rh=\n=","mode":"BROADCAST_MODE_SYNC"}"#);
+        let reply = handle(&req, &mut |path, data, _| {
+            assert_eq!(path, BROADCAST_TX);
+            let parsed = BroadcastTxRequest::decode(data).unwrap();
+            assert_eq!(parsed.tx_bytes, b"f");
+            Ok((BroadcastTxResponse::default().encode_to_vec(), 20))
+        });
+        assert_eq!(reply.status, 200, "{reply:?}");
+    }
+
+    // JSONPb body bytes accept numeric arrays and reject the query-only URL alphabet.
+    #[test]
+    fn jsonpb_bytes_accept_arrays_and_only_standard_base64() {
+        use celestia_proto::cosmos::tx::v1beta1::BroadcastTxRequest;
+        let req = broadcast_request(br#"{"tx_bytes":[1,2,3]}"#);
+        let reply = handle(&req, &mut |_, data, _| {
+            assert_eq!(
+                BroadcastTxRequest::decode(data).unwrap().tx_bytes,
+                [1, 2, 3]
+            );
+            Ok((Vec::new(), 20))
+        });
+        assert_eq!(reply.status, 200);
+        for (body, offset) in [
+            (r#"{"tx_bytes":"-_8="}"#, 0),
+            (r#"{"tx_bytes":"AQ"}"#, 0),
+            (r#"{"tx_bytes":"AQ=Z"}"#, 2),
+        ] {
+            let req = broadcast_request(body.as_bytes());
+            let reply = handle(&req, &mut |_, _, _| {
+                panic!("invalid bytes reached dispatch")
+            });
+            assert_eq!(reply.status, 400);
+            assert_eq!(
+                reply.body["message"],
+                format!("illegal base64 data at input byte {offset}")
+            );
+        }
     }
 
     #[test]

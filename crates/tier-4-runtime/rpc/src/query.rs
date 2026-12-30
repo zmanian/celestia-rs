@@ -871,7 +871,7 @@ fn digits_n(s: &[u8], i: usize, n: usize) -> Option<i64> {
 }
 
 fn quote_go(s: &str) -> String {
-    crate::json::quote(s)
+    go_compat_time::quote_parse_input(s.as_bytes())
 }
 
 /// `time.Parse("2006-01-02", s)`; returns (year, unix nanos) or Go's error
@@ -1050,6 +1050,15 @@ mod tests {
         assert_eq!(
             Query::new("a.b = 'x' OR a.c = 'y'").unwrap_err(),
             "offset 10: got tag, want 6"
+        );
+    }
+
+    // The Go time parser escapes every non-ASCII byte, even in valid UTF-8.
+    #[test]
+    fn go_decoder_time_error_quotes_each_input_byte() {
+        assert_eq!(
+            parse_date_detailed("<é>\n").unwrap_err(),
+            r#"parsing time "<\xc3\xa9>\x0a" as "2006-01-02": cannot parse "<\xc3\xa9>\x0a" as "2006""#
         );
     }
 
