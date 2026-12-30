@@ -13,6 +13,7 @@ use sdk::coins::Coins;
 use sdk::error::sdk as errs;
 use sdk::event::event;
 use sdk::{Context, Result};
+pub(super) use x_bank::msgs::is_send_enabled_coins;
 
 fn decode<M: Message + Default>(msg: &Any) -> Result<M> {
     M::decode(msg.value.as_slice()).map_err(|e| errs::tx_decode(e.to_string()))
@@ -361,27 +362,6 @@ pub fn route(ctx: &mut Context<'_>, msg: &Any) -> Result<Any> {
         "the cosmos-sdk v0.46 handler of {} is not ported",
         msg.type_url
     ))))
-}
-
-/// v0.46 bank `IsSendEnabledCoins`: each coin reads the params
-/// (`SendEnabledDenom`: the denom's entry, else the default).
-pub(super) fn is_send_enabled_coins(ctx: &mut Context<'_>, coins: &Coins) -> Result<()> {
-    for c in coins {
-        let p = x_bank::get_params(ctx)?;
-        #[expect(
-            deprecated,
-            reason = "v0.46 reads the deprecated per-denom send_enabled list"
-        )]
-        let enabled = p
-            .send_enabled
-            .iter()
-            .find(|e| e.denom == c.denom)
-            .map_or(p.default_send_enabled, |e| e.enabled);
-        if !enabled {
-            return Err(x_bank::msgs::errors::send_disabled(&c.denom));
-        }
-    }
-    Ok(())
 }
 
 fn module_event(ctx: &mut Context<'_>, module: &str) {
