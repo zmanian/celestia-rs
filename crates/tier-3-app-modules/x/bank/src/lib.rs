@@ -403,8 +403,8 @@ const V046_MODULE_ACCOUNTS: [&str; 8] = [
 /// included. Another chain sets its own (`x_auth::set_module_accounts`).
 #[must_use]
 pub fn is_blocked(addr: &[u8]) -> bool {
-    if let Some(accounts) = x_auth::other_module_accounts() {
-        return accounts.blocks(addr);
+    if x_auth::other_module_accounts().is_some() {
+        return x_auth::blocks_module_recipient(addr);
     }
     if sdk::version::is_sdk_v046(0) {
         return V046_MODULE_ACCOUNTS
@@ -420,8 +420,7 @@ pub fn is_blocked(addr: &[u8]) -> bool {
                 .is_ok_and(|b| x_auth::module_address(&b) == addr)
         });
     }
-    x_auth::module_account_perms()
-        .any(|(name, _)| *name != "gov" && x_auth::module_address(name) == addr)
+    x_auth::blocks_module_recipient(addr)
 }
 
 /// `SendCoinsFromModuleToAccount`.
@@ -916,8 +915,15 @@ mod tests {
             "v4 has no forwarding account"
         );
         assert!(x_auth::module_account_perms().all(|(n, _)| *n != "forwarding"));
-        for v in [9, 10] {
+        // Revisit both sides of the fibre upgrade in the same process.
+        for v in [9, 10, 9, 11, 7, 12, 9] {
             sdk::version::set_app_version(v);
+            assert_eq!(
+                is_blocked(&x_auth::module_address("fibre")),
+                v >= 10,
+                "v{v}"
+            );
+            assert!(is_blocked(&x_auth::module_address("forwarding")), "v{v}");
             assert!(is_blocked(&x_auth::module_address("distribution")), "v{v}");
             assert!(!is_blocked(&x_auth::module_address("gov")), "v{v}");
             assert!(!is_blocked(&twice("distribution")), "v{v}");
