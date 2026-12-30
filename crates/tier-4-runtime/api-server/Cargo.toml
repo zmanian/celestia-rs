@@ -18,6 +18,7 @@ default = ["rocksdb"]
 rocksdb = ["app/rocksdb"]
 
 [dependencies]
+go-compat-strconv.workspace = true
 grpc-reflection = { path = "../grpc-reflection" }
 grpc-transport = { path = "../grpc-transport" }
 gostr = { path = "../../tier-0-primitives/gostr" }

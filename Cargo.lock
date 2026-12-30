@@ -144,6 +144,7 @@ dependencies = [
  "bytes",
  "celestia-proto 0.0.1",
  "futures-util",
+ "go-compat-strconv",
  "gostr",
  "grpc-query",
  "grpc-reflection",
@@ -1658,12 +1659,12 @@ checksum = "7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48"
 [[package]]
 name = "cosmos-sdk-capability"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 
 [[package]]
 name = "cosmos-sdk-coins"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "cosmos-sdk-math",
  "cosmos-sdk-store",
@@ -1675,7 +1676,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-gas"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "cosmos-sdk-version",
 ]
@@ -1683,7 +1684,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-ibc"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "base64 0.22.1",
  "cosmos-sdk-json",
@@ -1692,6 +1693,7 @@ dependencies = [
  "cosmos-sdk-version",
  "go-compat-gc",
  "go-compat-hex",
+ "go-compat-strconv",
  "hex",
  "prost 0.13.5",
  "sha2 0.10.9",
@@ -1700,7 +1702,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-json"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "cosmos-sdk-version",
  "go-compat-json",
@@ -1709,7 +1711,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-math"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "go-compat-big",
  "num-bigint",
@@ -1723,7 +1725,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-proofs"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "ics23",
  "prost 0.13.5",
@@ -1733,7 +1735,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-signing"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "cosmos-sdk-json",
  "cosmos-sdk-version",
@@ -1743,7 +1745,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-slashing"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "cosmos-sdk-math",
  "cosmos-sdk-store",
@@ -1757,7 +1759,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-snapshots"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "anyhow",
  "cosmos-sdk-version",
@@ -1773,7 +1775,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-store"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "cosmos-sdk-types",
  "cosmos-sdk-version",
@@ -1783,10 +1785,11 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-types"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 dependencies = [
  "bech32 0.9.1",
  "cosmos-sdk-version",
+ "go-compat-strconv",
  "go-compat-strings",
  "go-compat-time",
  "sha2 0.10.9",
@@ -1796,7 +1799,7 @@ dependencies = [
 [[package]]
 name = "cosmos-sdk-version"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=fe51df257512c71d645c76fbf4575094ccea9bc5#fe51df257512c71d645c76fbf4575094ccea9bc5"
+source = "git+https://github.com/iqlusioninc/cosmos-sdk-rs?rev=5b4f3957c1c7485371d1a7bf001c78164b387285#5b4f3957c1c7485371d1a7bf001c78164b387285"
 
 [[package]]
 name = "cpubits"
@@ -2586,6 +2589,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "go-compat-hex",
+ "go-compat-net",
+ "go-compat-strconv",
  "gostr",
  "grpc-transport",
  "hash",
@@ -3022,7 +3027,7 @@ dependencies = [
 [[package]]
 name = "go-compat-big"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 dependencies = [
  "num-bigint",
 ]
@@ -3030,35 +3035,48 @@ dependencies = [
 [[package]]
 name = "go-compat-binary"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 
 [[package]]
 name = "go-compat-gc"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 
 [[package]]
 name = "go-compat-hex"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 
 [[package]]
 name = "go-compat-json"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 dependencies = [
  "zmij",
 ]
 
 [[package]]
+name = "go-compat-net"
+version = "0.1.0"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
+
+[[package]]
+name = "go-compat-strconv"
+version = "0.1.0"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
+dependencies = [
+ "go-compat-strings",
+]
+
+[[package]]
 name = "go-compat-strings"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 
 [[package]]
 name = "go-compat-time"
 version = "0.1.0"
-source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=72ce21a04e5753a4b1ab186992e528eed15e280e#72ce21a04e5753a4b1ab186992e528eed15e280e"
+source = "git+https://github.com/iqlusioninc/go-compat-rs?rev=544ccb09d3184be68dd9910ae3e4a85eeb31ec56#544ccb09d3184be68dd9910ae3e4a85eeb31ec56"
 
 [[package]]
 name = "gojson"
@@ -3099,6 +3117,7 @@ dependencies = [
  "encoding",
  "flate2",
  "go-compat-hex",
+ "go-compat-strconv",
  "gostr",
  "kvstore",
  "math",
@@ -5417,6 +5436,8 @@ dependencies = [
  "chacha20poly1305 0.10.1",
  "crypto",
  "go-compat-binary",
+ "go-compat-net",
+ "go-compat-strconv",
  "hex",
  "hkdf 0.12.4",
  "prost 0.13.5",
@@ -9589,6 +9610,8 @@ name = "x-valaddr"
 version = "0.0.1"
 dependencies = [
  "celestia-proto 0.0.1",
+ "go-compat-net",
+ "go-compat-strconv",
  "gostr",
  "prost 0.13.5",
  "protobuf-wkt",

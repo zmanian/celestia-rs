@@ -134,6 +134,11 @@ fn not_implemented() -> Reply {
 /// queries).
 #[must_use]
 pub fn percent_decode(s: &str, plus_space: bool) -> String {
+    String::from_utf8_lossy(&percent_decoded_bytes(s, plus_space)).into_owned()
+}
+
+// A numeric conversion error quotes the bytes before JSON serialization.
+fn percent_decoded_bytes(s: &str, plus_space: bool) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -159,7 +164,7 @@ pub fn percent_decode(s: &str, plus_space: bool) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Matches `segments` against a binding pattern; returns the bound
@@ -212,7 +217,7 @@ fn on_gateway(m: &Method) -> bool {
 /// The route for `method` + `path`: grpc-gateway v1 tries routes in
 /// registration order (declaration order) and takes the first match.
 fn route(method: &str, path: &str) -> Option<(&'static Method, &'static HttpRule, Vars)> {
-    let decoded = percent_decode(path, false);
+    let decoded = gostr::from_go_vec(percent_decoded_bytes(path, false));
     let segments: Vec<&str> = decoded.trim_start_matches('/').split('/').collect();
     let mut best: Option<(usize, &'static Method, &'static HttpRule, Vars)> = None;
     for m in services::METHODS.iter().filter(|m| on_gateway(m)) {
@@ -300,63 +305,28 @@ const NUMERIC_ENUM_PACKAGES: &[&str] = &["cosmos.gov.v1beta1."];
 /// and its decimal value in a query parameter.
 const NUMERIC_OR_NAMED_ENUM_PACKAGES: &[&str] = &["cosmos.gov.v1."];
 
-/// Go's `strconv` error for `value` (`ParseInt`/`ParseUint`, bit size
-/// `bits`), or `None` if it parses.
-fn go_int_error(value: &str, signed: bool, bits: u32) -> Option<String> {
-    let func = if signed { "ParseInt" } else { "ParseUint" };
-    let digits = if signed {
-        value.strip_prefix(['+', '-']).unwrap_or(value)
-    } else {
-        value
-    };
-    let reason = if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        "invalid syntax"
-    } else {
-        let ok = if signed {
-            value
-                .parse::<i128>()
-                .is_ok_and(|n| n >= -(1i128 << (bits - 1)) && n < (1i128 << (bits - 1)))
-        } else {
-            value.parse::<u128>().is_ok_and(|n| n < (1u128 << bits))
-        };
-        if ok {
-            return None;
-        }
-        "value out of range"
-    };
-    Some(format!(
-        "strconv.{func}: parsing {}: {reason}",
-        serde_json::to_string(value).unwrap_or_default()
-    ))
-}
-
-/// The gateway's typed conversion of a path parameter (`runtime.Int64`,
-/// `runtime.Uint64Slice`, ...): Go errors for malformed integers.
-fn check_path_param(field: &services::Field, value: &str) -> Result<(), String> {
-    let (signed, bits) = match field.ty {
-        ty::INT32 | ty::SINT32 | ty::SFIXED32 => (true, 32),
-        ty::INT64 | ty::SINT64 | ty::SFIXED64 => (true, 64),
-        ty::UINT32 | ty::FIXED32 => (false, 32),
-        ty::UINT64 | ty::FIXED64 => (false, 64),
-        _ => return Ok(()),
-    };
-    match go_int_error(value, signed, bits) {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
-/// Converts a query/path parameter string to the JSON value of a field.
+/// grpc-gateway v1 uses the same base-zero conversion for path and
+/// query integers. JSONPb receives the resulting value in decimal.
 fn param_value(msg: &str, field: &services::Field, value: &str) -> Result<Value, String> {
+    let raw = gostr::to_go_bytes(value);
+    let signed = |bits| go_compat_strconv::parse_int(&raw, 0, bits).map_err(|err| err.to_string());
+    let unsigned =
+        |bits| go_compat_strconv::parse_uint(&raw, 0, bits).map_err(|err| err.to_string());
+    match field.ty {
+        ty::INT32 | ty::SINT32 | ty::SFIXED32 => return Ok(Value::from(signed(32)?)),
+        ty::INT64 | ty::SINT64 | ty::SFIXED64 => return Ok(Value::String(signed(64)?.to_string())),
+        ty::UINT32 | ty::FIXED32 => return Ok(Value::from(unsigned(32)?)),
+        ty::UINT64 | ty::FIXED64 => return Ok(Value::String(unsigned(64)?.to_string())),
+        _ => {}
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let value = text.as_ref();
     Ok(match field.ty {
         ty::BOOL => match value {
             "true" => Value::Bool(true),
             "false" => Value::Bool(false),
             other => Value::String(other.to_owned()),
         },
-        ty::INT32 | ty::UINT32 | ty::SINT32 | ty::FIXED32 | ty::SFIXED32 => value
-            .parse::<i64>()
-            .map_or_else(|_| Value::String(value.to_owned()), |n| json!(n)),
         ty::DOUBLE | ty::FLOAT => value
             .parse::<f64>()
             .map_or_else(|_| Value::String(value.to_owned()), |n| json!(n)),
@@ -414,24 +384,23 @@ fn set_field_as(
     };
     let key = field.name.to_owned();
     if rest.is_empty() && path_param {
-        let parts: Vec<&str> = if field.repeated {
-            value.split(',').collect()
+        let parsed = if field.repeated {
+            let values = value
+                .split(',')
+                .map(|part| param_value(msg, field, part))
+                .collect::<Result<Vec<_>, _>>()?;
+            Value::Array(values)
         } else {
-            vec![value]
+            param_value(msg, field, value)?
         };
-        for part in &parts {
-            check_path_param(field, part)?;
-        }
-        if field.repeated {
-            let mut vals = Vec::new();
-            for part in parts {
-                vals.push(param_value(msg, field, part)?);
-            }
-            obj.insert(key, Value::Array(vals));
-            return Ok(());
-        }
+        obj.insert(key, parsed);
+        return Ok(());
     }
     if rest.is_empty() {
+        // PopulateQueryParameters takes the first value of a scalar key.
+        if !field.repeated && obj.contains_key(&key) {
+            return Ok(());
+        }
         let v = param_value(msg, field, value)?;
         if field.repeated {
             match obj.entry(key).or_insert_with(|| Value::Array(Vec::new())) {
@@ -544,7 +513,7 @@ pub fn handle_with_metadata(req: &Request<'_>, call: CallWithMetadata<'_>) -> De
             if vars.iter().any(|(n, _)| *n == k) {
                 continue;
             }
-            let v = percent_decode(v, true);
+            let v = gostr::from_go_vec(percent_decoded_bytes(v, true));
             let path: Vec<&str> = k.split('.').collect();
             if let Err(e) = set_field(&mut obj, method.input, &path, &v) {
                 return error_reply(grpc_query::Code::InvalidArgument, &e).into();
@@ -771,6 +740,98 @@ mod tests {
             Value::Object(obj),
             json!({"pagination": {"limit": "2", "count_total": true}, "resolve_denom": true})
         );
+    }
+
+    /// grpc-gateway parses before marshaling the typed protobuf request.
+    #[test]
+    fn proposal_paths_use_the_gateway_integer_base() {
+        let msg = "cosmos.gov.v1.QueryProposalRequest";
+        let field = services::message(msg)
+            .unwrap()
+            .field("proposal_id")
+            .unwrap();
+        for (raw, decimal) in [
+            ("0x2a", "42"),
+            ("0b1010", "10"),
+            ("042", "34"),
+            ("1_000", "1000"),
+        ] {
+            assert_eq!(param_value(msg, field, raw), Ok(json!(decimal)));
+        }
+        assert_eq!(
+            param_value(msg, field, "08"),
+            Err(r#"strconv.ParseUint: parsing "08": invalid syntax"#.into())
+        );
+        assert_eq!(
+            param_value(msg, field, "18446744073709551616x"),
+            Err(r#"strconv.ParseUint: parsing "18446744073709551616x": value out of range"#.into())
+        );
+        let msg = "cosmos.bank.v1beta1.QueryAllBalancesRequest";
+        let mut obj = Map::new();
+        set_field(&mut obj, msg, &["pagination", "limit"], "010").unwrap();
+        set_field(&mut obj, msg, &["pagination", "limit"], "0x20").unwrap();
+        assert_eq!(obj["pagination"]["limit"], "8");
+    }
+
+    /// The IBC gateway splits path slices before converting each element.
+    #[test]
+    fn repeated_path_numbers_reach_the_protobuf_request() {
+        use celestia_proto::ibc::core::channel::v1::QueryUnreceivedPacketsRequest;
+        let request = Request {
+            method: "GET",
+            path: "/ibc/core/channel/v1/channels/channel-0/ports/transfer/packet_commitments/0x2a,042,1_000/unreceived_packets",
+            query: "",
+            height: None,
+            body: &[],
+        };
+        let reply = handle(&request, &mut |path, bytes, _| {
+            assert_eq!(path, "/ibc.core.channel.v1.Query/UnreceivedPackets");
+            let parsed = QueryUnreceivedPacketsRequest::decode(bytes).unwrap();
+            assert_eq!(parsed.packet_commitment_sequences, [42, 34, 1000]);
+            Ok((Vec::new(), 1))
+        });
+        assert_eq!(reply.status, 200);
+        let invalid = Request {
+            path: "/ibc/core/channel/v1/channels/channel-0/ports/transfer/packet_commitments/1,08,/unreceived_packets",
+            ..request
+        };
+        let reply = handle(&invalid, &mut |_, _, _| {
+            panic!("invalid packet sequence reached dispatch")
+        });
+        assert_eq!(reply.status, 400);
+        assert!(
+            reply.body["message"]
+                .as_str()
+                .unwrap()
+                .contains(r#"parsing "08": invalid syntax"#)
+        );
+    }
+
+    /// Percent decoding preserves the raw Go string even for invalid UTF-8.
+    #[test]
+    fn numeric_path_errors_quote_the_original_bytes() {
+        for (path, quoted) in [
+            ("/cosmos/gov/v1/proposals/%FF", r#""\xff""#),
+            ("/cosmos/gov/v1/proposals/%F4%8F%BF%BF", r#""\U0010ffff""#),
+        ] {
+            let request = Request {
+                method: "GET",
+                path,
+                query: "",
+                height: None,
+                body: &[],
+            };
+            let reply = handle(&request, &mut |_, _, _| {
+                panic!("invalid proposal ID reached dispatch")
+            });
+            assert_eq!(reply.status, 400);
+            assert_eq!(
+                reply.body["message"],
+                format!(
+                    "type mismatch, parameter: proposal_id, error: strconv.ParseUint: parsing {quoted}: invalid syntax"
+                )
+            );
+        }
     }
 
     #[test]

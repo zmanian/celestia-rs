@@ -31,6 +31,7 @@ celestia = [
 workspace = true
 
 [dependencies]
+go-compat-strconv.workspace = true
 go-compat-hex.workspace = true
 cosmos-sdk-coins.workspace = true
 celestia-proto = { path = "../../tier-1-protocol-types/celestia-proto" }
