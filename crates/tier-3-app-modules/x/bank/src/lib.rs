@@ -265,6 +265,11 @@ pub fn spendable_coins(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
 
 /// `subUnlockedCoins`.
 pub fn sub_unlocked_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> {
+    debit_unlocked_coins(ctx, addr, amt)?;
+    emit_spent(ctx, addr, amt)
+}
+
+fn debit_unlocked_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> {
     if !amt.is_valid() {
         return Err(errs::invalid_coins("").wrap(amt.to_string()));
     }
@@ -291,6 +296,10 @@ pub fn sub_unlocked_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Re
             &Coin::with_amount(coin.denom.clone(), new_balance),
         )?;
     }
+    Ok(())
+}
+
+fn emit_spent(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> {
     ctx.events.emit(event(
         "coin_spent",
         [
@@ -559,15 +568,34 @@ pub fn delegate_coins(
     module_addr: &[u8],
     amt: &Coins,
 ) -> Result<()> {
-    if x_auth::get_account(ctx, module_addr)?.is_none() {
-        return Err(errs::unknown_address(format!(
-            "module account {} does not exist",
-            x_auth::bech32(module_addr)?
-        )));
-    }
-    if !amt.is_valid() {
-        return Err(errs::invalid_coins("").wrap(amt.to_string()));
-    }
+    move_stake(
+        ctx,
+        del,
+        module_addr,
+        amt,
+        cosmos_sdk_coins::bank::StakeTransfer::Delegate,
+    )
+}
+
+/// `UndelegateCoins`.
+pub fn undelegate_coins(
+    ctx: &mut Context<'_>,
+    module_addr: &[u8],
+    del: &[u8],
+    amt: &Coins,
+) -> Result<()> {
+    move_stake(
+        ctx,
+        del,
+        module_addr,
+        amt,
+        cosmos_sdk_coins::bank::StakeTransfer::Refund,
+    )
+}
+
+// Delegation can spend locked coins. TrackDelegation needs balances
+// from before the debit to split the funds into free and vesting coins.
+fn debit_delegation(ctx: &mut Context<'_>, del: &[u8], amt: &Coins) -> Result<Coins> {
     let mut balances = Coins::new();
     for coin in amt {
         let balance = get_balance(ctx, del, &coin.denom)?;
@@ -582,36 +610,57 @@ pub fn delegate_coins(
         balances.0.push(balance);
         set_balance(ctx, del, &Coin::with_amount(coin.denom.clone(), rest))?;
     }
-    track_delegation(ctx, del, &balances, amt).map_err(|e| e.wrap("failed to track delegation"))?;
-    ctx.events.emit(event(
-        "coin_spent",
-        [
-            ("spender", x_auth::bech32(del)?),
-            ("amount", amt.to_string()),
-        ],
-    ));
-    add_coins(ctx, module_addr, amt)
+    Ok(balances)
 }
 
-/// `UndelegateCoins`.
-pub fn undelegate_coins(
+fn move_stake(
     ctx: &mut Context<'_>,
-    module_addr: &[u8],
     del: &[u8],
+    module: &[u8],
     amt: &Coins,
+    direction: cosmos_sdk_coins::bank::StakeTransfer,
 ) -> Result<()> {
-    if x_auth::get_account(ctx, module_addr)?.is_none() {
-        return Err(errs::unknown_address(format!(
-            "module account {} does not exist",
-            x_auth::bech32(module_addr)?
-        )));
-    }
-    if !amt.is_valid() {
-        return Err(errs::invalid_coins("").wrap(amt.to_string()));
-    }
-    sub_unlocked_coins(ctx, module_addr, amt)?;
-    track_undelegation(ctx, del, amt).map_err(|e| e.wrap("failed to track undelegation"))?;
-    add_coins(ctx, del, amt)
+    use cosmos_sdk_coins::bank::{self, StakeStep, StakeTransfer};
+    let (from, to) = match direction {
+        StakeTransfer::Delegate => (del, module),
+        StakeTransfer::Refund => (module, del),
+    };
+    let mut balances = Coins::new();
+    bank::transfer_stake(ctx.sdk_version(), direction, |step| match step {
+        StakeStep::ModuleAccount => {
+            if x_auth::get_account(ctx, module)?.is_none() {
+                return Err(errs::unknown_address(format!(
+                    "module account {} does not exist",
+                    x_auth::bech32(module)?
+                )));
+            }
+            Ok(())
+        }
+        StakeStep::Validate => {
+            if !amt.is_valid() {
+                return Err(errs::invalid_coins("").wrap(amt.to_string()));
+            }
+            Ok(())
+        }
+        StakeStep::CheckClawback | StakeStep::BlockBeforeSend | StakeStep::TrackBeforeSend => Err(
+            errs::invalid_request("bank hooks require the Osmosis keeper"),
+        ),
+        StakeStep::Debit => match direction {
+            StakeTransfer::Delegate => {
+                balances = debit_delegation(ctx, from, amt)?;
+                Ok(())
+            }
+            StakeTransfer::Refund => debit_unlocked_coins(ctx, from, amt),
+        },
+        StakeStep::TrackVesting => match direction {
+            StakeTransfer::Delegate => track_delegation(ctx, del, &balances, amt)
+                .map_err(|e| e.wrap("failed to track delegation")),
+            StakeTransfer::Refund => track_undelegation(ctx, del, amt)
+                .map_err(|e| e.wrap("failed to track undelegation")),
+        },
+        StakeStep::Spent => emit_spent(ctx, from, amt),
+        StakeStep::Credit => add_coins(ctx, to, amt),
+    })
 }
 
 fn staking_module_addr(ctx: &mut Context<'_>, module: &str) -> Result<Address> {
@@ -962,6 +1011,48 @@ mod tests {
         }
         assert!(!is_blocked(&gov));
         assert!(is_blocked(&x_auth::module_address("warp")));
+    }
+
+    // Compare the failed message cache with the Go bank keeper. Only
+    // the refund reports its debit before loading the delegator account.
+    #[test]
+    fn stake_event_order_on_missing_delegator() -> Result<()> {
+        let module = [1; 20];
+        let delegator = [2; 20];
+        let amount = Coins(vec![Coin::new("utia", 3)]);
+        for refund in [false, true] {
+            let mut ms = MultiStore::new();
+            ms.mount(STORE_KEY, Kind::Iavl)?;
+            ms.mount(x_auth::STORE_KEY, Kind::Iavl)?;
+            let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+            let account = x_auth::new_account_with_address(&mut ctx, &module)?;
+            x_auth::set_account(&mut ctx, &account)?;
+            let (from, to) = if refund {
+                (module, delegator)
+            } else {
+                (delegator, module)
+            };
+            set_balance(&mut ctx, &from, &Coin::new("utia", 5))?;
+            let result = if refund {
+                undelegate_coins(&mut ctx, &module, &delegator, &amount)
+            } else {
+                delegate_coins(&mut ctx, &delegator, &module, &amount)
+            };
+            assert!(result.is_err());
+            assert_eq!(
+                get_balance(&mut ctx, &from, "utia")?.amount,
+                Amount::from_u64(2)
+            );
+            assert!(get_balance(&mut ctx, &to, "utia")?.is_zero());
+            let events = ctx.events.take();
+            if refund {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].r#type, "coin_spent");
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+        Ok(())
     }
 
     #[test]
