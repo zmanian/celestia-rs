@@ -1078,39 +1078,8 @@ fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
 
 /// `Keeper.Tally` (v0.46): passes, burn deposits, the tally result.
 fn tally(ctx: &mut Context<'_>, p: &v1::Proposal) -> Result<(bool, bool, v1::TallyResult)> {
-    let counted = x_gov::tally::count_votes(ctx, p.id)?;
-    let [quorum, threshold, veto] = tally_params(ctx)?;
-    let result = counted.result();
-    let math = |e: math::MathError| sdk::error::go_panic(e.to_string());
-    let total_bonded = x_staking::validator::total_bonded_tokens(ctx)?;
-    if total_bonded.is_zero() {
-        return Ok((false, false, result));
-    }
-    let percent = counted
-        .total
-        .checked_quo(&total_bonded.to_legacy_dec())
-        .map_err(math)?;
-    if percent < quorum {
-        return Ok((false, false, result));
-    }
-    let non_abstain = counted
-        .total
-        .checked_sub(&counted.results[2])
-        .map_err(math)?;
-    if non_abstain.is_zero() {
-        return Ok((false, false, result));
-    }
-    if counted.results[4]
-        .checked_quo(&counted.total)
-        .map_err(math)?
-        > veto
-    {
-        return Ok((false, true, result));
-    }
-    if counted.results[1].checked_quo(&non_abstain).map_err(math)? > threshold {
-        return Ok((true, false, result));
-    }
-    Ok((false, false, result))
+    let tally = x_gov::tally::tally_legacy(ctx, p.id, tally_params)?;
+    Ok((tally.passes, tally.burn_deposits, tally.result))
 }
 
 /// cosmos-sdk v0.46 gov `EndBlocker`.
