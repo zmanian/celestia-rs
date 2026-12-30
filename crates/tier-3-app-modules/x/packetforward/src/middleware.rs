@@ -375,98 +375,114 @@ fn write_ack_for_forwarded_packet(
     ack: &AckResponse,
     nil_result: bool,
 ) -> Result<()> {
+    use forward::AcknowledgementDisposition as Disposition;
+
     let (_, cap) =
         x_ibc::channel::lookup_module_by_channel(ctx, &ifp.refund_port_id, &ifp.refund_channel_id)
             .map_err(|e| e.wrap("could not retrieve module from port-id"))?;
-    let mut ack = ack.clone();
-    if !ack.success() {
-        if ifp.nonrefundable {
+    let middleware = keeper(ctx);
+    match middleware
+        .acknowledgement_disposition(ack.success(), ifp.nonrefundable)
+        .map_err(plain)?
+    {
+        Disposition::Pass => {}
+        Disposition::RecoverNonrefundable => {
             move_funds_to_user_recoverable_account(ctx, p, data, &ifp)?;
-            let err = match &ack {
-                AckResponse::Error(e) => e.clone(),
-                _ => String::new(),
+            let err = match ack {
+                AckResponse::Error(e) => e.as_str(),
+                _ => "",
             };
-            ack = AckResponse::Result(
-                format!("packet forward failed after point of no return: {err}").into_bytes(),
-            );
-            return write_refund_ack(ctx, &cap, ifp, &ack, false);
+            let result = middleware
+                .nonrefundable_failure_result(&gostr::to_go_bytes(err))
+                .map_err(plain)?;
+            return write_refund_ack(ctx, &cap, ifp, &AckResponse::Result(result), false);
         }
-        let mut full = data.denom.clone();
-        if data.denom.starts_with("ibc/") {
-            full = relay::denom_path_from_hash(ctx, &data.denom)?;
-        }
-        let amount = parse_amount(&data.amount).ok_or_else(|| {
-            plain(format!(
-                "failed to parse amount from packet data for forward refund: {}",
-                data.amount
-            ))
-        })?;
-        let refund = keeper(ctx).refund(
-            (&p.source_port, &p.source_channel),
-            (&ifp.refund_port_id, &ifp.refund_channel_id),
-            &full,
-        );
-        let token = relay::new_coin(&refund.trace.bank_denom(), amount)?;
-        let escrow = x_transfer::escrow_address(&p.source_port, &p.source_channel);
-        let refund_escrow = x_transfer::escrow_address(&ifp.refund_port_id, &ifp.refund_channel_id);
-        let new_token = relay::coins(&token);
-        match refund.action {
-            forward::RefundAction::MoveEscrow => {
-                x_bank::send_coins(ctx, &escrow, &refund_escrow, &new_token).map_err(|e| {
-                    plain(format!(
-                        "failed to send coins from escrow account to refund escrow account: {}",
-                        e.log
-                    ))
-                })?;
-            }
-            forward::RefundAction::BurnEscrow => {
-                x_bank::send_from_account_to_module(
-                    ctx,
-                    &escrow,
-                    x_transfer::MODULE_NAME,
-                    &new_token,
-                )
-                .map_err(|e| {
-                    plain(format!(
-                        "failed to send coins from escrow to module account for burn: {}",
-                        e.log
-                    ))
-                })?;
-                x_bank::burn_coins(ctx, x_transfer::MODULE_NAME, &new_token).map_err(|e| {
-                    sdk::error::go_panic(format!(
-                        "cannot burn coins after a successful send from escrow account to module account: {}",
-                        e.log
-                    ))
-                })?;
-                relay::sub_escrow(ctx, &token)?;
-            }
-            forward::RefundAction::MintToEscrow => {
-                x_bank::mint_coins(ctx, x_transfer::MODULE_NAME, &new_token).map_err(|e| {
-                    plain(format!(
-                        "cannot mint coins to the {} module account: {}",
-                        x_transfer::MODULE_NAME,
-                        e.log
-                    ))
-                })?;
-                x_bank::send_from_module_to_account(
-                    ctx,
-                    x_transfer::MODULE_NAME,
-                    &refund_escrow,
-                    &new_token,
-                )
-                .map_err(|e| {
-                    plain(format!(
-                        "cannot send coins from the {} module to the escrow account {}: {}",
-                        x_transfer::MODULE_NAME,
-                        sdk::address::to_bech32(sdk::address::prefixes().acc, &refund_escrow),
-                        e.log
-                    ))
-                })?;
-                relay::add_escrow(ctx, &token)?;
-            }
+        Disposition::Refund => {
+            let path;
+            let full = if data.denom.starts_with("ibc/") {
+                path = relay::denom_path_from_hash(ctx, &data.denom)?;
+                &path
+            } else {
+                &data.denom
+            };
+            let amount = parse_amount(&data.amount).ok_or_else(|| {
+                plain(format!(
+                    "failed to parse amount from packet data for forward refund: {}",
+                    data.amount
+                ))
+            })?;
+            let outgoing = (p.source_port.as_str(), p.source_channel.as_str());
+            let incoming = (ifp.refund_port_id.as_str(), ifp.refund_channel_id.as_str());
+            let refund = middleware.refund(outgoing, incoming, full);
+            let token = relay::new_coin(&refund.trace.bank_denom(), amount)?;
+            apply_refund(ctx, refund.action, &token, outgoing, incoming)?;
         }
     }
-    write_refund_ack(ctx, &cap, ifp, &ack, nil_result)
+    write_refund_ack(ctx, &cap, ifp, ack, nil_result)
+}
+
+/// Apply the two legs of a refundable forward after resolving the local coin.
+/// The caller writes the acknowledgement in the same cached context.
+pub fn apply_refund(
+    ctx: &mut Context<'_>,
+    action: forward::RefundAction,
+    token: &Coin,
+    outgoing: (&str, &str),
+    incoming: (&str, &str),
+) -> Result<()> {
+    use forward::RefundOperation as Op;
+    use x_transfer::MODULE_NAME;
+
+    let escrow = x_transfer::escrow_address(outgoing.0, outgoing.1);
+    let refund_escrow = x_transfer::escrow_address(incoming.0, incoming.1);
+    let coins = relay::coins(token);
+    action.apply(|op| {
+        let result = match op {
+            Op::MoveEscrow => x_bank::send_coins(ctx, &escrow, &refund_escrow, &coins),
+            Op::SendToModule => {
+                x_bank::send_from_account_to_module(ctx, &escrow, MODULE_NAME, &coins)
+            }
+            Op::Burn => x_bank::burn_coins(ctx, MODULE_NAME, &coins),
+            Op::DecreaseEscrow => relay::sub_escrow(ctx, token),
+            Op::Mint => x_bank::mint_coins(ctx, MODULE_NAME, &coins),
+            Op::PayEscrow => {
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &refund_escrow, &coins)
+            }
+            Op::IncreaseEscrow => relay::add_escrow(ctx, token),
+        };
+        result.map_err(|error| refund_error(op, &refund_escrow, error))
+    })
+}
+
+// Keeper errors include the failed operation. An existing panic propagates
+// unchanged, including one raised by a bank call before its normal return.
+fn refund_error(op: forward::RefundOperation, escrow: &[u8], error: SdkError) -> SdkError {
+    use forward::RefundOperation as Op;
+    if is_panic(&error) {
+        return error;
+    }
+    let log = &error.log;
+    match op {
+        Op::MoveEscrow => plain(format!(
+            "failed to send coins from escrow account to refund escrow account: {log}"
+        )),
+        Op::SendToModule => plain(format!(
+            "failed to send coins from escrow to module account for burn: {log}"
+        )),
+        Op::Burn => sdk::error::go_panic(format!(
+            "cannot burn coins after a successful send from escrow account to module account: {log}"
+        )),
+        Op::Mint => plain(format!(
+            "cannot mint coins to the {} module account: {log}",
+            x_transfer::MODULE_NAME,
+        )),
+        Op::PayEscrow => plain(format!(
+            "cannot send coins from the {} module to the escrow account {}: {log}",
+            x_transfer::MODULE_NAME,
+            sdk::address::to_bech32(sdk::address::prefixes().acc, escrow),
+        )),
+        Op::IncreaseEscrow | Op::DecreaseEscrow => error,
+    }
 }
 
 /// celestia-app v12 `pfmICS4Wrapper`: a PFM error acknowledgement of a
@@ -827,6 +843,28 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Preserve the Go burn boundary without rewriting a nested panic.
+    #[test]
+    fn refund_failures_keep_the_failing_keeper_context() {
+        use forward::RefundOperation as Op;
+        let panic = sdk::error::go_panic("nested bank panic");
+        let err = refund_error(Op::MoveEscrow, &[], panic);
+        assert!(is_panic(&err));
+        assert_eq!(err.log, "nested bank panic");
+        let err = refund_error(Op::Burn, &[], plain("failed"));
+        assert!(is_panic(&err));
+        assert_eq!(
+            err.log,
+            "cannot burn coins after a successful send from escrow account to module account: failed",
+        );
+        let err = refund_error(Op::Mint, &[], plain("failed"));
+        assert!(!is_panic(&err));
+        assert_eq!(
+            err.log,
+            "cannot mint coins to the transfer module account: failed"
+        );
+    }
 
     // A forwarded packet can outlive the active middleware release.
     #[test]
