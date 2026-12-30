@@ -372,12 +372,6 @@ pub fn sub_escrow(ctx: &mut Context<'_>, token: &Coin) -> Result<()> {
     set_total_escrow_for_denom(ctx, &Coin::with_amount(token.denom.clone(), new).to_proto())
 }
 
-/// `escrowToken`.
-fn escrow_token(ctx: &mut Context<'_>, sender: &[u8], escrow: &[u8], token: &Coin) -> Result<()> {
-    x_bank::send_coins(ctx, sender, escrow, &coins(token))?;
-    add_escrow(ctx, token)
-}
-
 // ---------------------------------------------------------------------------
 // MsgTransfer
 // ---------------------------------------------------------------------------
@@ -390,19 +384,26 @@ pub fn take_tokens(
     token: &Coin,
     action: SendAction,
 ) -> Result<()> {
-    match action {
-        SendAction::Escrow(address) => escrow_token(ctx, sender, &address, token),
-        SendAction::Burn => {
-            let amount = coins(token);
-            x_bank::send_from_account_to_module(ctx, sender, MODULE_NAME, &amount)?;
-            x_bank::burn_coins(ctx, MODULE_NAME, &amount).map_err(|e| {
-                sdk::error::go_panic(format!(
-                    "cannot burn coins after a successful send to a module account: {}",
-                    e.log
-                ))
-            })
-        }
-    }
+    use ics20::debit::{Error, Operation};
+
+    let amount = coins(token);
+    action
+        .debit(|op| match op {
+            Operation::Escrow(address) => x_bank::send_coins(ctx, sender, &address, &amount),
+            Operation::IncreaseEscrow => add_escrow(ctx, token),
+            Operation::SendToModule => {
+                x_bank::send_from_account_to_module(ctx, sender, MODULE_NAME, &amount)
+            }
+            Operation::Burn => x_bank::burn_coins(ctx, MODULE_NAME, &amount),
+        })
+        .map_err(|error| match error {
+            Error::Keeper(e) => e,
+            Error::Burn(e) if e.is_panic() => e,
+            Error::Burn(e) => sdk::error::go_panic(format!(
+                "cannot burn coins after a successful send to a module account: {}",
+                e.log
+            )),
+        })
 }
 
 /// `sendTransfer`: returns the packet sequence.
@@ -502,19 +503,30 @@ pub fn transfer(ctx: &mut Context<'_>, msg: &MsgTransfer) -> Result<MsgTransferR
     }
     let sender = acc_address(&msg.sender)?;
     let token_pb = msg.token.clone().unwrap_or_default();
-    let token = Coin::from_proto(&token_pb)?;
-    if x_bank::msgs::is_send_enabled_coins(ctx, &Coins(vec![token.clone()])).is_err() {
-        return Err(errors::send_disabled(&format!(
-            "{} transfers are currently disabled",
-            token.denom
-        )));
-    }
-    if x_bank::is_blocked(&sender) {
-        return Err(ierr::unauthorized(format!(
-            "{} is not allowed to send funds",
-            msg.sender
-        )));
-    }
+    let token = x_ibc::host::DEFAULT_HOST.check_send(
+        ctx,
+        |ctx| {
+            let token = Coin::from_proto(&token_pb)?;
+            x_bank::msgs::is_send_enabled_coins(ctx, &Coins(vec![token.clone()])).map_err(
+                |_| {
+                    errors::send_disabled(&format!(
+                        "{} transfers are currently disabled",
+                        token.denom
+                    ))
+                },
+            )?;
+            Ok(token)
+        },
+        |_| {
+            if x_bank::is_blocked(&sender) {
+                return Err(ierr::unauthorized(format!(
+                    "{} is not allowed to send funds",
+                    msg.sender
+                )));
+            }
+            Ok(())
+        },
+    )?;
     let seq = send_transfer(
         ctx,
         &msg.source_port,
@@ -1009,6 +1021,40 @@ mod tests {
             store.mount(name, Kind::Iavl)?;
         }
         Ok(store)
+    }
+
+    // A bank panic while reducing supply bypasses the IBC burn error wrapper.
+    #[test]
+    fn debit_preserves_a_bank_supply_panic() -> Result<()> {
+        let mut store = credit_stores()?;
+        let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+        let coin = Coin::new("utia", 7);
+        let sender = [7; 20];
+        x_bank::set_balance(&mut ctx, &sender, &coin)?;
+        let error = sdk::error::recover(|| take_tokens(&mut ctx, &sender, &coin, SendAction::Burn))
+            .unwrap_err();
+        assert!(error.is_panic());
+        assert!(error.log.starts_with("negative coin amount"), "{error:?}");
+        Ok(())
+    }
+
+    // A failed debit must leave the cross-channel escrow total untouched.
+    #[test]
+    fn debit_increases_escrow_only_after_a_successful_payment() -> Result<()> {
+        let mut store = credit_stores()?;
+        let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+        let coin = Coin::new("utia", 7);
+        let sender = [7; 20];
+        let escrow = crate::escrow_address("transfer", "channel-2");
+        let action = SendAction::Escrow(escrow);
+        add_escrow(&mut ctx, &Coin::new("utia", 11))?;
+        assert!(take_tokens(&mut ctx, &sender, &coin, action).is_err());
+        assert_eq!(get_total_escrow_for_denom(&mut ctx, "utia")?.amount, "11");
+        x_bank::set_balance(&mut ctx, &sender, &coin)?;
+        take_tokens(&mut ctx, &sender, &coin, action)?;
+        assert_eq!(x_bank::get_balance(&mut ctx, &escrow, "utia")?, coin);
+        assert_eq!(get_total_escrow_for_denom(&mut ctx, "utia")?.amount, "18");
+        Ok(())
     }
 
     // Escrow is local to the destination on receipt and the source on refund.
