@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+go-compat-binary.workspace = true
 cosmos-sdk-types.workspace = true
 gostr = { path = "../gostr" }
 base64 = "0.23"

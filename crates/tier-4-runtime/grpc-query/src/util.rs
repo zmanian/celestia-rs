@@ -64,39 +64,7 @@ pub fn bech32(prefix: &str, bz: &[u8]) -> String {
 
 /// Go `hex.DecodeString` with its error strings.
 pub fn go_hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    fn nib(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    }
-    let invalid = |c: u8| {
-        let ch = char::from(c);
-        let printed = if gostr::is_print(ch) {
-            format!(" '{ch}'")
-        } else {
-            String::new()
-        };
-        format!("encoding/hex: invalid byte: U+{c:04X}{printed}")
-    };
-    let b = &gostr::to_go_bytes(s);
-    let mut out = Vec::with_capacity(b.len() / 2);
-    let mut j = 1;
-    while j < b.len() {
-        let hi = nib(b[j - 1]).ok_or_else(|| invalid(b[j - 1]))?;
-        let lo = nib(b[j]).ok_or_else(|| invalid(b[j]))?;
-        out.push(hi << 4 | lo);
-        j += 2;
-    }
-    if b.len() % 2 == 1 {
-        if nib(b[j - 1]).is_none() {
-            return Err(invalid(b[j - 1]));
-        }
-        return Err("encoding/hex: odd length hex string".into());
-    }
-    Ok(out)
+    go_compat_hex::decode(&gostr::to_go_bytes(s)).map_err(|error| error.to_string())
 }
 
 /// `sdk.ValidateDenom` as a `codes.InvalidArgument` status.

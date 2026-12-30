@@ -104,20 +104,8 @@ struct BytesValue {
 }
 
 /// Append a protobuf uvarint.
-pub fn put_uvarint(buf: &mut Vec<u8>, mut v: u64) {
-    while v >= 0x80 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "truncation intended: low 7 bits plus continuation bit"
-        )]
-        buf.push((v as u8) | 0x80);
-        v >>= 7;
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "v is below 0x80 here, so it fits in a byte"
-    )]
-    buf.push(v as u8);
+pub fn put_uvarint(buf: &mut Vec<u8>, value: u64) {
+    buf.extend(go_compat_binary::uvarint_bytes(value));
 }
 
 /// Length-delimited protobuf encoding (`protoio.NewDelimitedWriter`).
@@ -140,20 +128,14 @@ fn uvarint_overflow() -> io::Error {
 /// Read a uvarint byte by byte (Go's `binary.ReadUvarint`); returns the value
 /// and the number of bytes consumed.
 pub async fn read_uvarint<R: ByteRead + ?Sized>(r: &mut R) -> io::Result<(u64, usize)> {
-    let mut x: u64 = 0;
-    let mut s: u32 = 0;
-    for i in 0..10 {
-        let mut b = [0u8; 1];
-        r.read_exact_bytes(&mut b).await?;
-        let b = b[0];
-        if b < 0x80 {
-            if i == 9 && b > 1 {
-                return Err(uvarint_overflow());
-            }
-            return Ok((x | (u64::from(b) << s), i + 1));
+    let mut decoder = go_compat_binary::UvarintDecoder::new();
+    for _ in 0..go_compat_binary::MAX_VARINT_LEN64 {
+        let mut byte = [0u8; 1];
+        r.read_exact_bytes(&mut byte).await?;
+        match decoder.push(byte[0]) {
+            std::ops::ControlFlow::Continue(next) => decoder = next,
+            std::ops::ControlFlow::Break(result) => return result.map_err(|_| uvarint_overflow()),
         }
-        x |= u64::from(b & 0x7f) << s;
-        s += 7;
     }
     Err(uvarint_overflow())
 }

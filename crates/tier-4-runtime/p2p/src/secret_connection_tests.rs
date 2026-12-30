@@ -706,6 +706,13 @@ async fn uvarint_and_delimited_limits() {
     assert_eq!(max.len(), 10);
     assert_eq!(read(max.clone()).await.unwrap(), (u64::MAX, 10));
     assert_eq!(read(vec![0]).await.unwrap(), (0, 1));
+    // Stream overflow leaves the start of the next frame untouched.
+    let mut overflow = [0x80; 11];
+    overflow[10] = 42;
+    let mut source = Plain(overflow.as_slice());
+    let error = read_uvarint(&mut source).await.unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    assert_eq!(source.0, &[42]);
     // An eleventh byte, or more than one bit in the tenth.
     for bad in [vec![0x80; 11], {
         let mut v = vec![0xff; 9];

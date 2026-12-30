@@ -245,32 +245,13 @@ pub(crate) fn calculate(proof: &CommitmentProof) -> R<Vec<u8>> {
     calculate_existence(&exist, None).map_err(Fail::Err)
 }
 
-/// `binary.ReadUvarint` on a byte reader.
-fn read_uvarint(r: &mut &[u8]) -> core::result::Result<u64, String> {
-    let mut x = 0u64;
-    let mut s = 0u32;
-    for i in 0..10 {
-        let Some((&b, rest)) = r.split_first() else {
-            return Err(if i > 0 { "unexpected EOF" } else { "EOF" }.into());
-        };
-        *r = rest;
-        if b < 0x80 {
-            if i == 9 && b > 1 {
-                return Err("binary: varint overflows a 64-bit integer".into());
-            }
-            return Ok(x | (u64::from(b) << s));
-        }
-        x |= u64::from(b & 0x7f) << s;
-        s += 7;
-    }
-    Err("binary: varint overflows a 64-bit integer".into())
-}
-
-/// `binary.ReadVarint` (zig-zag).
-fn read_varint(r: &mut &[u8]) -> core::result::Result<i64, String> {
-    let ux = read_uvarint(r)?;
-    let x = i64::try_from(ux >> 1).unwrap_or_default();
-    Ok(if ux & 1 == 0 { x } else { !x })
+/// Go's streamed signed varint with the proof reader's diagnostic.
+fn read_varint(input: &mut &[u8]) -> core::result::Result<i64, String> {
+    go_compat_binary::read_varint(|| {
+        Ok::<_, core::convert::Infallible>(input.split_off_first().copied())
+    })
+    .map(|(value, _)| value)
+    .map_err(|error| error.to_string())
 }
 
 /// `validateIavlOps`.

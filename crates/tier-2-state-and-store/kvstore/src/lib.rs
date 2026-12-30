@@ -18,8 +18,8 @@ pub use iavl::{CommitInfo, Hash, Version};
 
 pub mod unwind;
 
-pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig, MeteredCursor, StoreCharge};
-use cosmos_sdk_gas::{ChargeError, TransactionGas};
+use cosmos_sdk_gas::TransactionGas;
+pub use cosmos_sdk_gas::{BlockGas, ChargeError, Gas, GasConfig, MeteredCursor, StoreCharge};
 
 /// Result alias for key/value store helpers.
 pub type Result<T> = core::result::Result<T, Error>;
@@ -834,6 +834,31 @@ impl GasMeter {
         self.consume(charge.amount.ok_or(Error::GasOverflow)?, descriptor)
     }
 
+    /// Bill a deferred keeper charge at the recorded recovery point.
+    /// The first excess starts unwinding. A later charge can still update
+    /// the recovered descriptor and total, as in a wasmd limited dispatch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK meter's overflow or limit error for this charge.
+    pub fn consume_deferred(
+        &mut self,
+        amount: Gas,
+        descriptor: &'static str,
+    ) -> core::result::Result<(), ChargeError> {
+        if unwind::panicking() {
+            return Ok(());
+        }
+        if let Some(charges) = &mut self.charges {
+            charges.push((amount, descriptor));
+        }
+        let charged = self.meter.consume_deferred(amount, descriptor);
+        if matches!(charged, Err(ChargeError::OutOfGas { first: true, .. })) {
+            unwind::raise_out_of_gas();
+        }
+        charged
+    }
+
     /// Consume gas, returning an error if the finite limit is exceeded.
     pub fn consume(&mut self, amount: Gas, descriptor: &'static str) -> Result<()> {
         // Go stopped at the panic: nothing after it consumes gas.
@@ -1001,6 +1026,48 @@ mod tests {
         let mut inf = GasMeter::infinite();
         assert!(inf.consume(u64::MAX / 2, "x").is_ok());
         assert!(inf.first_out_of_gas().is_none());
+    }
+
+    /// A second, deferred charge during recovery replaces the receipt,
+    /// while an ordinary attempted charge leaves that receipt alone.
+    #[test]
+    fn deferred_charge_replaces_recovered_usage_without_a_second_unwind() {
+        use super::ChargeError;
+        use crate::unwind::{Unwind, scope};
+
+        let mut meter = GasMeter::new(10);
+        meter.record_charges();
+        let (first, event) = scope(|| meter.consume_deferred(12, "returned child"));
+        assert_eq!(event, Some(Unwind::OutOfGas));
+        assert!(matches!(
+            first,
+            Err(ChargeError::OutOfGas {
+                first: true,
+                consumed: 12,
+                ..
+            })
+        ));
+        assert!(meter.consume(100, "after panic").is_err());
+        let (second, event) = scope(|| meter.consume_deferred(3, "deferred cap"));
+        assert_eq!(event, None);
+        assert!(matches!(
+            second,
+            Err(ChargeError::OutOfGas {
+                first: false,
+                consumed: 15,
+                ..
+            })
+        ));
+        assert_eq!(meter.first_out_of_gas(), Some(("deferred cap", 15)));
+        assert_eq!(meter.consumed(), 15);
+        assert_eq!(
+            meter.take_charges(),
+            [
+                (12, "returned child"),
+                (100, "after panic"),
+                (3, "deferred cap")
+            ]
+        );
     }
 
     /// Only the first excess charge triggers unwinding. The trace records all

@@ -293,42 +293,7 @@ impl BlobConfig {
 
 /// Go `encoding/hex.DecodeString`, with Go's error text.
 pub fn go_hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    fn val(c: u8) -> Option<u8> {
-        match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        }
-    }
-    fn invalid(c: u8) -> String {
-        // %#U of rune(c): the quoted character only when printable.
-        let printable = (0x20..=0x7e).contains(&c) || ((0xa1..=0xff).contains(&c) && c != 0xad);
-        if printable {
-            format!(
-                "encoding/hex: invalid byte: U+{:04X} '{}'",
-                c,
-                char::from(c)
-            )
-        } else {
-            format!("encoding/hex: invalid byte: U+{c:04X}")
-        }
-    }
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.as_chunks::<2>().0 {
-        let hi = val(pair[0]).ok_or_else(|| invalid(pair[0]))?;
-        let lo = val(pair[1]).ok_or_else(|| invalid(pair[1]))?;
-        out.push((hi << 4) | lo);
-    }
-    if b.len() % 2 == 1 {
-        let last = b[b.len() - 1];
-        if val(last).is_none() {
-            return Err(invalid(last));
-        }
-        return Err("encoding/hex: odd length hex string".into());
-    }
-    Ok(out)
+    go_compat_hex::decode(s.as_bytes()).map_err(|error| error.to_string())
 }
 
 /// `Commitment`: a 32-byte blob commitment (`rsema1d.Commitment`).

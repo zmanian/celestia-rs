@@ -1067,6 +1067,21 @@ mod tests {
     }
 
     #[test]
+    fn hex_address_error_omits_nonprintable_byte() {
+        // The pinned hyperlane-cosmos v1.3.3 util.DecodeHexAddress checks
+        // the byte length first, then returns encoding/hex.DecodeString's error.
+        let address = format!("0x{}\n", "0".repeat(63));
+        assert_eq!(
+            hex_plain(&address).map_err(|err| err.go_error_string()),
+            Err("encoding/hex: invalid byte: U+000A".into())
+        );
+        assert_eq!(
+            hex_plain("0x\n").map_err(|err| err.go_error_string()),
+            Err("invalid hex address length".into())
+        );
+    }
+
+    #[test]
     fn go_strings() {
         assert_eq!(go_quote("a\"b"), "\"a\\\"b\"");
         assert_eq!(
