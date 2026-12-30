@@ -1,10 +1,8 @@
 //! `Keeper.Tally` (staking-weighted vote tally).
 
-use std::collections::BTreeMap;
-
 use celestia_proto::cosmos::gov::v1::{Proposal, TallyResult, WeightedVoteOption};
 use cosmos_sdk_coins::governance::{
-    CountError, Tally as VoteTally, TallyParams, ValidatorPower, defer_vote_removal,
+    CountError, Tally as VoteTally, TallyParams, ValidatorPower, VoteCounter, defer_vote_removal,
 };
 use math::LegacyDec;
 use sdk::version::{CosmosSdk, SdkVersion};
@@ -28,21 +26,11 @@ pub struct Tally {
     pub result: TallyResult,
 }
 
-struct ValGovInfo {
-    power: ValidatorPower,
-    vote: Vec<WeightedVoteOption>,
-}
-
-fn add_weighted(
-    tally: &mut VoteTally,
-    power: &LegacyDec,
-    options: &[WeightedVoteOption],
-) -> Result<()> {
-    let votes = options.iter().map(|o| (o.option, o.weight.as_str()));
-    tally.record(power, votes).map_err(|e| match e {
+fn count_error(error: CountError) -> sdk::SdkError {
+    match error {
         CountError::Arithmetic(err) => math_err(err),
-        CountError::UnknownChoice(_) => sdk::error::go_panic(e.to_string()),
-    })
+        CountError::UnknownChoice(_) => sdk::error::go_panic(error.to_string()),
+    }
 }
 
 /// Stake-weighted votes before the deposit and approval decisions.
@@ -87,26 +75,23 @@ impl Counted {
 
 /// Count the proposal's votes and remove them in the executing SDK's order.
 pub fn count_votes(ctx: &mut Context<'_>, proposal_id: u64) -> Result<Counted> {
-    let mut tally = VoteTally::default();
     // Go keys `currValidators` by the operator address string exactly as stored
     // (`validator.GetOperator()`), not by its decoded bytes. A validator whose
     // stored operator address is valid Bech32 in a non-canonical form (e.g. all
     // uppercase) therefore only matches lookups using that exact string. Mirror
     // that, and skip validators whose operator address fails to decode.
-    let mut vals: BTreeMap<String, ValGovInfo> = BTreeMap::new();
-    for v in x_staking::store::get_bonded_validators_by_power(ctx)? {
-        if v.operator().is_err() {
-            continue;
-        }
-        vals.insert(
-            v.operator_address.clone(),
-            ValGovInfo {
-                power: ValidatorPower::new(v.tokens, v.delegator_shares),
-                vote: Vec::new(),
-            },
-        );
-    }
-
+    let bonded = x_staking::store::get_bonded_validators_by_power(ctx)?
+        .into_iter()
+        .filter(|v| v.operator().is_ok())
+        .map(|v| {
+            (
+                v.operator_address,
+                ValidatorPower::new(v.tokens, v.delegator_shares),
+            )
+        });
+    let mut counter = VoteCounter::new(bonded, |o: &WeightedVoteOption| {
+        (o.option, o.weight.as_str())
+    });
     let prefix = cosmos_sdk_store::governance::votes(proposal_id);
     let defer = defer_vote_removal(ctx.sdk_version());
     let mut pending = Vec::new();
@@ -118,19 +103,16 @@ pub fn count_votes(ctx: &mut Context<'_>, proposal_id: u64) -> Result<Counted> {
             // Go: `ValidatorAddressCodec().BytesToString(voter)`, i.e. the canonical
             // lowercase valoper string.
             let voter_val = x_staking::addr::val_to_string(&voter)?;
-            if let Some(val) = vals.get_mut(&voter_val) {
-                val.vote.clone_from(&vote.options);
-            }
             let mut dit =
                 ctx.prefix_iter(x_staking::STORE_KEY, &x_staking::keys::delegations(&voter))?;
             while let Some((_, dv)) = dit.next(ctx)? {
                 let d = x_staking::types::Delegation::decode(&dv)?;
                 // Go: `currValidators[delegation.GetValidatorAddr()]`, a string lookup.
-                if let Some(val) = vals.get_mut(&d.validator_address) {
-                    let power = val.power.delegate(&d.shares).map_err(math_err)?;
-                    add_weighted(&mut tally, &power, &vote.options)?;
-                }
+                counter
+                    .record_delegation(&d.validator_address, &d.shares, &vote.options)
+                    .map_err(count_error)?;
             }
+            counter.record_validator(&voter_val, vote.options);
             if defer {
                 pending.push(key);
             } else {
@@ -143,16 +125,7 @@ pub fn count_votes(ctx: &mut Context<'_>, proposal_id: u64) -> Result<Counted> {
         ctx.delete(STORE_KEY, &key)?;
     }
 
-    // Go iterates a map here; the result is order-independent because each
-    // validator's power is computed on its own and only summed.
-    for val in vals.values() {
-        if val.vote.is_empty() {
-            continue;
-        }
-        let power = val.power.remaining().map_err(math_err)?;
-        add_weighted(&mut tally, &power, &val.vote)?;
-    }
-    Ok(Counted(tally))
+    Ok(Counted(counter.finish().map_err(count_error)?))
 }
 
 /// v0.46 reads the parameters from the legacy parameter subspace and
