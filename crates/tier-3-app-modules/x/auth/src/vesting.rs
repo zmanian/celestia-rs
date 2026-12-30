@@ -6,7 +6,7 @@
 
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::vesting::v1beta1 as pb;
-use cosmos_sdk_coins::vesting::{self, Amounts, BalanceError, Delegated, DelegatedCoins, Schedule};
+use cosmos_sdk_coins::vesting::{self, Amounts, BalanceError, DelegatedCoins, Schedule};
 use protobuf_wkt::Timestamp;
 use sdk::coins::{Coin, Coins};
 use sdk::{Result, SdkError};
@@ -145,19 +145,17 @@ pub fn locked_coins(acc: &Account, now: &Timestamp) -> Result<Option<Coins>> {
 fn track(
     base: &mut pb::BaseVestingAccount,
     amount: &Coins,
-    change: impl FnMut(&Delegated, &Coin) -> Result<Delegated>,
+    change: impl FnOnce(Amounts, Amounts) -> std::result::Result<DelegatedCoins, vesting::TrackingError>,
 ) -> Result<()> {
     if amount.is_empty() {
         return Ok(());
     }
-    // Decode each collection once. Assemble the two sorted SDK coin sets
-    // only after every denomination has passed its balance checks.
-    let tracked = DelegatedCoins::track(
+    // Publish both balances together, after every denomination succeeds.
+    let tracked = change(
         amounts(&base.delegated_vesting)?,
         amounts(&base.delegated_free)?,
-        amount.iter().map(|coin| (coin.denom.as_str(), coin)),
-        change,
-    )?;
+    )
+    .map_err(|e| panic(e.to_string()))?;
     (base.delegated_vesting, base.delegated_free) =
         tracked.into_coins(|denom, value| Coin::with_amount(denom, value).to_proto());
     Ok(())
@@ -174,14 +172,10 @@ pub fn track_delegation(
     let Some(base) = base_vesting_mut(acc) else {
         return Ok(());
     };
-    track(base, amount, |state, coin| {
-        state
-            .delegate(
-                &balance.amount_of(&coin.denom),
-                &unvested.amount_of(&coin.denom),
-                &coin.amount,
-            )
-            .map_err(|e| panic(e.to_string()))
+    track(base, amount, |vesting, free| {
+        DelegatedCoins::delegate(vesting, free, &balance.0, &unvested.0, &amount.0, |coin| {
+            (&coin.denom, &coin.amount)
+        })
     })
 }
 
@@ -190,10 +184,14 @@ pub fn track_undelegation(acc: &mut Account, amount: &Coins) -> Result<()> {
     let Some(base) = base_vesting_mut(acc) else {
         return Ok(());
     };
-    track(base, amount, |state, coin| {
-        state
-            .undelegate(&coin.amount)
-            .map_err(|e| panic(e.to_string()))
+    track(base, amount, |vesting, free| {
+        DelegatedCoins::undelegate(
+            vesting,
+            free,
+            amount
+                .iter()
+                .map(|coin| (coin.denom.as_str(), &coin.amount)),
+        )
     })
 }
 
@@ -450,6 +448,21 @@ mod tests {
             err.log,
             "invalid coin set 2utia,3utia: duplicate denomination utia"
         );
+        Ok(())
+    }
+    // A late failure must leave both delegated lists exactly as they started.
+    #[test]
+    fn shared_coins_reject_a_partial_delegation() -> Result<()> {
+        let mut account = Account::DelayedVesting(pb::DelayedVestingAccount {
+            base_vesting_account: Some(bva(10, 100)),
+        });
+        track_delegation(&mut account, &ts(1), &utia(20), &utia(12))?;
+        let before = base_vesting(&account).cloned();
+        let balances = Coins(vec![Coin::new("utia", 8), Coin::new("uzzz", 1)]);
+        let payments = Coins(vec![Coin::new("utia", 1), Coin::new("uzzz", 2)]);
+        let rejected = track_delegation(&mut account, &ts(2), &balances, &payments);
+        assert!(rejected.is_err());
+        assert_eq!(base_vesting(&account), before.as_ref());
         Ok(())
     }
 }

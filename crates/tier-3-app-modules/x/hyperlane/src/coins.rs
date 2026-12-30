@@ -156,13 +156,7 @@ impl Coins {
     /// `IsAllGTE`.
     #[must_use]
     pub fn is_all_gte(&self, other: &Self) -> bool {
-        if other.0.is_empty() {
-            return true;
-        }
-        if self.0.is_empty() {
-            return false;
-        }
-        other.0.iter().all(|b| b.amount <= self.amount_of(&b.denom))
+        sdk::coins::integer::is_all_gte(&self.0, &other.0, |c| (&c.denom, &c.amount))
     }
 
     /// `IsAllGT`: every denom of `other` is in `self` (`DenomsSubsetOf`)
@@ -170,30 +164,13 @@ impl Coins {
     /// an empty `other`.
     #[must_use]
     pub fn is_all_gt(&self, other: &Self) -> bool {
-        if self.0.is_empty() {
-            return false;
-        }
-        if other.0.is_empty() {
-            return true;
-        }
-        if other.0.len() > self.0.len()
-            || other.0.iter().any(|c| self.amount_of(&c.denom).is_zero())
-        {
-            return false;
-        }
-        other.0.iter().all(|b| self.amount_of(&b.denom) > b.amount)
+        sdk::coins::integer::is_all_gt(&self.0, &other.0, |c| (&c.denom, &c.amount))
     }
 
     /// `IsAnyGT`.
     #[must_use]
     pub fn is_any_gt(&self, other: &Self) -> bool {
-        if other.0.is_empty() {
-            return false;
-        }
-        self.0.iter().any(|c| {
-            let amt = other.amount_of(&c.denom);
-            c.amount > amt && !amt.is_zero()
-        })
+        sdk::coins::integer::is_any_gt(&self.0, &other.0, |c| (&c.denom, &c.amount))
     }
 }
 
@@ -303,5 +280,19 @@ mod tests {
             "invalid coin set 2utia,3utia: duplicate denomination utia"
         );
         Ok(())
+    }
+    // Raw comparisons use Go's midpoint for duplicates and treat zero
+    // amounts differently in the "all" and "any" predicates.
+    #[test]
+    fn shared_coins_preserve_the_go_comparison_order() {
+        let left = Coins(vec![c("utia", 8), c("utia", 2), c("utia", 7)]);
+        let right = Coins(vec![c("utia", 3)]);
+        assert!(!left.is_all_gt(&right));
+        assert!(!left.is_all_gte(&right));
+        assert!(left.is_any_gt(&right));
+        let absent = Coins(vec![c("uother", 0)]);
+        assert!(left.is_all_gte(&absent));
+        assert!(!left.is_all_gt(&absent));
+        assert!(!left.is_any_gt(&Coins(vec![c("utia", 0)])));
     }
 }
