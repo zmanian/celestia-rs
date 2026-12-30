@@ -2,61 +2,32 @@
 
 use celestia_proto::ibc::applications::transfer::v1::DenomTrace;
 
-/// Default port ID.
-pub const PORT_ID: &str = "transfer";
-/// ICS-20 version.
-pub const VERSION: &str = "ics20-1";
-/// IBC denom prefix.
-pub const DENOM_PREFIX: &str = "ibc";
-/// Key of the bound port ID.
-pub const PORT_KEY: &[u8] = &[0x01];
-/// Prefix of denom traces.
-pub const DENOM_TRACE_KEY: &[u8] = &[0x02];
-/// Params key.
-pub const PARAMS_KEY: &[u8] = b"params";
-/// Prefix of total escrow amounts.
-pub const KEY_TOTAL_ESCROW_PREFIX: &str = "totalEscrowForDenom";
+pub use cosmos_sdk_ibc::transfer::{
+    DENOM_PREFIX, DENOM_TRACE_KEY, KEY_TOTAL_ESCROW_PREFIX, PARAMS_KEY, PORT_ID, PORT_KEY, Trace,
+    VERSION, escrow_address, is_valid_channel_id, receiver_chain_is_source, sender_chain_is_source,
+    total_escrow_for_denom_key,
+};
 
-/// `TotalEscrowForDenomKey`: `totalEscrowForDenom/<denom>`.
+/// Celestia's ibc-go v8 treats client IDs as part of the base denomination.
 #[must_use]
-pub fn total_escrow_for_denom_key(denom: &str) -> Vec<u8> {
-    format!("{KEY_TOTAL_ESCROW_PREFIX}/{denom}").into_bytes()
+pub fn split_denom(raw: &str) -> Trace<'_> {
+    cosmos_sdk_ibc::IbcGo::V8.parse_denom(raw)
 }
 
-/// `GetEscrowAddress`: `sha256("ics20-1" || 0x00 || "<port>/<channel>")[:20]`.
-#[must_use]
-pub fn escrow_address(port_id: &str, channel_id: &str) -> [u8; 20] {
-    let mut pre = VERSION.as_bytes().to_vec();
-    pre.push(0);
-    pre.extend_from_slice(format!("{port_id}/{channel_id}").as_bytes());
-    let h = hash::sha256(&pre);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&h[..20]);
-    out
-}
-
-/// `DenomTrace.GetFullDenomPath`.
+/// Complete trace path, including any slashes in the base denom.
 #[must_use]
 pub fn full_denom_path(t: &DenomTrace) -> String {
-    if t.path.is_empty() {
-        t.base_denom.clone()
-    } else {
-        format!("{}/{}", t.path, t.base_denom)
-    }
+    cosmos_sdk_ibc::transfer::full_denom_path(&t.path, &t.base_denom)
 }
 
-/// `DenomTrace.Hash`: sha256 of the full denom path.
+/// SHA-256 of the full denomination path.
 #[must_use]
 pub fn denom_trace_hash(t: &DenomTrace) -> [u8; 32] {
-    hash::sha256(full_denom_path(t).as_bytes())
+    cosmos_sdk_ibc::transfer::denom_trace_hash(&t.path, &t.base_denom)
 }
 
-/// `DenomTrace.IBCDenom`: `ibc/<HASH>` for traced denoms, else the base.
+/// Local base denomination or uppercase IBC voucher.
 #[must_use]
 pub fn ibc_denom(t: &DenomTrace) -> String {
-    if t.path.is_empty() {
-        return t.base_denom.clone();
-    }
-    let hex = hex::encode_upper(denom_trace_hash(t));
-    format!("{DENOM_PREFIX}/{hex}")
+    cosmos_sdk_ibc::transfer::ibc_denom(&t.path, &t.base_denom)
 }

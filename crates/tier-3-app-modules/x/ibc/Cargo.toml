@@ -13,6 +13,10 @@ publish = false
 workspace = true
 
 [dependencies]
+go-compat-binary.workspace = true
+cosmos-sdk-ibc.workspace = true
+base64 = "0.22"
+cosmos-sdk-json.workspace = true
 txdecode = { path = "../../txdecode" }
 ibc-types = { path = "../../../tier-1-protocol-types/ibc-types" }
 gostr = { path = "../../../tier-0-primitives/gostr" }

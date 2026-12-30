@@ -2,10 +2,30 @@
 
 use celestia_proto::ibc::core::client::v1::Height;
 
+pub use cosmos_sdk_ibc::HeightError;
+
+/// Parse a host height with the ICS-02 decimal and separator rules.
+///
+/// # Errors
+/// Returns the first format or component error reported by ibc-go.
+pub fn parse(text: &str) -> Result<Height, HeightError> {
+    let h = text.parse::<cosmos_sdk_ibc::Height>()?;
+    Ok(Height {
+        revision_number: h.revision_number,
+        revision_height: h.revision_height,
+    })
+}
+
+/// Project a protobuf height into the shared client operations.
+#[must_use]
+pub fn parts(h: &Height) -> cosmos_sdk_ibc::Height {
+    cosmos_sdk_ibc::Height::new(h.revision_number, h.revision_height)
+}
+
 /// `Height.Compare` (revision number first).
 #[must_use]
 pub fn cmp(a: &Height, b: &Height) -> std::cmp::Ordering {
-    (a.revision_number, a.revision_height).cmp(&(b.revision_number, b.revision_height))
+    parts(a).cmp(&parts(b))
 }
 
 /// `LT`.
@@ -35,7 +55,7 @@ pub fn gte(a: &Height, b: &Height) -> bool {
 /// `IsZero`.
 #[must_use]
 pub fn is_zero(h: &Height) -> bool {
-    h.revision_number == 0 && h.revision_height == 0
+    parts(h).is_zero()
 }
 
 /// `Timeout.Elapsed` / packet timeout check: a zero height or timestamp
@@ -48,7 +68,10 @@ pub fn timeout_elapsed(
     height: &Height,
     timestamp: u64,
 ) -> bool {
-    let height_elapsed = !is_zero(timeout_height) && gte(height, timeout_height);
-    let ts_elapsed = timeout_timestamp != 0 && timestamp >= timeout_timestamp;
-    height_elapsed || ts_elapsed
+    cosmos_sdk_ibc::packet::timeout_elapsed(
+        parts(timeout_height),
+        timeout_timestamp,
+        parts(height),
+        timestamp,
+    )
 }

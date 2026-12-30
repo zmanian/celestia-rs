@@ -44,34 +44,22 @@ pub fn track_historical_info(ctx: &mut Context<'_>) -> Result<()> {
 
 /// `TrackHistoricalInfo` with the given block header.
 fn track_historical_info_with(ctx: &mut Context<'_>, header: Header) -> Result<()> {
-    let entries = i64::from(store::historical_entries(ctx)?);
-    let mut i = ctx.header.height - entries;
-    while i >= 0 {
-        if store::get_historical_info(ctx, i)?.is_none() {
-            break;
-        }
-        let key = store::historical_info_key(ctx, i);
-        ctx.delete(STORE_KEY, &key)?;
-        i -= 1;
-    }
-    if entries == 0 {
+    let Some(key) = store::prune_history(ctx)? else {
         return Ok(());
-    }
-    let mut vals = store::get_last_validators(ctx)?;
+    };
+    let vals = store::get_last_validators(ctx)?;
     // ValidatorsByVotingPower: power descending, then consensus address.
     let mut keyed = Vec::with_capacity(vals.len());
-    for v in vals.drain(..) {
+    for v in vals {
         let p = v.consensus_power()?;
         let a = v.cons_addr().unwrap_or_default();
         keyed.push((p, a, v));
     }
-    keyed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    cosmos_sdk_store::staking::sort_historical_validators(&mut keyed, |v| (v.0, &v.1));
     let hi = pb::HistoricalInfo {
         header: Some(header),
         valset: keyed.into_iter().map(|(_, _, v)| v.to_proto()).collect(),
     };
-    let h = ctx.header.height;
-    let key = store::historical_info_key(ctx, h);
     ctx.set(STORE_KEY, key, hi.encode_to_vec())
 }
 

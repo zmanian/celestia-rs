@@ -4,20 +4,15 @@ use cosmos_sdk_store::staking;
 pub use cosmos_sdk_store::staking::{
     DELEGATION, DELEGATION_BY_VAL_INDEX, HISTORICAL_INFO, LAST_TOTAL_POWER, LAST_VALIDATOR_POWER,
     PARAMS, REDELEGATION, REDELEGATION_BY_VAL_DST_INDEX, REDELEGATION_BY_VAL_SRC_INDEX,
-    REDELEGATION_QUEUE, UNBONDING_DELEGATION, UNBONDING_DELEGATION_BY_VAL_INDEX, UNBONDING_INDEX,
-    UNBONDING_QUEUE, VALIDATOR_UPDATES, VALIDATORS, VALIDATORS_BY_CONS_ADDR,
-    VALIDATORS_BY_POWER_INDEX, unbonding_index,
+    REDELEGATION_QUEUE, UNBONDING_DELEGATION, UNBONDING_DELEGATION_BY_VAL_INDEX, UNBONDING_ID,
+    UNBONDING_INDEX, UNBONDING_QUEUE, UNBONDING_TYPE, VALIDATOR_QUEUE, VALIDATOR_UPDATES,
+    VALIDATORS, VALIDATORS_BY_CONS_ADDR, VALIDATORS_BY_POWER_INDEX, unbonding_index,
+    unbonding_type,
 };
 use protobuf_wkt::Timestamp;
 use sdk::codec::length_prefixed as lp;
 use sdk::version::StoreLayout;
 
-/// Unbonding ID counter.
-pub const UNBONDING_ID: &[u8] = &[0x37];
-/// Unbonding operation type by ID.
-pub const UNBONDING_TYPE: u8 = 0x39;
-/// Validator queue.
-pub const VALIDATOR_QUEUE: u8 = 0x43;
 /// Lazy migration cursor for the delegations-by-validator index.
 pub const NEXT_MIGRATE_DELEGATIONS_BY_VALIDATOR_INDEX: &[u8] = &[0x81];
 /// Lazy migration cursor for historical info keys.
@@ -119,10 +114,16 @@ pub fn ubd(del: &[u8], val: &[u8]) -> Vec<u8> {
     staking::unbonding(&lp(del), &lp(val))
 }
 
+/// The unbonding record followed by its validator indexes in keeper order.
+#[must_use]
+pub fn unbonding_keys(del: &[u8], val: &[u8]) -> staking::RecordKeys<1> {
+    staking::unbonding_keys(&lp(del), &lp(val))
+}
+
 /// `GetUBDsByValIndexKey`.
 #[must_use]
 pub fn ubds_by_val(val: &[u8]) -> Vec<u8> {
-    cat(UNBONDING_DELEGATION_BY_VAL_INDEX, &[&lp(val)])
+    staking::ValidatorIndex::Unbonding.prefix(&lp(val))
 }
 
 /// `GetUBDByValIndexKey`.
@@ -134,11 +135,7 @@ pub fn ubd_by_val(del: &[u8], val: &[u8]) -> Vec<u8> {
 /// `GetUBDKeyFromValIndexKey`.
 #[must_use]
 pub fn ubd_from_val_index(key: &[u8]) -> Option<Vec<u8>> {
-    let rest = key.get(1..)?;
-    let n = usize::from(*rest.first()?);
-    let val = rest.get(1..=n)?;
-    let del = rest.get(n + 2..)?;
-    Some(ubd(del, val))
+    staking::ValidatorIndex::Unbonding.primary(key)
 }
 
 /// `GetREDsKey`.
@@ -153,10 +150,16 @@ pub fn red(del: &[u8], src: &[u8], dst: &[u8]) -> Vec<u8> {
     staking::redelegation(&lp(del), &lp(src), &lp(dst))
 }
 
+/// The redelegation record followed by its validator indexes in keeper order.
+#[must_use]
+pub fn redelegation_keys(del: &[u8], src: &[u8], dst: &[u8]) -> staking::RecordKeys<2> {
+    staking::redelegation_keys(&lp(del), &lp(src), &lp(dst))
+}
+
 /// `GetREDsFromValSrcIndexKey`.
 #[must_use]
 pub fn reds_from_val_src(src: &[u8]) -> Vec<u8> {
-    cat(REDELEGATION_BY_VAL_SRC_INDEX, &[&lp(src)])
+    staking::ValidatorIndex::RedelegationSource.prefix(&lp(src))
 }
 
 /// `GetREDByValSrcIndexKey`.
@@ -174,19 +177,13 @@ pub fn red_by_val_dst(del: &[u8], src: &[u8], dst: &[u8]) -> Vec<u8> {
 /// `GetREDsByDelToValDstIndexKey`.
 #[must_use]
 pub fn reds_by_del_to_val_dst(del: &[u8], dst: &[u8]) -> Vec<u8> {
-    cat(REDELEGATION_BY_VAL_DST_INDEX, &[&lp(dst), &lp(del)])
+    staking::receiving_redelegations(&lp(del), &lp(dst))
 }
 
 /// `GetREDKeyFromValSrcIndexKey`.
 #[must_use]
 pub fn red_from_val_src_index(key: &[u8]) -> Option<Vec<u8>> {
-    let a = key.get(1..)?;
-    let src_len = usize::from(*a.first()?);
-    let src = a.get(1..=src_len)?;
-    let del_len = usize::from(*a.get(src_len + 1)?);
-    let del = a.get(src_len + 2..src_len + 2 + del_len)?;
-    let dst = a.get(src_len + del_len + 3..)?;
-    Some(red(del, src, dst))
+    staking::ValidatorIndex::RedelegationSource.primary(key)
 }
 
 /// `GetUnbondingDelegationTimeKey`.
@@ -204,29 +201,14 @@ pub fn red_queue(t: &Timestamp) -> Vec<u8> {
 /// `GetValidatorQueueKey`.
 #[must_use]
 pub fn validator_queue(t: &Timestamp, height: i64) -> Vec<u8> {
-    let tb = sdk::time::format_time_bytes(t);
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(height) in the key"
-    )]
-    let h = (height as u64).to_be_bytes();
-    cat(
-        VALIDATOR_QUEUE,
-        &[&(tb.len() as u64).to_be_bytes(), &tb, &h],
-    )
+    staking::validator_queue(&sdk::time::format_time_bytes(t), height)
 }
 
-/// `ParseValidatorQueueKey`: `(time bytes, height)`.
+/// Decode the SDK time bytes and signed height of a validator queue key.
 #[must_use]
 pub fn parse_validator_queue(key: &[u8]) -> Option<(Vec<u8>, i64)> {
-    let len = usize::try_from(u64::from_be_bytes(key.get(1..9)?.try_into().ok()?)).ok()?;
-    let tb = key.get(9..9 + len)?.to_vec();
-    let h = u64::from_be_bytes(key.get(9 + len..)?.try_into().ok()?);
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "mirrors Go's int64 cast of the height in the key"
-    )]
-    Some((tb, h as i64))
+    let entry = staking::ValidatorQueueKey::parse(key)?;
+    Some((entry.time.to_vec(), entry.height))
 }
 
 /// `GetHistoricalInfoKey`.
@@ -239,12 +221,6 @@ pub fn historical_info(height: i64) -> Vec<u8> {
 #[must_use]
 pub fn historical_info_v046(height: i64) -> Vec<u8> {
     staking::historical_info(StoreLayout::Legacy, height)
-}
-
-/// `GetUnbondingTypeKey`.
-#[must_use]
-pub fn unbonding_type(id: u64) -> Vec<u8> {
-    cat(UNBONDING_TYPE, &[&id.to_be_bytes()])
 }
 
 #[cfg(test)]

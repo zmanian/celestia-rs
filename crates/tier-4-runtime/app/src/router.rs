@@ -267,34 +267,7 @@ fn validate_legacy_ibc_content(content: &Any) -> Result<()> {
 
 /// ibc-go v8.7.2 `ParseClientIdentifier`.
 fn parse_client_identifier(id: &str) -> Result<()> {
-    if id == "09-localhost" {
-        return Ok(());
-    }
-    // ibc-go v6, which app versions 1 to 3 use, has another format:
-    // `legacy/gov.rs`.
-    let format = x_ibc::host::is_client_id_format(id);
-    if !format {
-        return Err(x_ibc::errors::host::invalid_id(format!(
-            "invalid client identifier {id} is not in format: `{{client-type}}-{{N}}`"
-        )));
-    }
-    let (head, n) = id.rsplit_once('-').unwrap_or_default();
-    if head.trim().is_empty() {
-        return Err(x_ibc::errors::host::invalid_id(
-            "client identifier must be in format: `{client-type}-{N}` and client type cannot be blank",
-        ));
-    }
-    if n.parse::<u64>().is_err() {
-        // `errorsmod.Wrap` of a `strconv.NumError` (unregistered: undefined/1).
-        return Err(sdk::SdkError::new(
-            "undefined",
-            1,
-            format!(
-                "failed to parse client identifier sequence: strconv.ParseUint: parsing \"{n}\": value out of range"
-            ),
-        ));
-    }
-    Ok(())
+    x_ibc::host::parse_client_identifier(id).map(|_| ())
 }
 
 /// x/auth `UpdateParams` (cosmos-sdk v0.52.12 / v0.52.8

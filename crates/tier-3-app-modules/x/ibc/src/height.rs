@@ -16,23 +16,16 @@ pub fn go_fmt_d(h: &Height) -> String {
     format!("{{{} {}}}", h.revision_number, h.revision_height)
 }
 
-pub use ibc_types::height::{cmp, gt, gte, is_zero, lt, lte, timeout_elapsed};
+pub use ibc_types::height::{cmp, gt, gte, is_zero, lt, lte, parts, timeout_elapsed};
 
 /// `ParseHeight`.
 pub fn parse(s: &str) -> Result<Height> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 2 {
-        return Err(crate::errors::ibc::invalid_height(format!(
-            "expected height string format: {{revision}}-{{height}}. Got: {s}"
-        )));
-    }
-    let n = parse_u64(parts[0])
-        .ok_or_else(|| crate::errors::ibc::invalid_height("invalid revision number"))?;
-    let h = parse_u64(parts[1])
-        .ok_or_else(|| crate::errors::ibc::invalid_height("invalid revision height"))?;
-    Ok(Height {
-        revision_number: n,
-        revision_height: h,
+    ibc_types::height::parse(s).map_err(|error| {
+        let message = match error {
+            ibc_types::height::HeightError::Format => format!("{error}. Got: {s}"),
+            _ => error.to_string(),
+        };
+        crate::errors::ibc::invalid_height(message)
     })
 }
 

@@ -72,6 +72,14 @@ fn coins_string(coins: &[FeeCoin]) -> R<String> {
     Ok(parts.join(","))
 }
 
+/// Format the SDK's full coin list only on the negative-fee path.
+pub(super) fn negative_fee(tx: &Tx) -> Fail {
+    match fee_coins(tx).and_then(|coins| coins_string(&coins)) {
+        Ok(coins) => errs::insufficient_fee(format!("invalid fee provided: {coins}")).into(),
+        Err(error) => error,
+    }
+}
+
 /// `verifyMinFee`.
 fn verify_min_fee(
     ctx: &Context<'_>,

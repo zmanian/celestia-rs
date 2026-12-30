@@ -29,39 +29,15 @@ fn needs_no_escape(b: u8) -> bool {
 /// the Go string `s` is written as U+FFFD.
 #[must_use]
 pub fn json_string(s: &str) -> String {
-    use std::fmt::Write as _;
     let mut w = String::with_capacity(s.len().saturating_add(2));
-    w.push('"');
-    // Addresses, denoms and amounts: printable ASCII that needs no escape
-    // is written as it is (the rune walk below would give the same text).
+    // Most addresses, denoms and amounts contain only printable, unescaped ASCII.
     if s.bytes().all(needs_no_escape) {
+        w.push('"');
         w.push_str(s);
         w.push('"');
-        return w;
+    } else {
+        cosmos_sdk_json::json_bytes(&mut w, &gostr::to_go_bytes(s), gostr::push_char);
     }
-    for r in gostr::runes(s) {
-        let Some(c) = r else {
-            w.push_str("\\ufffd");
-            continue;
-        };
-        match c {
-            '"' => w.push_str("\\\""),
-            '\\' => w.push_str("\\\\"),
-            '\n' => w.push_str("\\n"),
-            '\r' => w.push_str("\\r"),
-            '\t' => w.push_str("\\t"),
-            '\u{8}' => w.push_str("\\b"),
-            '\u{c}' => w.push_str("\\f"),
-            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
-                let _ = write!(w, "\\u{:04x}", u32::from(c));
-            }
-            c if u32::from(c) < 0x20 => {
-                let _ = write!(w, "\\u{:04x}", u32::from(c));
-            }
-            c => gostr::push_char(&mut w, c),
-        }
-    }
-    w.push('"');
     w
 }
 

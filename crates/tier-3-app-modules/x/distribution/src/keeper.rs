@@ -2,7 +2,10 @@
 //! fee_pool,hooks}.go`).
 
 use celestia_proto::celestia_core_proto::abci::VoteInfo;
-use cosmos_sdk_coins::distribution::{self as rewards, Allocation};
+use cosmos_sdk_coins::distribution::{
+    self as rewards, Allocation, AllocationError, BlockAllocation, CommissionStep, Payment,
+    Settlement, Trigger, WithdrawalError, WithdrawalSource,
+};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::dec_coins::DecCoins;
@@ -42,62 +45,58 @@ fn staking_delegation(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Result<D
 
 /// `initializeValidator`.
 pub fn initialize_validator(ctx: &mut Context<'_>, val: &[u8]) -> Result<()> {
-    store::set_historical(
-        ctx,
-        val,
-        0,
-        &HistoricalRewards {
-            cumulative_reward_ratio: DecCoins::new(),
-            reference_count: 1,
-        },
-    )?;
-    store::set_current(
-        ctx,
-        val,
-        &CurrentRewards {
-            rewards: DecCoins::new(),
-            period: 1,
-        },
-    )?;
-    store::set_commission(ctx, val, &DecCoins::new())?;
-    store::set_outstanding(ctx, val, &DecCoins::new())
+    let field = sdk::codec::length_prefixed(val);
+    for (key, value) in cosmos_sdk_store::distribution::initial_validator_rewards(&field) {
+        ctx.set(crate::STORE_KEY, key, value)?;
+    }
+    Ok(())
 }
 
 /// `IncrementValidatorPeriod`: returns the period that just ended.
 pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Result<u64> {
     let val = v.operator()?;
     let rewards = store::get_current(ctx, &val)?;
-    let current = if v.tokens.is_zero() {
-        let mut pool = store::get_fee_pool(ctx)?;
-        let mut outstanding = store::get_outstanding(ctx, &val)?;
-        pool = pool.add(&rewards.rewards)?;
-        outstanding = outstanding.sub(&rewards.rewards)?;
-        store::set_fee_pool(ctx, &pool)?;
-        store::set_outstanding(ctx, &val, &outstanding)?;
-        DecCoins::new()
-    } else {
-        rewards
-            .rewards
-            .quo_dec_truncate(&LegacyDec::from_int(&v.tokens))?
+    let current = match m(rewards::period_increase(&v.tokens, &rewards.rewards.0))? {
+        rewards::PeriodIncrease::PerToken(increase) => increase,
+        rewards::PeriodIncrease::CommunityPool(transfer) => {
+            let pool = store::get_fee_pool(ctx)?;
+            let outstanding = store::get_outstanding(ctx, &val)?;
+            let balances = m(transfer.balances(&pool.0, &outstanding.0))?
+                .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
+            for balance in balances {
+                match balance {
+                    rewards::RewardBalance::CommunityPool(coins) => {
+                        store::set_fee_pool(ctx, &DecCoins(coins))?;
+                    }
+                    rewards::RewardBalance::Outstanding(coins) => {
+                        store::set_outstanding(ctx, &val, &DecCoins(coins))?;
+                    }
+                }
+            }
+            Vec::new()
+        }
     };
-    let prev = rewards.period.wrapping_sub(1);
-    let historical = store::get_historical(ctx, &val, prev)?;
-    // cosmos-sdk v0.52.8 (app version 9) adds without `recover`: the
-    // overflow stays a panic (a halt in BeginBlock); v0.52.12's
-    // `addDecCoins` recovers it into an error.
-    let new_ratio = if sdk::version::release(0).sdk_before_v0_52_12() {
-        historical.cumulative_reward_ratio.add(&current)?
-    } else {
-        sdk::error::recover(|| historical.cumulative_reward_ratio.add(&current))
-            .map_err(|e| sdk::error::internal(format!("reward ratio overflow: {}", e.log)))?
-    };
-    decrement_reference_count(ctx, &val, prev)?;
+    let period = rewards::Period::new(ctx.sdk_version(), rewards.period);
+    let historical = store::historical_for_keeper(ctx, &val, period.previous())?;
+    // The release callback must run at the SDK's original point because
+    // it reads the reference count again and may delete the old key.
+    let ratio = period
+        .close(&historical.cumulative_reward_ratio.0, &current, |old| {
+            decrement_reference_count(ctx, &val, old)
+        })
+        .map_err(|error| match error {
+            rewards::PeriodError::Release(error) => error,
+            rewards::PeriodError::Panic(error) => sdk::error::go_panic(error.to_string()),
+            rewards::PeriodError::Recovered(error) => {
+                sdk::error::internal(format!("reward ratio overflow: {error}"))
+            }
+        })?;
     store::set_historical(
         ctx,
         &val,
         rewards.period,
         &HistoricalRewards {
-            cumulative_reward_ratio: new_ratio,
+            cumulative_reward_ratio: DecCoins(ratio),
             reference_count: 1,
         },
     )?;
@@ -106,8 +105,7 @@ pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Resul
         &val,
         &CurrentRewards {
             rewards: DecCoins::new(),
-            // Go adds in `uint64`, which wraps.
-            period: rewards.period.wrapping_add(1),
+            period: period.next(),
         },
     )?;
     Ok(rewards.period)
@@ -115,26 +113,21 @@ pub fn increment_validator_period(ctx: &mut Context<'_>, v: &Validator) -> Resul
 
 /// `incrementReferenceCount`.
 pub fn increment_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<()> {
-    let mut h = store::get_historical(ctx, val, period)?;
-    if h.reference_count > 2 {
-        return Err(sdk::error::go_panic(
-            "reference count should never exceed 2",
-        ));
-    }
-    h.reference_count += 1;
+    let mut h = store::historical_for_keeper(ctx, val, period)?;
+    h.reference_count = rewards::acquire_reference(ctx.sdk_version(), h.reference_count)
+        .map_err(|err| sdk::error::go_panic(err.to_string()))?;
     store::set_historical(ctx, val, period, &h)
 }
 
 /// `decrementReferenceCount`.
 pub fn decrement_reference_count(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<()> {
-    let mut h = store::get_historical(ctx, val, period)?;
-    if h.reference_count == 0 {
-        return Err(sdk::error::go_panic("cannot set negative reference count"));
-    }
-    h.reference_count -= 1;
-    if h.reference_count == 0 {
+    let mut h = store::historical_for_keeper(ctx, val, period)?;
+    let Some(retained) = rewards::release_reference(h.reference_count)
+        .map_err(|err| sdk::error::go_panic(err.to_string()))?
+    else {
         return ctx.delete(crate::STORE_KEY, &store::historical_key(val, period));
-    }
+    };
+    h.reference_count = retained.get();
     store::set_historical(ctx, val, period, &h)
 }
 
@@ -144,72 +137,63 @@ pub fn update_validator_slash_fraction(
     val: &[u8],
     fraction: &LegacyDec,
 ) -> Result<()> {
-    if *fraction > LegacyDec::one() || fraction.is_negative() {
-        return Err(sdk::error::go_panic(format!(
+    let sdk = ctx.sdk_version();
+    let height = ctx.header.height;
+    let mut keeper = ValidatorSlash { ctx, val };
+    rewards::record_slash(sdk, height, fraction, &mut keeper).map_err(|error| match error {
+        rewards::SlashError::Keeper(error) => error,
+        rewards::SlashError::InvalidFraction => sdk::error::go_panic(format!(
             "fraction must be >=0 and <=1, current fraction: {fraction}"
-        )));
+        )),
+    })
+}
+
+struct ValidatorSlash<'a, 'store> {
+    ctx: &'a mut Context<'store>,
+    val: &'a [u8],
+}
+
+impl rewards::SlashKeeper for ValidatorSlash<'_, '_> {
+    type Error = sdk::SdkError;
+
+    fn close_period(&mut self) -> Result<u64> {
+        let validator = staking_validator(self.ctx, self.val)?;
+        increment_validator_period(self.ctx, &validator)
     }
-    let v = staking_validator(ctx, val)?;
-    let new_period = increment_validator_period(ctx, &v)?;
-    // Go ignores this error.
-    let _ = increment_reference_count(ctx, val, new_period);
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
-    )]
-    let height = ctx.header.height as u64;
-    store::set_slash_event(ctx, val, height, new_period, fraction)
+
+    fn retain_period(
+        &mut self,
+        period: u64,
+    ) -> std::result::Result<(), rewards::RetainError<Self::Error>> {
+        increment_reference_count(self.ctx, self.val, period).map_err(|error| {
+            if error.is_panic() {
+                rewards::RetainError::Fatal(error)
+            } else {
+                rewards::RetainError::Returned(error)
+            }
+        })
+    }
+
+    fn write_event(&mut self, height: u64, period: u64, value: Vec<u8>) -> Result<()> {
+        let key = store::slash_event_key(self.val, height, period);
+        self.ctx.set(crate::STORE_KEY, key, value)
+    }
 }
 
 /// `initializeDelegation`.
 pub fn initialize_delegation(ctx: &mut Context<'_>, val: &[u8], del: &[u8]) -> Result<()> {
     let cur = store::get_current(ctx, val)?;
-    let previous = cur.period.wrapping_sub(1);
+    let previous = rewards::Period::new(ctx.sdk_version(), cur.period).previous();
     increment_reference_count(ctx, val, previous)?;
     let v = staking_validator(ctx, val)?;
     let d = staking_delegation(ctx, del, val)?;
-    let stake = v.tokens_from_shares_truncated(&d.shares)?;
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
-    )]
-    let height = ctx.header.height as u64;
-    store::set_starting_info(
-        ctx,
-        val,
-        del,
-        &StartingInfo {
-            previous_period: previous,
-            stake,
-            height,
-        },
-    )
-}
-
-fn rewards_between(
-    ctx: &mut Context<'_>,
-    val: &[u8],
-    start: u64,
-    end: u64,
-    stake: &LegacyDec,
-) -> Result<DecCoins> {
-    if start > end {
-        return Err(sdk::error::go_panic(
-            "startingPeriod cannot be greater than endingPeriod",
-        ));
-    }
-    if stake.is_negative() {
-        return Err(sdk::error::go_panic("stake should not be negative"));
-    }
-    let starting = store::get_historical(ctx, val, start)?;
-    let ending = store::get_historical(ctx, val, end)?;
-    m(rewards::between(
-        &starting.cumulative_reward_ratio.0,
-        &ending.cumulative_reward_ratio.0,
-        stake,
-    ))?
-    .map(DecCoins)
-    .ok_or_else(|| sdk::error::go_panic("negative rewards should not be possible"))
+    let info = m(StartingInfo::from_shares(
+        previous,
+        ctx.header.height.cast_unsigned(),
+        v.exchange_rate(),
+        &d.shares,
+    ))?;
+    store::set_starting_info(ctx, val, del, &info)
 }
 
 /// `CalculateDelegationRewards`.
@@ -227,41 +211,42 @@ pub fn calculate_delegation_rewards(
         reason = "mirrors Go's uint64(ctx.BlockHeight()); block heights are never negative"
     )]
     let height = ctx.header.height as u64;
-    let mut rewards = DecCoins::new();
     if info.height == height {
-        return Ok(rewards);
+        return Ok(DecCoins::new());
     }
-    let mut start_period = info.previous_period;
-    let mut stake = info.stake;
+    let mut accrued = rewards::DelegationRewards::new(info.previous_period, info.stake);
+    let history = |ctx: &mut Context<'_>, period| {
+        store::historical_for_keeper(ctx, &val, period)
+            .map(|record| record.cumulative_reward_ratio.0)
+    };
+    let failure = |error: rewards::AccrualError<sdk::SdkError>| match error {
+        rewards::AccrualError::Source(err) => err,
+        rewards::AccrualError::StakeMismatch => sdk::error::go_panic(format!(
+            "calculated final stake for delegator {} greater than current stake",
+            d.delegator_address
+        )),
+        other => sdk::error::go_panic(other.to_string()),
+    };
     if height > info.height {
-        // Go's handler runs inside the iteration: its reads come before
-        // the `Next` that charges the event's gas (an out-of-gas happens
-        // at the same point).
+        // Both history reads precede the iterator's Next gas charge.
         store::for_each_slash_event_between(
             ctx,
             &val,
             info.height,
             height,
             |ctx, _, period, fraction| {
-                if period > start_period {
-                    let r = rewards_between(ctx, &val, start_period, period, &stake)?;
-                    rewards = rewards.add(&r)?;
-                    stake = m(rewards::after_slash(&stake, &fraction))?;
-                    start_period = period;
-                }
+                accrued
+                    .slash(period, || Ok(fraction), |p| history(ctx, p))
+                    .map_err(failure)?;
                 Ok(false)
             },
         )?;
     }
     let current_stake = v.tokens_from_shares(&d.shares)?;
-    let stake = m(rewards::reconcile_stake(stake, &current_stake))?.ok_or_else(|| {
-        sdk::error::go_panic(format!(
-            "calculated final stake for delegator {} greater than current stake",
-            d.delegator_address
-        ))
-    })?;
-    let r = rewards_between(ctx, &val, start_period, ending_period, &stake)?;
-    rewards.add(&r)
+    accrued
+        .finish(ending_period, &current_stake, |p| history(ctx, p))
+        .map(DecCoins)
+        .map_err(failure)
 }
 
 /// The zero coin of the event of an empty withdrawal: the registered
@@ -291,47 +276,30 @@ pub fn withdraw_delegation_rewards(
     let ending = increment_validator_period(ctx, v)?;
     let raw = calculate_delegation_rewards(ctx, v, d, ending)?;
     let outstanding = store::get_outstanding(ctx, &val)?;
-    let rewards = raw.intersect(&outstanding);
-    let (mut final_rewards, remainder) = rewards.truncate_decimal()?;
-
-    if !final_rewards.is_empty() && ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 (app versions 1 to 3): every withdrawal, also
-        // the hook's, sends the rewards to the withdraw address at once.
-        let withdraw_addr = store::get_withdraw_addr(ctx, &del)?;
-        x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &final_rewards)?;
-    } else if !final_rewards.is_empty() {
-        let user = store::get_user_outstanding(ctx, &del, &val)?.unwrap_or_default();
-        if withdraw_now {
-            let withdraw_addr = store::get_withdraw_addr(ctx, &del)?;
-            final_rewards = final_rewards.add(&user)?;
-            let acc = x_auth::get_account(ctx, &del)?;
-            if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
-                // celestia: rewards of a vesting account go to the account
-                // itself and extend its vesting schedule.
-                let now = ctx.header.time;
-                x_auth::vesting::update_schedule(&mut acc, &now, &final_rewards)?;
-                x_auth::set_account(ctx, &acc)?;
-                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &del, &final_rewards)?;
-            } else {
-                x_bank::send_from_module_to_account(
-                    ctx,
-                    MODULE_NAME,
-                    &withdraw_addr,
-                    &final_rewards,
-                )?;
-            }
-            store::remove_user_outstanding(ctx, &del, &val)?;
-        } else {
-            let total = user.add(&final_rewards)?;
-            store::set_user_outstanding(ctx, &del, &val, &total)?;
-            final_rewards = Coins::new();
+    let trigger = if withdraw_now {
+        Trigger::Explicit
+    } else {
+        Trigger::BeforeSharesChange
+    };
+    let mut plan = m(rewards::withdrawal(
+        ctx.sdk_version(),
+        trigger,
+        &raw.0,
+        &outstanding.0,
+        |denom, amount| Coin::with_amount(denom, amount),
+    ))?;
+    let whole = Coins(std::mem::take(&mut plan.whole));
+    let mut final_rewards = pay_delegation(ctx, &del, &val, whole, plan.payment)?;
+    plan.settle(|write| match write {
+        Settlement::Debit(debit) => {
+            let left = outstanding.sub(&DecCoins(debit))?;
+            store::set_outstanding(ctx, &val, &left)
         }
-    }
-
-    let left = outstanding.sub(&rewards)?;
-    store::set_outstanding(ctx, &val, &left)?;
-    let pool = store::get_fee_pool(ctx)?.add(&remainder)?;
-    store::set_fee_pool(ctx, &pool)?;
+        Settlement::CommunityPool(change) => {
+            let pool = store::get_fee_pool(ctx)?.add(&DecCoins(change))?;
+            store::set_fee_pool(ctx, &pool)
+        }
+    })?;
     let info = store::get_starting_info(ctx, &val, &del)?;
     decrement_reference_count(ctx, &val, info.previous_period)?;
     store::delete_starting_info(ctx, &val, &del)?;
@@ -356,63 +324,176 @@ pub fn withdraw_delegation_rewards(
     Ok(returned.unwrap_or(final_rewards))
 }
 
+// Only whole coins can touch the user's accrual record. Vesting remains
+// specific to Celestia and runs after the withdrawal address is read.
+fn pay_delegation(
+    ctx: &mut Context<'_>,
+    del: &[u8],
+    val: &[u8],
+    whole: Coins,
+    payment: Payment,
+) -> Result<Coins> {
+    match payment {
+        Payment::None => Ok(whole),
+        Payment::Direct => {
+            let addr = store::get_withdraw_addr(ctx, del)?;
+            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &addr, &whole)?;
+            Ok(whole)
+        }
+        Payment::Accrue => {
+            let user = store::get_user_outstanding(ctx, del, val)?.unwrap_or_default();
+            let total = user.add(&whole)?;
+            store::set_user_outstanding(ctx, del, val, &total)?;
+            Ok(Coins::new())
+        }
+        Payment::WithAccrued => {
+            let user = store::get_user_outstanding(ctx, del, val)?.unwrap_or_default();
+            let addr = store::get_withdraw_addr(ctx, del)?;
+            let total = whole.add(&user)?;
+            let acc = x_auth::get_account(ctx, del)?;
+            if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
+                let now = ctx.header.time;
+                x_auth::vesting::update_schedule_for(ctx.sdk_version(), &mut acc, &now, &total)?;
+                x_auth::set_account(ctx, &acc)?;
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &total)?;
+            } else {
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &addr, &total)?;
+            }
+            store::remove_user_outstanding(ctx, del, val)?;
+            Ok(total)
+        }
+    }
+}
+
 /// `WithdrawDelegationRewards`.
 pub fn withdraw_delegation_rewards_for(
     ctx: &mut Context<'_>,
     del: &[u8],
     val: &[u8],
 ) -> Result<Coins> {
-    let v = staking_validator(ctx, val)?;
-    let Some(d) = x_staking::store::get_delegation(ctx, del, val)? else {
-        // cosmos-sdk v1.29.4 and v1.31.0 (celestia-app v4.1.0, v5.0.12)
-        // return `stakingKeeper.Delegation`'s error.
-        if !ctx.release().withdraws_outstanding_without_delegation() {
-            return Err(x_staking::errors::no_delegation());
+    withdraw_delegation_rewards_with(ctx, del, val, |ctx, validator, delegation| {
+        withdraw_delegation_rewards(ctx, validator, delegation, true)
+    })
+}
+
+/// Check the staking records before settling an explicit withdrawal. The
+/// application supplies the active delegation payout and its destination
+/// rules. Reinitialize the period only when that payout succeeds.
+pub fn withdraw_delegation_rewards_with(
+    ctx: &mut Context<'_>,
+    del: &[u8],
+    val: &[u8],
+    settle: impl FnOnce(&mut Context<'_>, &Validator, &Delegation) -> Result<Coins>,
+) -> Result<Coins> {
+    let validator = x_staking::store::get_validator(ctx, val)?;
+    let source = rewards::withdrawal_source(ctx.sdk_version(), validator, || {
+        x_staking::store::get_delegation(ctx, del, val)
+    })?;
+    match source {
+        WithdrawalSource::Active {
+            validator,
+            delegation,
+        } => {
+            let paid = settle(ctx, &validator, &delegation)?;
+            initialize_delegation(ctx, val, del)?;
+            Ok(paid)
         }
-        let Some(rewards) = store::get_user_outstanding(ctx, del, val)? else {
-            return Err(errors::empty_delegation_dist_info());
-        };
-        let withdraw_addr = store::get_withdraw_addr(ctx, del)?;
-        let acc = x_auth::get_account(ctx, del)?;
-        if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
-            let now = ctx.header.time;
-            x_auth::vesting::update_schedule(&mut acc, &now, &rewards)?;
-            x_auth::set_account(ctx, &acc)?;
-            x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &rewards)?;
-        } else {
-            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &rewards)?;
-        }
-        store::remove_user_outstanding(ctx, del, val)?;
-        ctx.events.emit(event(
-            "withdraw_rewards",
-            [
-                ("amount", rewards.to_string()),
-                ("validator", x_staking::addr::val_to_string(val)?),
-                ("delegator", x_auth::bech32(del)?),
-            ],
-        ));
-        return Ok(rewards);
+        WithdrawalSource::Accrued => withdraw_accrued(ctx, del, val),
+        WithdrawalSource::Rejected(error) => Err(match error {
+            WithdrawalError::NoValidator => x_staking::errors::no_validator_found(),
+            WithdrawalError::NoDelegation => x_staking::errors::no_delegation(),
+            WithdrawalError::NoValidatorDistInfo => errors::no_validator_dist_info(),
+            WithdrawalError::EmptyDelegationDistInfo => errors::empty_delegation_dist_info(),
+        }),
+    }
+}
+
+fn withdraw_accrued(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Result<Coins> {
+    let Some(rewards) = store::get_user_outstanding(ctx, del, val)? else {
+        return Err(errors::empty_delegation_dist_info());
     };
-    let rewards = withdraw_delegation_rewards(ctx, &v, &d, true)?;
-    initialize_delegation(ctx, val, del)?;
+    let withdraw_addr = store::get_withdraw_addr(ctx, del)?;
+    let acc = x_auth::get_account(ctx, del)?;
+    if let Some(mut acc) = acc.filter(|a| is_vesting(Some(a))) {
+        let now = ctx.header.time;
+        x_auth::vesting::update_schedule_for(ctx.sdk_version(), &mut acc, &now, &rewards)?;
+        x_auth::set_account(ctx, &acc)?;
+        x_bank::send_from_module_to_account(ctx, MODULE_NAME, del, &rewards)?;
+    } else {
+        x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &rewards)?;
+    }
+    store::remove_user_outstanding(ctx, del, val)?;
+    ctx.events.emit(event(
+        "withdraw_rewards",
+        [
+            ("amount", rewards.to_string()),
+            ("validator", x_staking::addr::val_to_string(val)?),
+            ("delegator", x_auth::bech32(del)?),
+        ],
+    ));
     Ok(rewards)
 }
 
 /// `WithdrawValidatorCommission`.
 pub fn withdraw_validator_commission(ctx: &mut Context<'_>, val: &[u8]) -> Result<Coins> {
-    let acc = store::get_commission(ctx, val)?;
-    if acc.is_zero() {
-        return Err(errors::no_validator_commission());
-    }
-    let (commission, remainder) = acc.truncate_decimal()?;
-    store::set_commission(ctx, val, &remainder)?;
+    withdraw_validator_commission_with(ctx, val, store::get_withdraw_addr)
+}
+
+/// Run the distribution part of the staking removal hook. The chain
+/// chooses the destination and handles any change routed with the payment.
+pub fn remove_validator_with(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    mut withdraw: impl FnMut(&mut Context<'_>, Coins, DecCoins) -> Result<()>,
+) -> Result<()> {
+    use rewards::RemovalStep;
+
     let outstanding = store::get_outstanding(ctx, val)?;
-    let left = outstanding.sub(&DecCoins::from_coins(&commission)?)?;
-    store::set_outstanding(ctx, val, &left)?;
-    if !commission.is_empty() {
-        let withdraw_addr = store::get_withdraw_addr(ctx, val)?;
-        x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &commission)?;
-    }
+    let commission = store::get_commission(ctx, val)?;
+    let plan = m(rewards::validator_removal(
+        ctx.sdk_version(),
+        &outstanding.0,
+        &commission.0,
+        |denom, amount| Coin::with_amount(denom, amount),
+    ))?
+    .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
+    plan.settle(&sdk::codec::length_prefixed(val), |step| match step {
+        RemovalStep::CommunityPool(coins) => {
+            let pool = store::get_fee_pool(ctx)?.add(&DecCoins(coins))?;
+            store::set_fee_pool(ctx, &pool)
+        }
+        RemovalStep::Withdraw { whole, remainder } => {
+            withdraw(ctx, Coins(whole), DecCoins(remainder))
+        }
+        RemovalStep::Delete(key) => ctx.delete(crate::STORE_KEY, &key),
+        RemovalStep::DeletePrefix(prefix) => store::delete_prefix(ctx, &prefix),
+    })
+}
+
+/// Resolve the chain's withdrawal address only when a payment is due.
+/// Gaia checks whether the chosen destination is still allowed at this step.
+pub fn withdraw_validator_commission_with(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    resolve: impl Fn(&mut Context<'_>, &[u8]) -> Result<Vec<u8>>,
+) -> Result<Coins> {
+    let earned = store::get_commission(ctx, val)?;
+    let plan = m(rewards::validator_commission(&earned.0, |denom, amount| {
+        Coin::with_amount(denom, amount)
+    }))?
+    .ok_or_else(errors::no_validator_commission)?;
+    let commission = plan.settle(Coins, |op| match op {
+        CommissionStep::Retain(change) => store::set_commission(ctx, val, &DecCoins(change)),
+        CommissionStep::Debit(whole) => {
+            let outstanding = store::get_outstanding(ctx, val)?;
+            let left = outstanding.sub(&DecCoins::from_coins(whole)?)?;
+            store::set_outstanding(ctx, val, &left)
+        }
+        CommissionStep::Pay(whole) => {
+            let to = resolve(ctx, val)?;
+            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, whole)
+        }
+    })?;
     ctx.events.emit(event(
         "withdraw_commission",
         [("amount", commission.to_string())],
@@ -462,8 +543,10 @@ pub fn allocate_tokens_to_validator(
     v: &Validator,
     tokens: &DecCoins,
 ) -> Result<()> {
-    let commission = tokens.mul_dec(&v.commission.rate)?;
-    let shared = tokens.sub(&commission)?;
+    let split = m(rewards::split_commission(&tokens.0, &v.commission.rate))?
+        .ok_or_else(|| sdk::error::go_panic("negative coin amount"))?;
+    let commission = DecCoins(split.commission);
+    let shared = DecCoins(split.shared);
     let val = v.operator()?;
     ctx.events.emit(event(
         "commission",
@@ -488,35 +571,55 @@ pub fn allocate_tokens_to_validator(
     store::set_outstanding(ctx, &val, &outstanding)
 }
 
-/// `AllocateTokens`.
-pub fn allocate_tokens(ctx: &mut Context<'_>, total_power: i64, votes: &[VoteInfo]) -> Result<()> {
+fn collect_fees(ctx: &mut Context<'_>) -> Result<(DecCoins, DecCoins)> {
     let fee_collector = x_auth::get_module_account(ctx, x_auth::FEE_COLLECTOR)?
         .ok_or_else(|| sdk::error::go_panic("fee collector not set"))?;
     let fc_addr = x_auth::Account::Module(fee_collector).address()?;
     let fees_int = x_bank::get_all_balances(ctx, &fc_addr)?;
     let fees = DecCoins::from_coins(&fees_int)?;
     x_bank::send_from_module_to_module(ctx, x_auth::FEE_COLLECTOR, MODULE_NAME, &fees_int)?;
-    let mut pool = store::get_fee_pool(ctx)?;
+    Ok((fees, store::get_fee_pool(ctx)?))
+}
+
+fn distribute_votes(
+    ctx: &mut Context<'_>,
+    allocation: &Allocation,
+    remaining: DecCoins,
+    votes: &[VoteInfo],
+) -> Result<DecCoins> {
+    let powers = votes.iter().map(|vote| match vote.validator.as_ref() {
+        Some(v) => (v.address.as_slice(), v.power),
+        None => (&[][..], 0),
+    });
+    allocation
+        .distribute(
+            ctx,
+            remaining,
+            powers,
+            |ctx, address| {
+                x_staking::store::get_validator_by_cons_addr(ctx, address)?
+                    .ok_or_else(x_staking::errors::no_validator_found)
+            },
+            |ctx, validator, reward| allocate_tokens_to_validator(ctx, &validator, reward),
+        )
+        .map_err(|err| match err {
+            AllocationError::Keeper(error) => error,
+            AllocationError::Math(error) => sdk::error::go_panic(error.to_string()),
+            AllocationError::Subtraction(error) => sdk::error::go_panic(error.panic_message()),
+            AllocationError::NegativeAmount => sdk::error::go_panic("negative coin amount"),
+        })
+}
+
+/// `AllocateTokens`.
+pub fn allocate_tokens(ctx: &mut Context<'_>, total_power: i64, votes: &[VoteInfo]) -> Result<()> {
+    let (fees, mut pool) = collect_fees(ctx)?;
     if total_power == 0 {
         pool = pool.add(&fees)?;
         return store::set_fee_pool(ctx, &pool);
     }
-    let mut remaining = fees.clone();
     let tax = store::get_params(ctx)?.community_tax;
     let allocation = m(Allocation::new(&fees.0, &tax, total_power))?;
-    for vote in votes {
-        let addr = vote
-            .validator
-            .as_ref()
-            .map(|v| v.address.clone())
-            .unwrap_or_default();
-        let power = vote.validator.as_ref().map_or(0, |v| v.power);
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, &addr)?
-            .ok_or_else(x_staking::errors::no_validator_found)?;
-        let reward = DecCoins(m(allocation.reward(power))?);
-        allocate_tokens_to_validator(ctx, &v, &reward)?;
-        remaining = remaining.sub(&reward)?;
-    }
+    let remaining = distribute_votes(ctx, &allocation, fees, votes)?;
     pool = pool.add(&remaining)?;
     store::set_fee_pool(ctx, &pool)
 }
@@ -532,13 +635,7 @@ fn allocate_tokens_v046(
     proposer: &[u8],
     votes: &[VoteInfo],
 ) -> Result<()> {
-    let fee_collector = x_auth::get_module_account(ctx, x_auth::FEE_COLLECTOR)?
-        .ok_or_else(|| sdk::error::go_panic("fee collector not set"))?;
-    let fc_addr = x_auth::Account::Module(fee_collector).address()?;
-    let fees_int = x_bank::get_all_balances(ctx, &fc_addr)?;
-    let fees = DecCoins::from_coins(&fees_int)?;
-    x_bank::send_from_module_to_module(ctx, x_auth::FEE_COLLECTOR, MODULE_NAME, &fees_int)?;
-    let mut pool = store::get_fee_pool(ctx)?;
+    let (fees, mut pool) = collect_fees(ctx)?;
     if total_power == 0 {
         pool = pool.add(&fees)?;
         return store::set_fee_pool(ctx, &pool);
@@ -574,62 +671,44 @@ fn allocate_tokens_v046(
         &proposer_mult,
         total_power,
     ))?;
-    for vote in votes {
-        let (addr, power) = vote
-            .validator
-            .as_ref()
-            .map_or((Vec::new(), 0), |v| (v.address.clone(), v.power));
-        // Go calls a method on the nil validator and panics.
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, &addr)?
-            .ok_or_else(x_staking::errors::no_validator_found)?;
-        let reward = DecCoins(m(allocation.reward(power))?);
-        allocate_tokens_to_validator(ctx, &v, &reward)?;
-        remaining = remaining.sub(&reward)?;
-    }
+    let remaining = distribute_votes(ctx, &allocation, remaining, votes)?;
     pool = pool.add(&remaining)?;
     store::set_fee_pool(ctx, &pool)
 }
 
-/// cosmos-sdk v0.46 `BeginBlocker`: from height 2, allocate the collected
-/// fees to the previous proposer and the voters of the last commit (a
-/// vote counts as signed unless its flag is absent), then record this
-/// block's proposer.
-fn begin_block_v046(ctx: &mut Context<'_>) -> Result<()> {
-    let votes = ctx.vote_infos.clone();
+// The legacy SDK reserves a share for the previous proposer. A vote
+// counts as signed unless its block ID flag is absent.
+fn allocate_previous_commit(ctx: &mut Context<'_>, votes: &[VoteInfo]) -> Result<()> {
+    const BLOCK_ID_FLAG_ABSENT: i32 = 1;
     let (mut total, mut signed) = (0i64, 0i64);
-    for v in &votes {
+    for v in votes {
         let power = v.validator.as_ref().map_or(0, |v| v.power);
         total = total.wrapping_add(power);
         if v.block_id_flag != BLOCK_ID_FLAG_ABSENT {
             signed = signed.wrapping_add(power);
         }
     }
-    if ctx.header.height > 1 {
-        let previous = store::get_previous_proposer(ctx)?;
-        allocate_tokens_v046(ctx, signed, total, &previous, &votes)?;
-    }
-    let proposer = ctx.header.proposer_address.clone();
-    store::set_previous_proposer(ctx, &proposer)
+    let previous = store::get_previous_proposer(ctx)?;
+    allocate_tokens_v046(ctx, signed, total, &previous, votes)
 }
 
-/// `BlockIDFlagAbsent`.
-const BLOCK_ID_FLAG_ABSENT: i32 = 1;
-
-/// `BeginBlocker`.
+/// Allocate fees when due and record this block's proposer at every height.
 pub fn begin_block(ctx: &mut Context<'_>) -> Result<()> {
-    if ctx.is_sdk_v046() {
-        return begin_block_v046(ctx);
-    }
-    let votes = ctx.vote_infos.clone();
-    let total: i64 = votes
-        .iter()
-        .map(|v| v.validator.as_ref().map_or(0, |v| v.power))
-        .sum();
-    // SDK v0.53 leaves carried fees for the next block when there is no
-    // previous commit, including when starting from an exported height.
-    let allocate_without_votes = !sdk::version::is_v12(sdk::version::app_version());
-    if ctx.header.height > 1 && (allocate_without_votes || !votes.is_empty()) {
-        allocate_tokens(ctx, total, &votes)?;
+    let sdk = ctx.sdk_version();
+    match BlockAllocation::for_commit(sdk, ctx.header.height, ctx.vote_infos.len()) {
+        BlockAllocation::PreviousProposer => {
+            let votes = ctx.vote_infos.clone();
+            allocate_previous_commit(ctx, &votes)?;
+        }
+        BlockAllocation::Voters => {
+            let votes = ctx.vote_infos.clone();
+            let total = votes
+                .iter()
+                .map(|v| v.validator.as_ref().map_or(0, |v| v.power))
+                .sum();
+            allocate_tokens(ctx, total, &votes)?;
+        }
+        BlockAllocation::Deferred => {}
     }
     let proposer = ctx.header.proposer_address.clone();
     store::set_previous_proposer(ctx, &proposer)
@@ -651,25 +730,12 @@ impl x_staking::StakingHooks for Hooks {
         _cons: &[u8],
         val: &[u8],
     ) -> Result<()> {
-        let mut outstanding = store::get_outstanding(ctx, val)?;
-        let commission = store::get_commission(ctx, val)?;
-        if !commission.is_zero() {
-            outstanding = outstanding.sub(&commission)?;
-            let (coins, remainder) = commission.truncate_decimal()?;
-            let pool = store::get_fee_pool(ctx)?.add(&remainder)?;
-            store::set_fee_pool(ctx, &pool)?;
-            if !coins.is_empty() {
-                let withdraw_addr = store::get_withdraw_addr(ctx, val)?;
-                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &withdraw_addr, &coins)?;
-            }
-        }
-        let pool = store::get_fee_pool(ctx)?.add(&outstanding)?;
-        store::set_fee_pool(ctx, &pool)?;
-        ctx.delete(crate::STORE_KEY, &store::outstanding_key(val))?;
-        ctx.delete(crate::STORE_KEY, &store::commission_key(val))?;
-        store::delete_prefix(ctx, &store::slash_event_prefix(val))?;
-        store::delete_prefix(ctx, &store::historical_prefix(val))?;
-        ctx.delete(crate::STORE_KEY, &store::current_key(val))
+        remove_validator_with(ctx, val, |ctx, whole, remainder| {
+            // Celestia credits change before resolving the withdrawal address.
+            debug_assert!(remainder.is_empty());
+            let to = store::get_withdraw_addr(ctx, val)?;
+            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, &whole)
+        })
     }
 
     fn before_delegation_created(

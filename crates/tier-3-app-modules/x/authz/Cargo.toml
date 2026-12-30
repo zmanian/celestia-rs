@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+cosmos-sdk-coins.workspace = true
 cosmos-sdk-store.workspace = true
 txdecode = { path = "../../txdecode" }
 gostr = { path = "../../../tier-0-primitives/gostr" }

@@ -20,6 +20,22 @@ fn genesis_path(home: &Path) -> PathBuf {
     home.join("config").join("genesis.json")
 }
 
+#[derive(serde::Deserialize)]
+struct AppStateBankProjection {
+    #[serde(default)]
+    bank: Option<BankMetadataProjection>,
+}
+
+#[derive(serde::Deserialize)]
+struct BankMetadataProjection {
+    #[serde(default, rename = "denomMetadata", alias = "denom_metadata")]
+    denom_metadata: Vec<celestia_proto::cosmos::bank::v1beta1::Metadata>,
+}
+
+fn effective_genesis_sdk_version(app_version: u64) -> sdk::version::SdkVersion {
+    sdk::version::Release::executing(app_version).sdk_version()
+}
+
 /// Reads a genesis file as JSON.
 pub fn read(path: &Path) -> anyhow::Result<Value> {
     let bz = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
@@ -459,10 +475,12 @@ pub fn collect_gentxs(home: &Path, gentx_dir: Option<&Path>) -> anyhow::Result<S
     Ok(peers)
 }
 
-/// `genesis validate [file]`: parses the genesis and runs `InitChain` on an
-/// in-memory app (every module's genesis and the gentxs), which checks
-/// more than Go's `ValidateGenesis`. Returns the number of genesis
-/// validators (0 for a genesis without gentxs yet).
+/// `genesis validate [file]` runs `InitChain` on an in-memory app, then
+/// checks bank metadata with the selected release's `ValidateGenesis` rule.
+/// The effective SDK comes from the genesis app version through the same
+/// `Release::executing` selector used by InitChain (unset and unsupported
+/// versions follow that selector's v10 default). Returns the number of
+/// genesis validators (0 for a genesis without gentxs yet).
 pub fn validate(path: &Path) -> anyhow::Result<usize> {
     let bz = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
     let doc = nodestore::GenesisDoc::from_json(&bz, consensus::ticker::system_now())
@@ -495,5 +513,40 @@ pub fn validate(path: &Path) -> anyhow::Result<usize> {
                 e.log
             )
         })?;
+    drop(app);
+    let app_state: AppStateBankProjection = serde_json::from_slice(&doc.app_state)
+        .map_err(|e| anyhow!("error validating genesis file {}: {e}", path.display()))?;
+    if let Some(bank) = app_state.bank {
+        let sdk_version = effective_genesis_sdk_version(doc.consensus_params.version.app);
+        x_bank::validate_genesis_metadata(sdk_version, &bank.denom_metadata)
+            .map_err(|e| anyhow!("error validating genesis file {}: {e}", path.display()))?;
+    }
     Ok(res.validators.len().max(doc.validators.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_genesis_sdk_version;
+    use sdk::version::{CosmosSdk, SdkVersion};
+
+    // The CLI must use InitChain's fallback for omitted or unknown versions.
+    #[test]
+    fn genesis_sdk_uses_init_chain_release_defaults() {
+        assert_eq!(
+            effective_genesis_sdk_version(11),
+            SdkVersion::Celestia(CosmosSdk::V0_52_12)
+        );
+        assert_eq!(
+            effective_genesis_sdk_version(12),
+            SdkVersion::Celestia(CosmosSdk::V0_53_11)
+        );
+        assert_eq!(
+            effective_genesis_sdk_version(0),
+            SdkVersion::Celestia(CosmosSdk::V0_52_12)
+        );
+        assert_eq!(
+            effective_genesis_sdk_version(13),
+            SdkVersion::Celestia(CosmosSdk::V0_52_12)
+        );
+    }
 }

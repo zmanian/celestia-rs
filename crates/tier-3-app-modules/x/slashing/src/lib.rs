@@ -5,10 +5,15 @@
 //! consAddr || chunk (u64 LE)` missed-block bitmap chunks (bits-and-blooms
 //! `bitset` binary encoding, 1024 bits per chunk).
 
+mod downtime;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::crypto::{ed25519, secp256k1};
 use celestia_proto::cosmos::slashing::v1beta1 as pb;
+use cosmos_sdk_coins::staking::{UnjailError, check_unjail_signing, check_unjail_stake};
+use cosmos_sdk_slashing::params::{Params as SlashingParams, minimum_signed};
 use cosmos_sdk_slashing::{Chunk, MissedBlocks, SigningWindow};
+use cosmos_sdk_store::slashing::{ADDR_PUBKEY, SIGNING_INFO};
 use math::LegacyDec;
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -27,8 +32,6 @@ pub const CONSENSUS_VERSION: u64 = 4;
 pub use cosmos_sdk_slashing::CHUNK_BITS as MISSED_BLOCK_BITMAP_CHUNK_SIZE;
 
 const PARAMS: &[u8] = &[0x00];
-const SIGNING_INFO: u8 = 0x01;
-const ADDR_PUBKEY: u8 = 0x03;
 const NEXT_MIGRATE_MISSED_BLOCKS: &[u8] = &[0xff];
 
 /// `comet.BlockIDFlagAbsent`.
@@ -62,9 +65,7 @@ slashing_errors! {
 }
 
 fn lp_key(prefix: u8, addr: &[u8]) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&sdk::codec::length_prefixed(addr));
-    k
+    cosmos_sdk_store::address_key(prefix, &sdk::codec::length_prefixed(addr))
 }
 
 /// `ValidatorSigningInfoKey`.
@@ -159,76 +160,20 @@ impl Params {
     }
 
     fn validate_inner(&self, nil: [bool; 3]) -> Result<()> {
-        let e = |s: String| Err(sdk::error::internal(s));
-        if self.signed_blocks_window <= 0 {
-            return e(format!(
-                "signed blocks window must be positive: {}",
-                self.signed_blocks_window
-            ));
+        SlashingParams {
+            signed_blocks_window: self.signed_blocks_window,
+            min_signed_per_window: (!nil[0]).then_some(&self.min_signed_per_window),
+            downtime_jail_duration_ns: sdk::time::duration_nanos(&self.downtime_jail_duration),
+            slash_fraction_double_sign: (!nil[1]).then_some(&self.slash_fraction_double_sign),
+            slash_fraction_downtime: (!nil[2]).then_some(&self.slash_fraction_downtime),
         }
-        let one = LegacyDec::one();
-        if nil[0] {
-            return e("min signed per window cannot be nil: <nil>".into());
-        }
-        if self.min_signed_per_window.is_negative() {
-            return e(format!(
-                "min signed per window cannot be negative: {}",
-                self.min_signed_per_window
-            ));
-        }
-        if self.min_signed_per_window > one {
-            return e(format!(
-                "min signed per window too large: {}",
-                self.min_signed_per_window
-            ));
-        }
-        let jail = sdk::time::duration_nanos(&self.downtime_jail_duration);
-        if jail <= 0 {
-            // `%s` of a `time.Duration` (security.md 69).
-            return e(format!(
-                "downtime jail duration must be positive: {}",
-                sdk::time::go_duration_string(jail)
-            ));
-        }
-        if nil[1] {
-            return e("double sign slash fraction cannot be nil: <nil>".into());
-        }
-        if self.slash_fraction_double_sign.is_negative() {
-            return e(format!(
-                "double sign slash fraction cannot be negative: {}",
-                self.slash_fraction_double_sign
-            ));
-        }
-        if self.slash_fraction_double_sign > one {
-            return e(format!(
-                "double sign slash fraction too large: {}",
-                self.slash_fraction_double_sign
-            ));
-        }
-        if nil[2] {
-            return e("downtime slash fraction cannot be nil: <nil>".into());
-        }
-        if self.slash_fraction_downtime.is_negative() {
-            return e(format!(
-                "downtime slash fraction cannot be negative: {}",
-                self.slash_fraction_downtime
-            ));
-        }
-        if self.slash_fraction_downtime > one {
-            return e(format!(
-                "downtime slash fraction too large: {}",
-                self.slash_fraction_downtime
-            ));
-        }
-        Ok(())
+        .validate()
+        .map_err(|err| sdk::error::internal(err.to_string()))
     }
 
     /// `MinSignedPerWindow`.
     pub fn min_signed_per_window_blocks(&self) -> Result<i64> {
-        self.min_signed_per_window
-            .checked_mul_int64(self.signed_blocks_window)
-            .and_then(|d| d.round_int64())
-            .map_err(math_err)
+        minimum_signed(self.signed_blocks_window, &self.min_signed_per_window).map_err(math_err)
     }
 }
 
@@ -266,58 +211,32 @@ pub fn set_params(ctx: &mut Context<'_>, p: &Params) -> Result<()> {
 
 // ---- signing info ----
 
-/// `ValidatorSigningInfo`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct SigningInfo {
-    /// Consensus address (bech32).
-    pub address: String,
-    /// Start height.
-    pub start_height: i64,
-    /// Index offset into the signed blocks window.
-    pub index_offset: i64,
-    /// Jailed until.
-    pub jailed_until: Timestamp,
-    /// Tombstoned.
-    pub tombstoned: bool,
-    /// Missed blocks counter.
-    pub missed_blocks_counter: i64,
-}
+/// `ValidatorSigningInfo` using the chain's protobuf timestamp.
+pub type SigningInfo = cosmos_sdk_slashing::SigningInfo<Timestamp>;
 
-impl SigningInfo {
-    fn from_proto(p: &pb::ValidatorSigningInfo) -> Self {
-        Self {
-            address: p.address.clone(),
-            start_height: p.start_height,
-            index_offset: p.index_offset,
-            jailed_until: p.jailed_until.unwrap_or_else(sdk::time::go_zero),
-            tombstoned: p.tombstoned,
-            missed_blocks_counter: p.missed_blocks_counter,
-        }
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        pb::ValidatorSigningInfo {
-            address: self.address.clone(),
-            start_height: self.start_height,
-            index_offset: self.index_offset,
-            jailed_until: Some(self.jailed_until),
-            tombstoned: self.tombstoned,
-            missed_blocks_counter: self.missed_blocks_counter,
-        }
-        .encode_to_vec()
+// Go reads an absent non-nullable timestamp as year one. Keep that
+// decoding rule separate from the Unix epoch assigned on a first bond.
+fn signing_info_from_proto(p: pb::ValidatorSigningInfo) -> SigningInfo {
+    SigningInfo {
+        address: p.address,
+        start_height: p.start_height,
+        index_offset: p.index_offset,
+        jailed_until: p.jailed_until.unwrap_or_else(sdk::time::go_zero),
+        tombstoned: p.tombstoned,
+        missed_blocks_counter: p.missed_blocks_counter,
     }
 }
 
 /// `GetValidatorSigningInfo` (`None` for `ErrNoSigningInfoFound`).
 pub fn get_signing_info(ctx: &mut Context<'_>, cons: &[u8]) -> Result<Option<SigningInfo>> {
     ctx.get(STORE_KEY, &signing_info_key(cons))?
-        .map(|b| Ok(SigningInfo::from_proto(&decode(&b)?)))
+        .map(|b| Ok(signing_info_from_proto(decode(&b)?)))
         .transpose()
 }
 
 /// `SetValidatorSigningInfo`.
 pub fn set_signing_info(ctx: &mut Context<'_>, cons: &[u8], info: &SigningInfo) -> Result<()> {
-    ctx.set(STORE_KEY, signing_info_key(cons), info.encode())
+    ctx.set(STORE_KEY, signing_info_key(cons), info.encode_to_vec())
 }
 
 // ---- missed blocks bitmap ----
@@ -411,7 +330,6 @@ pub fn handle_validator_signature(
         .position(window, height, info.start_height, info.index_offset)
         .ok_or_else(|| sdk::error::go_panic("integer divide by zero"))?;
     let index = vote.index;
-    info.index_offset = vote.next_offset;
     let previous = get_missed_block(ctx, cons, index)
         .map_err(|e| e.wrap("failed to get the validator's bitmap value"))?;
     let missed = block_id_flag == BLOCK_ID_FLAG_ABSENT;
@@ -419,7 +337,7 @@ pub fn handle_validator_signature(
     if update.write_vote {
         set_missed_block(ctx, cons, index, missed)?;
     }
-    info.missed_blocks_counter = update.counter;
+    info.record_vote(vote, update);
     let min_signed = get_params(ctx)?.min_signed_per_window_blocks()?;
     let cons_str = cons_to_string(cons)?;
     if missed {
@@ -439,33 +357,7 @@ pub fn handle_validator_signature(
         size: window,
         min_signed,
     };
-    if let Some(distribution_height) =
-        signing.distribution_height(height, info.missed_blocks_counter)
-    {
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, cons)?
-            .ok_or_else(x_staking::errors::no_validator_found)?;
-        if !v.jailed {
-            let fraction = get_params(ctx)?.slash_fraction_downtime;
-            let burned = x_staking::slash(ctx, cons, distribution_height, power, &fraction)?;
-            ctx.events.emit(event(
-                "slash",
-                [
-                    ("address", cons_str.clone()),
-                    ("power", power.to_string()),
-                    ("reason", "missing_signature".to_owned()),
-                    ("jailed", cons_str.clone()),
-                    ("burned_coins", burned.to_string()),
-                ],
-            ));
-            // Go ignores the error of `sk.Jail` here.
-            let _ = x_staking::jail(ctx, cons);
-            let jail = get_params(ctx)?.downtime_jail_duration;
-            info.jailed_until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.missed_blocks_counter = 0;
-            info.index_offset = 0;
-            delete_missed_block_bitmap(ctx, cons)?;
-        }
-    }
+    downtime::apply(ctx, cons, cons_str, power, signing, &mut info)?;
     set_signing_info(ctx, cons, &info)
 }
 
@@ -520,9 +412,7 @@ fn v046_slash_fraction_downtime(ctx: &mut Context<'_>) -> Result<LegacyDec> {
 fn v046_min_signed_per_window(ctx: &mut Context<'_>) -> Result<i64> {
     let min = x_params::v046::get_dec(ctx, "slashing", "MinSignedPerWindow")?;
     let window = v046_window(ctx)?;
-    min.checked_mul_int64(window)
-        .and_then(|d| d.round_int64())
-        .map_err(math_err)
+    minimum_signed(window, &min).map_err(math_err)
 }
 
 /// cosmos-sdk v0.46 `clearValidatorMissedBlockBitArray`: deletes every
@@ -565,14 +455,13 @@ fn v046_handle_validator_signature(
         .position(window, height, info.start_height, info.index_offset)
         .ok_or_else(|| errs::logic("integer divide by zero"))?;
     let index = vote.index;
-    info.index_offset = vote.next_offset;
     let previous = v046_missed_block(ctx, cons, index)?;
     let missed = !signed;
     let update = MissedBlocks::BitArray.record(info.missed_blocks_counter, previous, missed);
     if update.write_vote {
         v046_set_missed_block(ctx, cons, index, missed)?;
     }
-    info.missed_blocks_counter = update.counter;
+    info.record_vote(vote, update);
     let min_signed = v046_min_signed_per_window(ctx)?;
     if missed {
         ctx.events.emit(event(
@@ -584,45 +473,15 @@ fn v046_handle_validator_signature(
             ],
         ));
     }
-    // Go `int64` arithmetic wraps (#1105).
-    let min_height = info.start_height.wrapping_add(v046_window(ctx)?);
-    let max_missed = v046_window(ctx)?.wrapping_sub(min_signed);
-    if height > min_height && info.missed_blocks_counter > max_missed {
-        let v = x_staking::store::get_validator_by_cons_addr(ctx, cons)?;
-        // A missing or jailed validator is only logged in Go.
-        if v.is_some_and(|v| !v.jailed) {
-            // `height - ValidatorUpdateDelay - 1`.
-            let distribution_height = height.wrapping_sub(1).wrapping_sub(1);
-            let fraction = v046_slash_fraction_downtime(ctx)?;
-            let burned = x_staking::slash(ctx, cons, distribution_height, power, &fraction)?;
-            ctx.events.emit(event(
-                "slash",
-                [
-                    ("address", cons_str.clone()),
-                    ("power", power.to_string()),
-                    ("reason", "missing_signature".to_owned()),
-                    ("jailed", cons_str.clone()),
-                    ("burned_coins", burned.to_string()),
-                ],
-            ));
-            // `sk.Jail`: `mustGetValidatorByConsAddr`, then `jailValidator`
-            // (a Go panic for an already jailed validator).
-            x_staking::jail(ctx, cons)?;
-            let jail = x_params::v046::get_i64(ctx, "slashing", "DowntimeJailDuration")?;
-            let jail = Duration {
-                seconds: jail / 1_000_000_000,
-                nanos: i32::try_from(jail % 1_000_000_000)
-                    .map_err(|e| errs::logic(e.to_string()))?,
-            };
-            info.jailed_until = sdk::time::add_duration(&ctx.header.time, &jail);
-            info.missed_blocks_counter = 0;
-            info.index_offset = 0;
-            v046_clear_missed_blocks(ctx, cons)?;
-            // The log line's `SlashFractionDowntime(ctx).String()` argument
-            // is evaluated (a metered read) whatever the log level.
-            v046_slash_fraction_downtime(ctx)?;
-        }
-    }
+    // The v0.46 handler reads the same subspace parameter separately for
+    // the minimum height and maximum misses. Both reads consume gas.
+    let signing = SigningWindow {
+        start_height: info.start_height,
+        size: v046_window(ctx)?,
+        min_signed,
+    };
+    v046_window(ctx)?;
+    downtime::apply(ctx, cons, cons_str, power, signing, &mut info)?;
     set_signing_info(ctx, cons, &info)
 }
 
@@ -735,20 +594,12 @@ impl x_staking::StakingHooks for Hooks {
         _val: &[u8],
     ) -> Result<()> {
         let height = ctx.header.height;
-        let info = match get_signing_info(ctx, cons)? {
-            Some(mut i) => {
-                i.start_height = height;
-                i
-            }
-            None => SigningInfo {
-                address: cons_to_string(cons)?,
-                start_height: height,
-                index_offset: 0,
-                jailed_until: sdk::time::unix_epoch(),
-                tombstoned: false,
-                missed_blocks_counter: 0,
-            },
-        };
+        let info = SigningInfo::after_bond(
+            get_signing_info(ctx, cons)?,
+            height,
+            sdk::time::unix_epoch(),
+            || cons_to_string(cons),
+        )?;
         set_signing_info(ctx, cons, &info)
     }
 
@@ -851,7 +702,7 @@ pub fn init_genesis(ctx: &mut Context<'_>, genesis: &serde_json::Value) -> Resul
     }
     for si in &gs.signing_infos {
         let cons = cons_from_string(&si.address)?;
-        let info = SigningInfo::from_proto(&si.validator_signing_info.clone().unwrap_or_default());
+        let info = signing_info_from_proto(si.validator_signing_info.clone().unwrap_or_default());
         set_signing_info(ctx, &cons, &info)?;
     }
     for mb in &gs.missed_blocks {
@@ -923,27 +774,28 @@ pub fn tombstone(ctx: &mut Context<'_>, cons: &[u8]) -> Result<()> {
     set_signing_info(ctx, cons, &info)
 }
 
-/// `Unjail`.
+fn unjail_error(error: UnjailError) -> SdkError {
+    SdkError::new(error.codespace(), error.code(), error.to_string())
+}
+
+/// `Unjail`. Only a confirmed absence uses the SDK's versioned lookup
+/// error. Preserve keeper errors and read signing info after the stake check.
 pub fn unjail(ctx: &mut Context<'_>, val: &[u8]) -> Result<()> {
-    let v = x_staking::store::validator(ctx, val)?;
+    let sdk = ctx.sdk_version();
+    let v = x_staking::store::get_validator(ctx, val)?
+        .ok_or_else(|| unjail_error(UnjailError::NoValidator(sdk)))?;
     let self_del = x_staking::store::get_delegation(ctx, val, val)?
-        .ok_or_else(x_staking::errors::no_delegation)?;
-    let tokens = v.tokens_from_shares(&self_del.shares)?.truncate_int();
-    if tokens < v.min_self_delegation {
-        return Err(errors::self_delegation_too_low_to_unjail()
-            .wrap(format!("{tokens} less than {}", v.min_self_delegation)));
-    }
-    if !v.jailed {
-        return Err(errors::validator_not_jailed());
-    }
+        .ok_or_else(|| unjail_error(UnjailError::NoSelfDelegation(sdk)))?;
+    let stake = v.tokens_from_shares(&self_del.shares)?;
+    check_unjail_stake(&stake, &v.min_self_delegation, v.jailed).map_err(unjail_error)?;
     let cons = v.cons_addr()?;
     if let Some(info) = get_signing_info(ctx, &cons)? {
-        if info.tombstoned {
-            return Err(errors::validator_jailed());
-        }
-        if sdk::time::before(&ctx.header.time, &info.jailed_until) {
-            return Err(errors::validator_jailed());
-        }
+        check_unjail_signing(
+            info.tombstoned,
+            sdk::time::to_nanos(&ctx.header.time),
+            sdk::time::to_nanos(&info.jailed_until),
+        )
+        .map_err(unjail_error)?;
     }
     x_staking::unjail(ctx, &cons)
 }

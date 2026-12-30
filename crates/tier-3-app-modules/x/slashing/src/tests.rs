@@ -33,6 +33,7 @@ fn dec(s: &str) -> String {
     reason = "test code: keeps the downtime, jail, slash and unjail flow in one test"
 )]
 fn downtime_jails_slashes_and_unjail_waits() {
+    // Missing the vote threshold burns the slash and blocks an early unjail.
     x_staking::set_hooks(Arc::new(Hooks));
     let mut m = MultiStore::new();
     for s in [
@@ -67,7 +68,10 @@ fn downtime_jails_slashes_and_unjail_waits() {
     let op = vec![1u8; 20];
     let acct = x_auth::new_account_with_address(&mut ctx, &op).unwrap();
     x_auth::set_account(&mut ctx, &acct).unwrap();
-    x_bank::set_balance(&mut ctx, &op, &sdk::coins::Coin::new("utia", 10_000_000)).unwrap();
+    // The downtime slash burns from both the bonded pool and total supply.
+    let initial = sdk::coins::Coin::new("utia", 10_000_000);
+    x_bank::set_balance(&mut ctx, &op, &initial).unwrap();
+    x_bank::set_supply(&mut ctx, &initial).unwrap();
     let pk = ed25519::PubKey { key: vec![7; 32] };
     let valoper = x_staking::addr::val_to_string(&op).unwrap();
     x_staking::handle_create_validator(
@@ -127,6 +131,8 @@ fn downtime_jails_slashes_and_unjail_waits() {
             assert_eq!(ev, ["liveness", "coin_spent", "burn", "slash"]);
             let slash_ev = &c.events.events()[3];
             assert_eq!(slash_ev.attributes[4].value, "50000");
+            let supply = x_bank::get_supply(&mut c, "utia").unwrap();
+            assert_eq!(supply, sdk::coins::Coin::new("utia", 9_950_000));
         }
     }
     let mut ctx = Context::new(ctx.multistore(), header(5, 1005), ExecMode::Finalize);
@@ -205,6 +211,29 @@ fn params_wire_matches_fixture() {
     let p = Params::from_wire(&p).unwrap();
     assert_eq!(p.encode(), b);
     assert_eq!(p.min_signed_per_window_blocks().unwrap(), 10);
+}
+
+/// The keeper rounds ties to even after a wire round trip, including
+/// when the signing window exceeds the exact integer range of f64.
+#[test]
+fn stored_signing_minimum_rounds_exact_halves_to_even() {
+    let mut params = Params {
+        signed_blocks_window: 5,
+        min_signed_per_window: LegacyDec::from_str_go("0.5").unwrap(),
+        downtime_jail_duration: Duration {
+            seconds: 60,
+            nanos: 0,
+        },
+        slash_fraction_double_sign: LegacyDec::one(),
+        slash_fraction_downtime: LegacyDec::zero(),
+    };
+    for (window, count) in [(5, 2), (7, 4), ((1_i64 << 53) + 1, 1_i64 << 52)] {
+        params.signed_blocks_window = window;
+        let wire = pb::Params::decode(params.encode().as_slice()).unwrap();
+        let stored = Params::from_wire(&wire).unwrap();
+        stored.validate_wire(&wire).unwrap();
+        assert_eq!(stored.min_signed_per_window_blocks().unwrap(), count);
+    }
 }
 
 #[test]
@@ -364,4 +393,109 @@ fn liveness_check_wraps_like_go_int64() {
     assert_eq!((info.missed_blocks_counter, info.index_offset), (1, 1));
     let ev: Vec<_> = c.events.events().iter().map(|e| e.r#type.clone()).collect();
     assert_eq!(ev, ["liveness"]);
+}
+
+#[test]
+fn rebond_updates_only_the_start_height() {
+    use x_staking::StakingHooks as _;
+
+    let mut stores = MultiStore::new();
+    stores.mount(STORE_KEY, Kind::Iavl).unwrap();
+    let cons = [7; 20];
+    let operator = [8; 20];
+    let mut ctx = Context::new(&mut stores, header(21, 1500), ExecMode::Finalize);
+    Hooks
+        .after_validator_bonded(&mut ctx, &cons, &operator)
+        .unwrap();
+    let mut info = get_signing_info(&mut ctx, &cons).unwrap().unwrap();
+    assert_eq!(info.address, cons_to_string(&cons).unwrap());
+    assert_eq!(info.start_height, 21);
+    assert_eq!(info.jailed_until, sdk::time::unix_epoch());
+    info.address = "stored".into();
+    info.index_offset = 37;
+    info.missed_blocks_counter = 3;
+    info.tombstoned = true;
+    info.jailed_until = Timestamp {
+        seconds: 1600,
+        nanos: 4,
+    };
+    set_signing_info(&mut ctx, &cons, &info).unwrap();
+
+    let mut ctx = Context::new(&mut stores, header(49, 1560), ExecMode::Finalize);
+    Hooks
+        .after_validator_bonded(&mut ctx, &cons, &operator)
+        .unwrap();
+    info.start_height = 49;
+    assert_eq!(get_signing_info(&mut ctx, &cons).unwrap(), Some(info));
+}
+
+/// A missing validator or self-delegation belongs to slashing in
+/// v0.46. The later staking keeper returns the lookup error itself.
+#[test]
+fn unjail_identifies_the_keeper_for_missing_records() {
+    let (mut stores, _) = validator_with_window("10", 1);
+    let mut ctx = Context::new(&mut stores, header(4, 104), ExecMode::Finalize);
+    let op = [1_u8; 20];
+    let missing = [2_u8; 20];
+    let record = x_staking::store::get_delegation(&mut ctx, &op, &op)
+        .unwrap()
+        .unwrap();
+    x_staking::store::remove_delegation(&mut ctx, &record).unwrap();
+    let error = unjail(&mut ctx, &missing).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("staking", 3));
+    let error = unjail(&mut ctx, &op).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("staking", 19));
+
+    let _scope = sdk::version::SdkV046Scope::enter(1);
+    let error = unjail(&mut ctx, &missing).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("slashing", 2));
+    let error = unjail(&mut ctx, &op).unwrap_err();
+    assert_eq!((error.codespace, error.code), ("slashing", 6));
+}
+
+// The v0.46 vote handler meters two window reads and a log argument.
+// The jail deadline and bitmap cleanup must use that same legacy path.
+#[test]
+fn legacy_downtime_keeps_param_reads_and_clears_vote_keys() {
+    let (mut state, cons) = validator_with_window("4", 1);
+    state.mount(x_params::STORE_KEY, Kind::Iavl).unwrap();
+    state.mount(x_params::TSTORE_KEY, Kind::Transient).unwrap();
+    let _scope = sdk::version::SdkV046Scope::enter(3);
+    let mut ctx = Context::new(&mut state, header(6, 1006), ExecMode::Finalize);
+    assert!(ctx.is_sdk_v046());
+    for (name, value) in [
+        ("SignedBlocksWindow", "4"),
+        ("MinSignedPerWindow", "1.000000000000000000"),
+        ("SlashFractionDowntime", "0.000000000000000000"),
+        ("DowntimeJailDuration", "60000000001"),
+    ] {
+        x_params::set_raw(
+            &mut ctx,
+            "slashing",
+            name.as_bytes(),
+            serde_json::to_vec(value).unwrap(),
+        )
+        .unwrap();
+    }
+    v046_set_missed_block(&mut ctx, &cons, 7, true).unwrap();
+    let gas = ctx.gas.consumed();
+    v046_handle_validator_signature(&mut ctx, &cons, 5, false).unwrap();
+    // Includes the duplicate parameter reads and the metered log argument.
+    assert_eq!(ctx.gas.consumed() - gas, 56_641);
+    let info = get_signing_info(&mut ctx, &cons).unwrap().unwrap();
+    assert_eq!(info.jailed_until.seconds, 1066);
+    assert_eq!(info.jailed_until.nanos, 1);
+    assert_eq!(info.index_offset, 0);
+    assert_eq!(info.missed_blocks_counter, 0);
+    for index in [0, 7] {
+        assert!(
+            ctx.get(STORE_KEY, &v046_missed_block_key(&cons, index))
+                .unwrap()
+                .is_none()
+        );
+    }
+    let validator = x_staking::store::get_validator_by_cons_addr(&mut ctx, &cons)
+        .unwrap()
+        .unwrap();
+    assert!(validator.jailed);
 }

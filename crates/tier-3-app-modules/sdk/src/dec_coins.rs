@@ -24,6 +24,18 @@ fn m<T>(r: math::Result<T>) -> Result<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DecCoins(pub Vec<DecCoin>);
 
+impl From<Vec<DecCoin>> for DecCoins {
+    fn from(coins: Vec<DecCoin>) -> Self {
+        Self(coins)
+    }
+}
+
+impl AsRef<[DecCoin]> for DecCoins {
+    fn as_ref(&self) -> &[DecCoin] {
+        &self.0
+    }
+}
+
 impl DecCoins {
     /// Empty set.
     #[must_use]
@@ -103,9 +115,7 @@ impl DecCoins {
     /// `AmountOf`.
     #[must_use]
     pub fn amount_of(&self, denom: &str) -> LegacyDec {
-        self.0
-            .iter()
-            .find(|c| c.denom == denom)
+        crate::coins::find(&self.0, denom, |c| &c.denom)
             .map_or_else(LegacyDec::zero, |c| c.amount.clone())
     }
 
@@ -288,5 +298,17 @@ mod tests {
             "10.290000000000000000utia"
         );
         assert_eq!(a.to_proto()[0].amount, "10500000000000000000");
+    }
+    // A duplicate on either side of the midpoint exposes which match Go returns.
+    #[test]
+    fn amount_of_selects_the_sdk_midpoint() {
+        let middle = DecCoin::new("utia", d("2.5"));
+        let raw = DecCoins(vec![
+            DecCoin::new("utia", d("1.5")),
+            middle.clone(),
+            DecCoin::new("utia", d("1.5")),
+        ]);
+        assert_eq!(raw.amount_of("utia"), middle.amount);
+        assert!(raw.amount_of("uatom").is_zero());
     }
 }

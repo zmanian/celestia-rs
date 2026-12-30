@@ -2,6 +2,7 @@
 //! `AllowedMsgAllowance`.
 
 use celestia_proto::Any;
+use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::feegrant::v1beta1::{
     AllowedMsgAllowance, BasicAllowance, Grant, PeriodicAllowance,
 };
@@ -13,8 +14,10 @@ use sdk::{Context, Result};
 
 use crate::errors;
 
-/// Gas per allowed-message check (`gasCostPerIteration`).
-pub const MSG_CHECK_GAS: u64 = 10;
+pub use cosmos_sdk_coins::feegrant::MSG_CHECK_GAS;
+use cosmos_sdk_coins::feegrant::{
+    Basic, Decision, Limit, Periodic, all_message_types_allowed, period_denoms_covered,
+};
 
 /// A decoded fee allowance.
 #[derive(Debug, Clone, PartialEq)]
@@ -31,21 +34,41 @@ fn decode<M: Message + Default>(bz: &[u8]) -> Result<M> {
     M::decode(bz).map_err(|e| sdkerr::unpack_any(e.to_string()))
 }
 
-/// Coins as stored (no sanitizing).
-fn coins(cs: &[celestia_proto::cosmos::base::v1beta1::Coin]) -> Result<Coins> {
-    Coins::from_proto(cs)
-}
-
-/// `Coins.SafeSub(fee...)`: `(a - fee, any negative)` with zeros removed.
-fn safe_sub(a: &Coins, fee: &Coins) -> Result<(Coins, bool)> {
-    let sanitized = sdk::coins::new_coins_go(&fee.to_proto())?;
+/// Keep the original parse order. The SDK sanitizes only the subtrahend.
+fn subtract(limit: &[PbCoin], payment: &[PbCoin]) -> Result<(Vec<PbCoin>, bool)> {
+    let limit = Coins::from_proto(limit)?;
+    let payment = Coins::from_proto(payment)?;
+    let sanitized = sdk::coins::new_coins_go(&payment.to_proto())?;
     let neg: Vec<Coin> = sanitized
         .iter()
         .map(|c| Coin::with_amount(c.denom.clone(), c.amount.neg()))
         .collect();
-    let d = a.add(&Coins(neg))?;
-    let n = d.iter().any(|c| c.amount.is_negative());
-    Ok((d, n))
+    let left = limit.add(&Coins(neg))?;
+    let exceeded = left.iter().any(|c| c.amount.is_negative());
+    Ok((left.to_proto(), exceeded))
+}
+
+fn basic(grant: &mut BasicAllowance) -> Basic<'_, PbCoin> {
+    // An absent repeated protobuf field decodes as an empty Vec.
+    let finite = !grant.spend_limit.is_empty();
+    Basic {
+        expiration_ns: grant.expiration.as_ref().map(sdk::time::to_nanos),
+        spend_limit: finite.then_some(&mut grant.spend_limit),
+    }
+}
+
+fn decision(result: Decision) -> std::result::Result<bool, (bool, sdk::SdkError)> {
+    let label = |limit| match limit {
+        Limit::Basic => "basic allowance",
+        Limit::Absolute => "absolute limit",
+        Limit::Period => "period limit",
+    };
+    match result {
+        Decision::Keep => Ok(false),
+        Decision::Remove => Ok(true),
+        Decision::Expired(limit) => Err((true, errors::fee_limit_expired().wrap(label(limit)))),
+        Decision::Exceeded(limit) => Err((false, errors::fee_limit_exceeded().wrap(label(limit)))),
+    }
 }
 
 /// `Coins.IsValid()` on the coins as Go decoded them (`Err`: the panic of
@@ -177,7 +200,9 @@ impl Allowance {
         match self {
             Self::Basic(a) => basic_validate(a),
             Self::Periodic(a) => {
-                Self::Basic(a.basic.clone().unwrap_or_default()).validate_basic()?;
+                if let Some(basic) = &a.basic {
+                    basic_validate(basic)?;
+                }
                 if !raw_valid(&a.period_spend_limit)? {
                     return Err(sdkerr::invalid_coins(format!(
                         "spend amount is invalid: {}",
@@ -193,20 +218,18 @@ impl Allowance {
                         sdk::coins::raw_coins_string(&a.period_can_spend)
                     )));
                 }
-                let psl = coins(&a.period_spend_limit)?;
-                let basic = a.basic.clone().unwrap_or_default();
-                if !basic.spend_limit.is_empty() {
-                    let bsl = coins(&basic.spend_limit)?;
-                    // Both limits have strictly increasing denoms and positive
-                    // amounts. Consume each basic coin at most once.
-                    let mut remaining = bsl.iter();
-                    let subset = psl.0.len() <= bsl.0.len()
-                        && psl.iter().all(|c| remaining.any(|b| b.denom == c.denom));
-                    if !subset {
-                        return Err(sdkerr::invalid_coins(
-                            "period spend limit has different currency than basic spend limit",
-                        ));
-                    }
+                // Raw validation already checked every amount, including nil,
+                // and enforced strictly increasing denominations.
+                let basic = a
+                    .basic
+                    .as_ref()
+                    .filter(|basic| !basic.spend_limit.is_empty())
+                    .map(|basic| basic.spend_limit.iter().map(|coin| coin.denom.as_str()));
+                let period = a.period_spend_limit.iter().map(|coin| coin.denom.as_str());
+                if !period_denoms_covered(basic, period) {
+                    return Err(sdkerr::invalid_coins(
+                        "period spend limit has different currency than basic spend limit",
+                    ));
                 }
                 if a.period
                     .as_ref()
@@ -245,71 +268,49 @@ impl Allowance {
         fee: &Coins,
         msgs: &[Any],
     ) -> std::result::Result<bool, (bool, sdk::SdkError)> {
-        let now = ctx.header.time;
+        let now_ns = sdk::time::to_nanos(&ctx.header.time);
         let err = |e: sdk::SdkError| (false, e);
         match self {
             Self::Basic(a) => {
-                if a.expiration
-                    .as_ref()
-                    .is_some_and(|e| sdk::time::before(e, &now))
-                {
-                    return Err((true, errors::fee_limit_expired().wrap("basic allowance")));
-                }
-                if a.spend_limit.is_empty() {
-                    return Ok(false);
-                }
-                let lim = coins(&a.spend_limit).map_err(err)?;
-                let (left, neg) = safe_sub(&lim, fee).map_err(err)?;
-                if neg {
-                    return Err((false, errors::fee_limit_exceeded().wrap("basic allowance")));
-                }
-                a.spend_limit = left.to_proto();
-                Ok(left.is_empty())
+                let result = basic(a)
+                    .accept(now_ns, &fee.to_proto(), subtract)
+                    .map_err(err)?;
+                decision(result)
             }
             Self::Periodic(a) => {
-                let basic = a.basic.get_or_insert_with(BasicAllowance::default);
-                if basic
-                    .expiration
-                    .as_ref()
-                    .is_some_and(|e| sdk::time::after(&now, e))
-                {
-                    return Err((true, errors::fee_limit_expired().wrap("absolute limit")));
+                let reset = a.period_reset.unwrap_or_else(sdk::time::go_zero);
+                let reset_ns = sdk::time::to_nanos(&reset);
+                let mut grant = Periodic {
+                    basic: basic(a.basic.get_or_insert_with(BasicAllowance::default)),
+                    period_ns: sdk::time::duration_nanos(&a.period.unwrap_or_default()),
+                    reset_ns,
+                    spend_limit: &a.period_spend_limit,
+                    can_spend: &mut a.period_can_spend,
+                };
+                let result = grant.accept(now_ns, &fee.to_proto(), subtract);
+                // Preserve an absent reset field until the first reset.
+                if grant.reset_ns != reset_ns {
+                    a.period_reset = Some(sdk::time::from_nanos(grant.reset_ns));
                 }
-                try_reset_period(a, &now).map_err(err)?;
-                let pcs = coins(&a.period_can_spend).map_err(err)?;
-                let (left, neg) = safe_sub(&pcs, fee).map_err(err)?;
-                a.period_can_spend = left.to_proto();
-                if neg {
-                    return Err((false, errors::fee_limit_exceeded().wrap("period limit")));
-                }
-                let basic = a.basic.get_or_insert_with(BasicAllowance::default);
-                if basic.spend_limit.is_empty() {
-                    return Ok(false);
-                }
-                let bsl = coins(&basic.spend_limit).map_err(err)?;
-                let (left, neg) = safe_sub(&bsl, fee).map_err(err)?;
-                basic.spend_limit = left.to_proto();
-                if neg {
-                    return Err((false, errors::fee_limit_exceeded().wrap("absolute limit")));
-                }
-                Ok(left.is_empty())
+                decision(result.map_err(err)?)
             }
             Self::AllowedMsg(inner, allowed) => {
-                let mut types = std::collections::HashSet::new();
-                for name in allowed.iter() {
-                    // Go charges every entry, including duplicates.
-                    consume(ctx).map_err(err)?;
-                    types.insert(name.as_str());
-                }
-                for m in msgs {
-                    consume(ctx).map_err(err)?;
-                    if !types.contains(m.type_url.as_str()) {
-                        return Err((
-                            false,
-                            errors::message_not_allowed()
-                                .wrap("message does not exist in allowed messages"),
-                        ));
-                    }
+                let permitted = all_message_types_allowed(
+                    allowed.iter().map(String::as_str),
+                    msgs.iter().map(|message| message.type_url.as_str()),
+                    |gas, label| {
+                        ctx.gas
+                            .consume(gas, label)
+                            .map_err(|_| sdkerr::out_of_gas(""))
+                    },
+                )
+                .map_err(err)?;
+                if !permitted {
+                    return Err((
+                        false,
+                        errors::message_not_allowed()
+                            .wrap("message does not exist in allowed messages"),
+                    ));
                 }
                 let mut copy = (**inner).clone();
                 let r = copy.accept_inner(ctx, fee, msgs);
@@ -322,39 +323,8 @@ impl Allowance {
     }
 }
 
-fn consume(ctx: &mut Context<'_>) -> Result<()> {
-    ctx.gas
-        .consume(MSG_CHECK_GAS, "check msg")
-        .map_err(|_| sdkerr::out_of_gas(""))
-}
-
-/// `PeriodicAllowance.tryResetPeriod`.
-fn try_reset_period(a: &mut PeriodicAllowance, now: &Timestamp) -> Result<()> {
-    let reset = a.period_reset.unwrap_or_else(sdk::time::go_zero);
-    if sdk::time::before(now, &reset) {
-        return Ok(());
-    }
-    let basic = a.basic.clone().unwrap_or_default();
-    let bsl = coins(&basic.spend_limit)?;
-    let (_, neg) = safe_sub(&bsl, &coins(&a.period_spend_limit)?)?;
-    if neg && !bsl.is_empty() {
-        a.period_can_spend.clone_from(&basic.spend_limit);
-    } else {
-        a.period_can_spend.clone_from(&a.period_spend_limit);
-    }
-    let period = a.period.unwrap_or_default();
-    let mut next = sdk::time::add_duration(&reset, &period);
-    if sdk::time::after(now, &next) {
-        next = sdk::time::add_duration(now, &period);
-    }
-    a.period_reset = Some(next);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
-    use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
-
     use super::*;
 
     fn c(denom: &str, amount: &str) -> PbCoin {

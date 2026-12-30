@@ -6,11 +6,16 @@
 //! - `0x02` global account number (`Sequence`, big-endian u64),
 //! - `"accountNumber" || u64` unique index → raw address.
 
+use std::sync::OnceLock;
+
 use celestia_proto::Any;
 use celestia_proto::cosmos::auth::v1beta1::{BaseAccount, GenesisState, ModuleAccount, Params};
 use celestia_proto::cosmos::vesting::v1beta1 as vpb;
-use cosmos_sdk_store::auth::{ACCOUNTS as ACCOUNTS_PREFIX, account_key, number_key};
+use cosmos_sdk_store::auth::{
+    self, ACCOUNTS as ACCOUNTS_PREFIX, PARAMS as PARAMS_KEY, account_key,
+};
 use prost::{Message, Name};
+pub use sdk::address::ModuleAccounts;
 use sdk::error::sdk as errs;
 use sdk::{Context, MultiStore, Result};
 
@@ -22,8 +27,6 @@ pub const STORE_KEY: &str = "acc";
 pub const MODULE_NAME: &str = "auth";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
-
-const PARAMS_KEY: &[u8] = &[0x00];
 
 /// Fee collector module account name.
 pub const FEE_COLLECTOR: &str = "fee_collector";
@@ -50,20 +53,73 @@ pub const MODULE_ACCOUNT_PERMS: &[(&str, &[&str])] = &[
     ("fibre", &[]),
 ];
 
+/// Modern Celestia permits external transfers to governance.
+pub const CELESTIA_ACCOUNTS: ModuleAccounts = ModuleAccounts {
+    permissions: MODULE_ACCOUNT_PERMS,
+    receivers: &["gov"],
+    also_blocked: &[],
+};
+
+// The registration table is fixed for the process. Two Celestia
+// upgrade gates determine which entries participate at this height.
+#[derive(Clone, Copy)]
+struct Registration {
+    accounts: ModuleAccounts,
+    fibre: bool,
+    forwarding: bool,
+}
+
+impl Registration {
+    fn current() -> Self {
+        let release = sdk::version::release(0);
+        Self {
+            accounts: CELESTIA_ACCOUNTS,
+            fibre: release.has_fibre(),
+            forwarding: release.has_forwarding(),
+        }
+    }
+
+    fn includes(self, name: &str) -> bool {
+        match name {
+            "fibre" => self.fibre,
+            "forwarding" => self.forwarding,
+            _ => true,
+        }
+    }
+}
+
 /// The module accounts (`maccPerms`) of the current app version:
 /// celestia-app v9.0.8 (app version 9) has no `fibre` account (ADR 0004),
 /// so its address is neither a module account nor blocked there; v4.1.0 to
 /// v6.4.10 have no `forwarding` account either.
 pub fn module_account_perms()
 -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
-    let release = sdk::version::release(0);
-    let no_fibre = !release.has_fibre();
-    let no_forwarding = !release.has_forwarding();
-    MODULE_ACCOUNT_PERMS.iter().filter(move |(n, _)| match *n {
-        "fibre" => !no_fibre,
-        "forwarding" => !no_forwarding,
-        _ => true,
-    })
+    let registration = Registration::current();
+    registration
+        .accounts
+        .permissions
+        .iter()
+        .filter(move |(name, _)| registration.includes(name))
+}
+
+/// Standard bank recipient rules for the active module accounts. The
+/// legacy and double-hashed Celestia sets are handled by the bank.
+#[must_use]
+pub fn blocks_module_recipient(address: &[u8]) -> bool {
+    use std::collections::BTreeSet;
+
+    // Replaying different upgrades in the same process must not reuse
+    // addresses derived from another combination of optional modules.
+    static BLOCKED: [OnceLock<BTreeSet<[u8; 20]>>; 4] = [const { OnceLock::new() }; 4];
+    let registration = Registration::current();
+    let index = usize::from(registration.fibre) + 2 * usize::from(registration.forwarding);
+    BLOCKED[index]
+        .get_or_init(|| {
+            registration
+                .accounts
+                .blocked_addresses_for(|name| registration.includes(name))
+        })
+        .contains(address)
 }
 
 /// A 20-byte (or 32-byte for some module-derived) account address.
@@ -387,80 +443,72 @@ pub fn has_account(ctx: &mut Context<'_>, addr: &[u8]) -> Result<bool> {
     ctx.has(STORE_KEY, &account_key(addr))
 }
 
-/// `SetAccount` (`IndexedMap.Set` with the unique account-number index).
+/// The account-number index loads the old record with the same
+/// interface unpacking budget and gas charges as `GetAccount`.
+fn stored_number(ctx: &mut Context<'_>, key: &[u8]) -> Result<Option<u64>> {
+    let Some(old) = ctx.get(STORE_KEY, key)? else {
+        return Ok(None);
+    };
+    Ok(Some(map_get_account(ctx, &old)?.account_number()))
+}
+
+/// `SetAccount` with the active release's index order.
 pub fn set_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
-    let addr = acc.address()?;
-    let pk = account_key(&addr);
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 (celestiaorg fork): the account, then its
-        // number's entry; no lookup of the old value.
-        ctx.set(STORE_KEY, pk, acc.to_any().encode_to_vec())?;
-        return ctx.set(STORE_KEY, number_key(acc.account_number()), addr);
+    let number = acc.account_number();
+    let writes = auth::account_writes(
+        ctx.sdk_version(),
+        acc.address()?,
+        number,
+        acc.to_any().encode_to_vec(),
+        |key| stored_number(ctx, key),
+    )?;
+    for write in writes {
+        match write {
+            auth::Write::Remove(key) => ctx.delete(STORE_KEY, &key)?,
+            auth::Write::Set(key, value) => ctx.set(STORE_KEY, key, value)?,
+            auth::Write::Insert(key, value) => {
+                if ctx.has(STORE_KEY, &key)? {
+                    return Err(sdk::error::go_panic(format!(
+                        "collections: conflict: index uniqueness constrain violation: {number}"
+                    )));
+                }
+                ctx.set(STORE_KEY, key, value)?;
+            }
+        }
     }
-    // Unique.Reference: lazily load the old value and drop its index entry.
-    if let Some(old) = ctx.get(STORE_KEY, &pk)? {
-        let old = map_get_account(ctx, &old)?;
-        ctx.delete(STORE_KEY, &number_key(old.account_number()))?;
-    }
-    let nk = number_key(acc.account_number());
-    if ctx.has(STORE_KEY, &nk)? {
-        return Err(errs::conflict(format!(
-            "index uniqueness constrain violation: {}",
-            acc.account_number()
-        )));
-    }
-    ctx.set(STORE_KEY, nk, addr)?;
-    ctx.set(STORE_KEY, pk, acc.to_any().encode_to_vec())
+    Ok(())
 }
 
 /// `RemoveAccount`.
 pub fn remove_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
     let addr = acc.address()?;
-    let pk = account_key(&addr);
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: both keys of the given account.
-        ctx.delete(STORE_KEY, &pk)?;
-        return ctx.delete(STORE_KEY, &number_key(acc.account_number()));
+    let keys = auth::removal_keys(ctx.sdk_version(), &addr, acc.account_number(), |key| {
+        stored_number(ctx, key)
+    })?;
+    let Some(keys) = keys else {
+        return Err(sdk::error::go_panic(format!(
+            "collections: not found: key '{}' of type <nil>",
+            bech32(&addr)?
+        )));
+    };
+    for key in keys {
+        ctx.delete(STORE_KEY, &key)?;
     }
-    if let Some(old) = ctx.get(STORE_KEY, &pk)? {
-        let old = map_get_account(ctx, &old)?;
-        ctx.delete(STORE_KEY, &number_key(old.account_number()))?;
-    }
-    ctx.delete(STORE_KEY, &pk)
+    Ok(())
 }
 
-/// `NextAccountNumber` (`Sequence.Next` via `Item.Get` + `Set`).
+/// `NextAccountNumber` with the active keeper's metered reads.
 pub fn next_account_number(ctx: &mut Context<'_>) -> Result<u64> {
-    let sequence_key = cosmos_sdk_store::auth::next_number_key(ctx.sdk_version());
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: `globalAccountNumber` holds a
-        // `gogotypes.UInt64Value`.
-        let n = ctx
-            .get(STORE_KEY, sequence_key)?
-            .map(|b| protobuf_wkt::UInt64Value::decode(b.as_slice()).map(|v| v.value))
-            .transpose()
-            .map_err(|e| errs::logic(e.to_string()))?
-            .unwrap_or(0);
-        let next = protobuf_wkt::UInt64Value {
-            value: n
-                .checked_add(1)
-                .ok_or_else(|| errs::logic("account number overflow"))?,
-        }
-        .encode_to_vec();
-        ctx.set(STORE_KEY, sequence_key.to_vec(), next)?;
-        return Ok(n);
-    }
-    let n = ctx
-        .get(STORE_KEY, sequence_key)?
-        .map(|b| sdk::codec::decode_u64(&b).ok_or_else(|| errs::logic("bad account number")))
-        .transpose()?
-        .unwrap_or(0);
-    ctx.set(
-        STORE_KEY,
-        sequence_key.to_vec(),
-        (n + 1).to_be_bytes().to_vec(),
-    )?;
-    Ok(n)
+    use cosmos_sdk_store::auth::SequenceError;
+
+    let allocation = auth::next_account_number(ctx.sdk_version(), |key| ctx.get(STORE_KEY, key))
+        .map_err(|error| match error {
+            SequenceError::Read(error) => error,
+            SequenceError::InvalidNumber => errs::logic("bad account number"),
+            SequenceError::Legacy(error) => errs::logic(error.to_string()),
+        })?;
+    ctx.set(STORE_KEY, allocation.key.to_vec(), allocation.value)?;
+    Ok(allocation.number)
 }
 
 /// `NewAccountWithAddress`: a `BaseAccount` with the next account number
@@ -607,6 +655,87 @@ mod tests {
         ms.mount(STORE_KEY, Kind::Iavl)?;
         let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
         f(&mut ctx)
+    }
+
+    // Collections removes the stored reference even if the caller
+    // supplies a stale number. Repeating the removal fails on Map.Get.
+    #[test]
+    fn account_index_uses_the_stored_number_for_removal() -> Result<()> {
+        with_ctx(|ctx| {
+            let addr = [3; 20];
+            let first = new_account_with_address(ctx, &addr)?;
+            set_account(ctx, &first)?;
+            let mut updated = first.clone();
+            updated.base_mut().account_number = 7;
+            set_account(ctx, &updated)?;
+            let key = cosmos_sdk_store::auth::number_key;
+            assert_eq!(ctx.get(STORE_KEY, &key(0))?, None);
+            assert_eq!(ctx.get(STORE_KEY, &key(7))?, Some(addr.to_vec()));
+            remove_account(ctx, &first)?;
+            assert_eq!(ctx.get(STORE_KEY, &key(7))?, None);
+            let err = remove_account(ctx, &first).expect_err("missing collections account");
+            assert!(err.is_panic());
+            assert!(err.log.contains("collections: not found"));
+            Ok(())
+        })
+    }
+
+    // A second address cannot replace an occupied number. The error
+    // comes from the unique index before the primary write.
+    #[test]
+    fn occupied_account_number_preserves_the_owner() -> Result<()> {
+        with_ctx(|ctx| {
+            let owner = new_account_with_address(ctx, &[7; 20])?;
+            set_account(ctx, &owner)?;
+            let mut other = new_account_with_address(ctx, &[8; 20])?;
+            other.base_mut().account_number = owner.account_number();
+            let err = set_account(ctx, &other).expect_err("occupied index");
+            assert!(err.is_panic());
+            assert!(err.log.contains("index uniqueness"));
+            assert!(get_account(ctx, &[8; 20])?.is_none());
+            let key = cosmos_sdk_store::auth::number_key(owner.account_number());
+            assert_eq!(ctx.get(STORE_KEY, &key)?, Some(vec![7; 20]));
+            Ok(())
+        })
+    }
+
+    // Only the first collections allocation falls back to the protobuf key.
+    #[test]
+    fn account_number_continues_from_the_last_legacy_write() -> Result<()> {
+        with_ctx(|ctx| {
+            let old = b"globalAccountNumber";
+            ctx.set(STORE_KEY, old.to_vec(), vec![8, 37])?;
+            {
+                let _v046 = sdk::version::SdkV046Scope::enter(1);
+                assert_eq!(next_account_number(ctx)?, 37);
+            }
+            assert_eq!(ctx.get(STORE_KEY, old)?, Some(vec![8, 38]));
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, None);
+            assert_eq!(next_account_number(ctx)?, 38);
+            assert_eq!(
+                ctx.get(STORE_KEY, &[2])?,
+                Some(39_u64.to_be_bytes().to_vec())
+            );
+            assert_eq!(next_account_number(ctx)?, 39);
+            assert_eq!(ctx.get(STORE_KEY, old)?, Some(vec![8, 38]));
+            Ok(())
+        })
+    }
+
+    // A malformed counter does not authorize allocation from another key.
+    #[test]
+    fn corrupt_account_numbers_do_not_restart_the_sequence() -> Result<()> {
+        with_ctx(|ctx| {
+            let old = b"globalAccountNumber";
+            ctx.set(STORE_KEY, old.to_vec(), vec![8])?;
+            assert!(next_account_number(ctx).is_err());
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, None);
+            ctx.set(STORE_KEY, old.to_vec(), vec![8, 37])?;
+            ctx.set(STORE_KEY, vec![2], vec![0])?;
+            assert!(next_account_number(ctx).is_err());
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, Some(vec![0]));
+            Ok(())
+        })
     }
 
     /// A stored `BaseAccount` at `addr` whose key is a secp256k1 key under
@@ -782,7 +911,7 @@ mod tests {
             let again = get_module_account(ctx, FEE_COLLECTOR)?.unwrap();
             assert_eq!(m, again);
             assert_eq!(
-                ctx.get(STORE_KEY, &number_key(0))?,
+                ctx.get(STORE_KEY, &auth::number_key(0))?,
                 Some(module_address(FEE_COLLECTOR))
             );
             assert_eq!(next_account_number(ctx)?, 1);

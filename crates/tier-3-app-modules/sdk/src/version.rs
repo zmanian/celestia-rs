@@ -119,6 +119,12 @@ pub struct Release {
     pub upgrade_handlers: &'static [&'static str],
     /// The cosmos-sdk the release's `go.mod` replaces cosmos-sdk with.
     pub cosmos_sdk: CosmosSdk,
+    /// Effective ibc-go module, including any Go replacement.
+    pub ibc_go: IbcVersion,
+    /// Effective packet-forward middleware replacement in this binary.
+    pub packet_forward: PacketForwardVersion,
+    /// Go module that provides the evidence keeper.
+    pub evidence: EvidenceVersion,
     /// The hyperlane-cosmos the release builds on (`None` before v4).
     pub hyperlane: Option<HyperlaneCosmos>,
     /// The go-square whose square layout the release constructs.
@@ -132,7 +138,10 @@ pub struct Release {
 
 // Preserve the Celestia-only enum under its existing name. Other modules
 // can select SDK behavior independently of the chain's app version.
-pub use cosmos_sdk_version::{CelestiaSdk as CosmosSdk, SdkVersion, StoreLayout};
+pub use cosmos_sdk_version::{
+    CelestiaSdk as CosmosSdk, EvidenceVersion, IbcVersion, ModuleVersions, PacketForwardVersion,
+    SdkVersion, StoreLayout,
+};
 
 /// The SDK executing this call. Only the explicit legacy driver may opt
 /// into the v0.46 store layout. Version 1 outside that driver uses the
@@ -314,14 +323,21 @@ const V10_STORES: &[&str] = &[
 /// The memory store cosmos-sdk v0.46 lists in the commit info.
 const V046_MEMORY_STORES: &[&str] = &["mem_capability"];
 
-/// The dependencies of a release: cosmos-sdk, hyperlane-cosmos, go-square.
-type Deps = (CosmosSdk, Option<HyperlaneCosmos>, GoSquare);
+/// Exact module revisions for each release's execution driver.
+type Deps = (
+    CosmosSdk,
+    IbcVersion,
+    PacketForwardVersion,
+    EvidenceVersion,
+    Option<HyperlaneCosmos>,
+    GoSquare,
+);
 
 const fn entry(
     app_version: u64,
     stores: &'static [&'static str],
     upgrade_handlers: &'static [&'static str],
-    (cosmos_sdk, hyperlane, go_square): Deps,
+    (cosmos_sdk, ibc_go, packet_forward, evidence, hyperlane, go_square): Deps,
 ) -> Release {
     let sdk = SdkVersion::Celestia(cosmos_sdk);
     let sdk_line = match sdk.store_layout() {
@@ -340,6 +356,9 @@ const fn entry(
         commit_memory_stores,
         upgrade_handlers,
         cosmos_sdk,
+        ibc_go,
+        packet_forward,
+        evidence,
         hyperlane,
         go_square,
         // App version 1 executes as itself (the cosmos-sdk v0.46 driver)
@@ -359,65 +378,167 @@ const fn entry(
 /// v9.0.8, then v10, v11 and v12.
 const RELEASES: [Release; 12] = {
     use CosmosSdk as Sdk;
+    use EvidenceVersion as Ev;
     use GoSquare as Sq;
     use HyperlaneCosmos as Hl;
+    use IbcVersion as Ibc;
+    use PacketForwardVersion as Pfm;
     [
-        entry(1, V1_STORES, &[], (Sdk::V0_46, None, Sq::V1)),
-        entry(2, V2_STORES, &[], (Sdk::V0_46, None, Sq::V1)),
-        entry(3, V2_STORES, &[], (Sdk::V0_46, None, Sq::V2)),
+        entry(
+            1,
+            V1_STORES,
+            &[],
+            (
+                Sdk::V0_46,
+                Ibc::CelestiaV6_3_0,
+                Pfm::UpstreamV6_1_2,
+                Ev::EmbeddedV0_46,
+                None,
+                Sq::V1,
+            ),
+        ),
+        entry(
+            2,
+            V2_STORES,
+            &[],
+            (
+                Sdk::V0_46,
+                Ibc::CelestiaV6_3_0,
+                Pfm::UpstreamV6_1_2,
+                Ev::EmbeddedV0_46,
+                None,
+                Sq::V1,
+            ),
+        ),
+        entry(
+            3,
+            V2_STORES,
+            &[],
+            (
+                Sdk::V0_46,
+                Ibc::CelestiaV6_3_0,
+                Pfm::UpstreamV6_1_2,
+                Ev::EmbeddedV0_46,
+                None,
+                Sq::V2,
+            ),
+        ),
         entry(
             4,
             V4_STORES,
             &["v4"],
-            (Sdk::V0_50Celestia1_29, Some(Hl::V1_0_1), Sq::V2),
+            (
+                Sdk::V0_50Celestia1_29,
+                Ibc::UpstreamV8_7_0,
+                Pfm::UpstreamV8_2_0,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_0_1),
+                Sq::V2,
+            ),
         ),
         entry(
             5,
             V4_STORES,
             &["v4", "v5"],
-            (Sdk::V0_50Celestia1_31, Some(Hl::V1_0_1), Sq::V2),
+            (
+                Sdk::V0_50Celestia1_31,
+                Ibc::UpstreamV8_7_0,
+                Pfm::UpstreamV8_2_0,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_0_1),
+                Sq::V2,
+            ),
         ),
         entry(
             6,
             V4_STORES,
             &["v6"],
-            (Sdk::V0_51_8, Some(Hl::V1_0_1), Sq::V3),
+            (
+                Sdk::V0_51_8,
+                Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_0_1),
+                Sq::V3,
+            ),
         ),
         entry(
             7,
             V8_STORES,
             &["v7"],
-            (Sdk::V0_52_1, Some(Hl::V1_1_0), Sq::V3),
+            (
+                Sdk::V0_52_1,
+                Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_1_0),
+                Sq::V3,
+            ),
         ),
         entry(
             8,
             V8_STORES,
             &["v8"],
-            (Sdk::V0_52_6, Some(Hl::V1_1_0), Sq::V3),
+            (
+                Sdk::V0_52_6,
+                Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_1_0),
+                Sq::V3,
+            ),
         ),
         entry(
             9,
             V8_STORES,
             &["v9"],
-            (Sdk::V0_52_8, Some(Hl::V1_1_0), Sq::V4Rc4),
+            (
+                Sdk::V0_52_8,
+                Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
+                Ev::UpstreamV0_1_1,
+                Some(Hl::V1_1_0),
+                Sq::V4Rc4,
+            ),
         ),
         entry(
             10,
             V10_STORES,
             &["v10"],
-            (Sdk::V0_52_12, Some(Hl::CelestiaV1_3), Sq::V4),
+            (
+                Sdk::V0_52_12,
+                Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
+                Ev::CelestiaV0_1_2,
+                Some(Hl::CelestiaV1_3),
+                Sq::V4,
+            ),
         ),
         entry(
             11,
             V10_STORES,
             &["v11"],
-            (Sdk::V0_52_12, Some(Hl::CelestiaV1_3), Sq::V4),
+            (
+                Sdk::V0_52_12,
+                Ibc::CelestiaV8_7_2,
+                Pfm::UpstreamV8_2_0,
+                Ev::CelestiaV0_1_2,
+                Some(Hl::CelestiaV1_3),
+                Sq::V4,
+            ),
         ),
         entry(
             12,
             V10_STORES,
             &["v12"],
-            (Sdk::V0_52_12, Some(Hl::CelestiaV1_3), Sq::V4),
+            (
+                Sdk::V0_53_11,
+                Ibc::CelestiaV8_8_0,
+                Pfm::CelestiaV8_2_1,
+                Ev::CelestiaV0_1_2,
+                Some(Hl::CelestiaV1_3),
+                Sq::V4,
+            ),
         ),
     ]
 };
@@ -428,11 +549,25 @@ pub const CURRENT_APP_VERSION: u64 = 10;
 const CURRENT_RELEASE: &Release = &RELEASES[9];
 
 impl Release {
+    /// Module replacements for this binary. Resolve the executing
+    /// release first when a historical height runs on a later driver.
+    #[must_use]
+    pub const fn modules(&self) -> ModuleVersions {
+        ModuleVersions {
+            sdk: SdkVersion::Celestia(self.cosmos_sdk),
+            ibc: self.ibc_go,
+            packet_forward: Some(self.packet_forward),
+            evidence: self.evidence,
+            wasmd: None,
+            token_factory: None,
+        }
+    }
+
     /// SDK module selected by this binary, independent of the fallback
     /// state machine used for a historical app version.
     #[must_use]
     pub const fn sdk_version(&self) -> SdkVersion {
-        SdkVersion::Celestia(self.cosmos_sdk)
+        self.modules().sdk
     }
 
     /// The release that defines `v`, or `None` outside `1..=12`.
@@ -500,7 +635,7 @@ impl Release {
     /// fails BeginBlock, and FinalizeBlock delivers each tx in turn.
     #[must_use]
     pub const fn sdk_before_v0_52_12(&self) -> bool {
-        !matches!(self.cosmos_sdk, CosmosSdk::V0_52_12)
+        !matches!(self.cosmos_sdk, CosmosSdk::V0_52_12 | CosmosSdk::V0_53_11)
     }
 
     /// The release registers the fibre and valaddr modules (celestia-app
@@ -552,9 +687,11 @@ impl Release {
     /// (v7 on). App version 1 keeps v9's.
     #[must_use]
     pub const fn max_commission_rate_pct(&self) -> u32 {
-        match self.cosmos_sdk {
-            CosmosSdk::V0_50Celestia1_29 | CosmosSdk::V0_50Celestia1_31 | CosmosSdk::V0_51_8 => 25,
-            _ => 60,
+        // The release table presents the v9 compatibility default for
+        // legacy rows. The v0.46 driver has its own message handlers.
+        match self.sdk_version().max_commission_rate_pct() {
+            Some(percent) => percent,
+            None => 60,
         }
     }
 
@@ -880,6 +1017,39 @@ mod tests {
         assert_eq!(Release::for_app_version(13), None);
     }
 
+    // The effective ibc-go module changes independently of the SDK.
+    // Historical fallbacks use the selected driver's module set.
+    #[test]
+    fn executing_release_selects_all_its_module_replacements() {
+        for version in 1..=12 {
+            let modules = Release::executing(version).modules();
+            assert!(modules.wasmd.is_none());
+            assert!(modules.token_factory.is_none());
+            let expected = match version {
+                1 => IbcVersion::CelestiaV6_3_0,
+                4 | 5 => IbcVersion::UpstreamV8_7_0,
+                12 => IbcVersion::CelestiaV8_8_0,
+                _ => IbcVersion::CelestiaV8_7_2,
+            };
+            assert_eq!(modules.ibc, expected);
+            let forward = match version {
+                1 => PacketForwardVersion::UpstreamV6_1_2,
+                12 => PacketForwardVersion::CelestiaV8_2_1,
+                _ => PacketForwardVersion::UpstreamV8_2_0,
+            };
+            assert_eq!(modules.packet_forward, Some(forward));
+            let evidence = match version {
+                1 => EvidenceVersion::EmbeddedV0_46,
+                10..=12 => EvidenceVersion::CelestiaV0_1_2,
+                _ => EvidenceVersion::UpstreamV0_1_1,
+            };
+            assert_eq!(modules.evidence, evidence);
+            if matches!(version, 2 | 3 | 7) {
+                assert_eq!(modules, Release::executing(9).modules());
+            }
+        }
+    }
+
     /// Plan names each Go binary registers (`app/upgrades.go`): v3.13.0
     /// none (v1 -> v2 and v2 -> v3 are not x/upgrade plans), v5.0.12 both
     /// `v4` and `v5`, the others `v{appconsts.Version}`.
@@ -933,6 +1103,8 @@ mod tests {
         assert_eq!(sdk_version(1), modern);
         set_app_version(10);
         assert_eq!(sdk_version(9), SdkVersion::Celestia(CosmosSdk::V0_52_12));
+        set_app_version(12);
+        assert_eq!(sdk_version(11), SdkVersion::Celestia(CosmosSdk::V0_53_11));
         set_app_version(previous);
     }
 
@@ -1109,12 +1281,8 @@ mod tests {
         assert_eq!(deps(7), ("v0.52.1", Some(Hl::V1_1_0), GoSquare::V3));
         assert_eq!(deps(8), ("v0.52.6", Some(Hl::V1_1_0), GoSquare::V3));
         assert_eq!(deps(9), ("v0.52.8", Some(Hl::V1_1_0), GoSquare::V4Rc4));
-        for v in 10..=12 {
-            assert_eq!(
-                deps(v),
-                ("v0.52.12", Some(Hl::CelestiaV1_3), GoSquare::V4),
-                "v{v}"
-            );
+        for (v, tag) in [(10, "v0.52.12"), (11, "v0.52.12"), (12, "v0.53.11")] {
+            assert_eq!(deps(v), (tag, Some(Hl::CelestiaV1_3), GoSquare::V4), "v{v}");
         }
     }
 
@@ -1132,6 +1300,7 @@ mod tests {
             (7, "v0.52.8"),
             (9, "v0.52.8"),
             (10, "v0.52.12"),
+            (12, "v0.53.11"),
             (13, "v0.52.12"),
         ] {
             set_app_version(v);

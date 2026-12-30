@@ -18,7 +18,8 @@ pub use iavl::{CommitInfo, Hash, Version};
 
 pub mod unwind;
 
-pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig};
+pub use cosmos_sdk_gas::{BlockGas, Gas, GasConfig, MeteredCursor, StoreCharge};
+use cosmos_sdk_gas::{ChargeError, TransactionGas};
 
 /// Result alias for key/value store helpers.
 pub type Result<T> = core::result::Result<T, Error>;
@@ -603,37 +604,33 @@ impl GasStore<'_> {
     /// Return the value for `key`, if present, charging read gas.
     pub fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         validate_key(key)?;
-        self.meter.consume(self.config.read_cost_flat, READ_FLAT)?;
-        let value = self.parent.get(key)?;
-        self.consume_bytes(self.config.read_cost_per_byte, key.len())?;
-        self.consume_bytes(
-            self.config.read_cost_per_byte,
-            value.as_ref().map_or(0, Vec::len),
-        )?;
-        Ok(value)
+        self.config.read(
+            key.len(),
+            || self.parent.get(key),
+            |charge| self.meter.consume_store(charge),
+        )
     }
 
     /// Return true when `key` exists, charging has gas.
     pub fn has(&mut self, key: &[u8]) -> Result<bool> {
         validate_key(key)?;
-        self.meter.consume(self.config.has_cost, HAS)?;
+        self.meter.consume_store(self.config.has())?;
         self.parent.has(key)
     }
 
     /// Insert or replace a key/value pair, charging write gas before mutation.
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<Option<Vec<u8>>> {
         validate_key(&key)?;
-        self.meter
-            .consume(self.config.write_cost_flat, WRITE_FLAT)?;
-        self.consume_bytes(self.config.write_cost_per_byte, key.len())?;
-        self.consume_bytes(self.config.write_cost_per_byte, value.len())?;
+        self.config.write(key.len(), value.len(), |charge| {
+            self.meter.consume_store(charge)
+        })?;
         self.parent.set(key, value)
     }
 
     /// Delete a key/value pair, charging delete gas.
     pub fn delete(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         validate_key(key)?;
-        self.meter.consume(self.config.delete_cost, DELETE)?;
+        self.meter.consume_store(self.config.delete())?;
         self.parent.delete(key)
     }
 
@@ -662,19 +659,15 @@ impl GasStore<'_> {
         } else {
             self.parent.iter(start, end)?.entries
         };
-        let mut iter = GasIter {
+        let mut entries = entries.into_iter();
+        let cursor = MeteredCursor::open(self.config, entries.next(), |charge| {
+            self.meter.consume_store(charge)
+        })?;
+        Ok(GasIter {
             entries,
-            index: 0,
+            cursor,
             meter: self.meter,
-            config: self.config,
-        };
-        iter.consume_seek_gas()?;
-        Ok(iter)
-    }
-
-    fn consume_bytes(&mut self, cost: Gas, len: usize) -> Result<()> {
-        let amount = gas_for_bytes(cost, len)?;
-        self.meter.consume(amount, PER_BYTE)
+        })
     }
 }
 
@@ -710,52 +703,37 @@ impl Iterator for Iter {
     }
 }
 
+impl cosmos_sdk_gas::StoreEntry for Entry {
+    fn lengths(&self) -> (usize, usize) {
+        (self.key.len(), self.value.len())
+    }
+}
+
 /// Gas-metered iterator over owned entries.
 #[derive(Debug)]
 pub struct GasIter<'a> {
-    entries: Vec<Entry>,
-    index: usize,
+    entries: std::vec::IntoIter<Entry>,
+    cursor: MeteredCursor<Entry>,
     meter: &'a mut GasMeter,
-    config: GasConfig,
-}
-
-impl GasIter<'_> {
-    fn consume_seek_gas(&mut self) -> Result<()> {
-        if let Some(entry) = self.entries.get(self.index) {
-            let key_cost = gas_for_bytes(self.config.read_cost_per_byte, entry.key.len())?;
-            self.meter.consume(key_cost, VALUE_PER_BYTE)?;
-            let value_cost = gas_for_bytes(self.config.read_cost_per_byte, entry.value.len())?;
-            self.meter.consume(value_cost, VALUE_PER_BYTE)?;
-        }
-        self.meter
-            .consume(self.config.iter_next_cost_flat, ITER_NEXT_FLAT)
-    }
 }
 
 impl Iterator for GasIter<'_> {
     type Item = Result<Entry>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.index >= self.entries.len() {
-            return None;
-        }
-        if let Err(err) = self.consume_seek_gas() {
-            return Some(Err(err));
-        }
-        let entry = self.entries.get(self.index).cloned()?;
-        self.index += 1;
-        Some(Ok(entry))
+        self.cursor
+            .advance(
+                |charge| self.meter.consume_store(charge),
+                |_| Ok(self.entries.next()),
+            )
+            .transpose()
     }
 }
 
 /// Gas meter for store operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GasMeter {
-    limit: Option<Gas>,
-    consumed: Gas,
-    /// The first consumption past the limit: its descriptor and the gas
-    /// consumed after it (Go panics right there with `ErrorOutOfGas`).
-    first_out_of_gas: Option<(&'static str, Gas)>,
+    meter: TransactionGas,
     /// Optional charge trace for Hyperlane's routing-cycle acceleration.
     charges: Option<Vec<(Gas, &'static str)>>,
     /// The least gas to report as consumed (celestia-app `gasFloorMeter`).
@@ -767,9 +745,7 @@ impl GasMeter {
     #[must_use]
     pub const fn new(limit: Gas) -> Self {
         Self {
-            limit: Some(limit),
-            consumed: 0,
-            first_out_of_gas: None,
+            meter: TransactionGas::new(limit),
             charges: None,
             floor: 0,
         }
@@ -779,9 +755,7 @@ impl GasMeter {
     #[must_use]
     pub const fn infinite() -> Self {
         Self {
-            limit: None,
-            consumed: 0,
-            first_out_of_gas: None,
+            meter: TransactionGas::infinite_saturating(),
             charges: None,
             floor: 0,
         }
@@ -790,16 +764,17 @@ impl GasMeter {
     /// Return the gas limit, if finite.
     #[must_use]
     pub const fn limit(&self) -> Option<Gas> {
-        self.limit
+        self.meter.limit()
     }
 
     /// Return total consumed gas.
     #[must_use]
     pub const fn consumed(&self) -> Gas {
-        if self.consumed < self.floor {
+        let consumed = self.meter.consumed();
+        if consumed < self.floor {
             self.floor
         } else {
-            self.consumed
+            consumed
         }
     }
 
@@ -831,41 +806,37 @@ impl GasMeter {
     /// would have run in Go: the transaction fails with this location.
     #[must_use]
     pub const fn first_out_of_gas(&self) -> Option<(&'static str, Gas)> {
-        self.first_out_of_gas
+        self.meter.first_out_of_gas()
     }
 
     /// Rewinds the consumed gas to the moment of the first out-of-gas
     /// consumption (Go's `GasConsumed()` when the panic was recovered).
     pub fn rewind_to_first_out_of_gas(&mut self) {
-        if let Some((_, consumed)) = self.first_out_of_gas {
-            self.consumed = consumed;
-        }
+        self.meter.rewind_to_first_out_of_gas();
     }
 
     /// Return consumed gas capped at the finite limit.
     #[must_use]
     pub fn consumed_to_limit(&self) -> Gas {
-        self.limit
-            .map_or(self.consumed, |limit| self.consumed.min(limit))
-            .max(self.floor)
+        self.meter.consumed_to_limit().max(self.floor)
     }
 
     /// Return remaining gas for finite meters.
     #[must_use]
     pub fn remaining(&self) -> Option<Gas> {
-        self.limit.map(|limit| limit.saturating_sub(self.consumed))
+        self.meter.remaining()
     }
 
     /// Return true when consumed gas is strictly past the finite limit.
     #[must_use]
     pub fn is_past_limit(&self) -> bool {
-        self.limit.is_some_and(|limit| self.consumed > limit)
+        self.meter.is_past_limit()
     }
 
     /// Return true when consumed gas is greater than or equal to the finite limit.
     #[must_use]
     pub fn is_out_of_gas(&self) -> bool {
-        self.limit.is_some_and(|limit| self.consumed >= limit)
+        self.meter.is_out_of_gas()
     }
 
     /// Go's `ConsumeGas(GasConsumed(), descriptor)` in a deferred call: all
@@ -874,17 +845,27 @@ impl GasMeter {
     /// that panic, the second consumption panics too, and its descriptor and
     /// gas are what the transaction reports.
     pub fn consume_again(&mut self, descriptor: &'static str) -> Result<()> {
-        let Some((_, at_panic)) = self.first_out_of_gas else {
+        let Some(consumed) = self
+            .first_out_of_gas()
+            .and_then(|(_, at_panic)| self.meter.charge_on_unwind(at_panic, descriptor))
+        else {
             return self.consume(self.consumed(), descriptor);
         };
-        let consumed = at_panic.saturating_add(at_panic);
-        self.first_out_of_gas = Some((descriptor, consumed));
-        self.consumed = self.consumed.max(consumed);
         Err(Error::OutOfGas {
             descriptor,
-            limit: self.limit.unwrap_or(Gas::MAX),
+            limit: self.limit().unwrap_or(Gas::MAX),
             consumed,
         })
+    }
+
+    // The low-level adapter has always reported a common descriptor
+    // for read and write byte charges. The SDK context keeps both names.
+    fn consume_store(&mut self, charge: StoreCharge) -> Result<()> {
+        let descriptor = match charge.descriptor {
+            "ReadPerByte" | "WritePerByte" => "PerByte",
+            other => other,
+        };
+        self.consume(charge.amount.ok_or(Error::GasOverflow)?, descriptor)
     }
 
     /// Consume gas, returning an error if the finite limit is exceeded.
@@ -896,25 +877,24 @@ impl GasMeter {
         if let Some(charges) = &mut self.charges {
             charges.push((amount, descriptor));
         }
-        let Some(next) = self.consumed.checked_add(amount) else {
-            self.consumed = Gas::MAX;
-            return Err(Error::GasOverflow);
-        };
-        self.consumed = next;
-        if let Some(limit) = self.limit
-            && self.consumed > limit
-        {
-            if self.first_out_of_gas.is_none() {
-                self.first_out_of_gas = Some((descriptor, self.consumed));
-                unwind::raise_out_of_gas();
-            }
-            return Err(Error::OutOfGas {
-                descriptor,
+        match self.meter.consume(amount, descriptor) {
+            Ok(()) => Ok(()),
+            Err(ChargeError::Overflow) => Err(Error::GasOverflow),
+            Err(ChargeError::OutOfGas {
                 limit,
-                consumed: self.consumed,
-            });
+                consumed,
+                first,
+            }) => {
+                if first {
+                    unwind::raise_out_of_gas();
+                }
+                Err(Error::OutOfGas {
+                    descriptor,
+                    limit,
+                    consumed,
+                })
+            }
         }
-        Ok(())
     }
 }
 
@@ -984,14 +964,6 @@ pub fn u64_from_big_endian(bytes: &[u8]) -> Result<u64> {
     Ok(u64::from_be_bytes(bytes))
 }
 
-const ITER_NEXT_FLAT: &str = "IterNextFlat";
-const VALUE_PER_BYTE: &str = "ValuePerByte";
-const WRITE_FLAT: &str = "WriteFlat";
-const READ_FLAT: &str = "ReadFlat";
-const HAS: &str = "Has";
-const DELETE: &str = "Delete";
-const PER_BYTE: &str = "PerByte";
-
 fn validate_key(key: &[u8]) -> Result<()> {
     if key.is_empty() {
         return Err(Error::EmptyKey);
@@ -1033,16 +1005,14 @@ fn prefixed_bound(prefix: &[u8], bound: Option<&[u8]>) -> Option<Vec<u8>> {
     }
 }
 
-fn gas_for_bytes(cost: Gas, len: usize) -> Result<Gas> {
-    cosmos_sdk_gas::byte_cost(cost, len).ok_or(Error::GasOverflow)
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        DELETE, Entry, Error, GasConfig, GasMeter, Store, inclusive_end_bytes, prefix_end_bytes,
+        Entry, Error, GasConfig, GasMeter, Store, inclusive_end_bytes, prefix_end_bytes,
         u64_from_big_endian, u64_to_big_endian,
     };
+
+    const DELETE: &str = "Delete";
 
     fn entries(iter: impl Iterator<Item = Entry>) -> Vec<(Vec<u8>, Vec<u8>)> {
         iter.map(|entry| (entry.key, entry.value)).collect()
@@ -1108,6 +1078,46 @@ mod tests {
         let mut inf = GasMeter::infinite();
         assert!(inf.consume(u64::MAX / 2, "x").is_ok());
         assert!(inf.first_out_of_gas().is_none());
+    }
+
+    /// Only the first excess charge triggers unwinding. The trace records all
+    /// attempts, and an unlimited meter saturates on arithmetic overflow.
+    #[test]
+    fn transaction_meter_preserves_trace_and_recovery_boundaries() {
+        use crate::unwind::{Unwind, scope};
+        let mut meter = GasMeter::new(10);
+        meter.record_charges();
+        let (first, event) = scope(|| {
+            assert!(meter.consume(10, "exact").is_ok());
+            assert!(meter.is_out_of_gas());
+            assert!(!meter.is_past_limit());
+            meter.consume(1, "first")
+        });
+        assert_eq!(event, Some(Unwind::OutOfGas));
+        assert_eq!(
+            first,
+            Err(Error::OutOfGas {
+                descriptor: "first",
+                limit: 10,
+                consumed: 11
+            })
+        );
+        let (later, event) = scope(|| meter.consume(3, "later"));
+        assert!(later.is_err());
+        assert_eq!(event, None);
+        assert_eq!(meter.recorded_charges(), 3);
+        assert_eq!(
+            meter.take_charges(),
+            [(10, "exact"), (1, "first"), (3, "later")]
+        );
+        meter.rewind_to_first_out_of_gas();
+        assert_eq!(meter.consumed(), 11);
+        assert_eq!(meter.consumed_to_limit(), 10);
+        let mut meter = GasMeter::infinite();
+        assert!(meter.consume(u64::MAX, "max").is_ok());
+        assert_eq!(meter.consume(1, "overflow"), Err(Error::GasOverflow));
+        assert_eq!(meter.consumed(), u64::MAX);
+        assert_eq!(meter.first_out_of_gas(), None);
     }
 
     #[test]
@@ -1374,6 +1384,29 @@ mod tests {
         overflow.consume(u64::MAX, "max")?;
         assert_eq!(overflow.consume(1, "overflow"), Err(Error::GasOverflow));
         assert_eq!(overflow.consumed(), u64::MAX);
+        Ok(())
+    }
+
+    /// The adapter records one common byte label, including a zero-byte miss.
+    #[test]
+    fn store_charges_keep_the_adapter_byte_descriptor() -> Result<(), Error> {
+        let mut store = Store::new();
+        let mut meter = GasMeter::infinite();
+        meter.record_charges();
+        let mut gas = store.with_gas(&mut meter, GasConfig::kv());
+        assert!(gas.get(b"none")?.is_none());
+        gas.set(b"key".to_vec(), b"abcdefgh".to_vec())?;
+        assert_eq!(
+            meter.take_charges(),
+            [
+                (1000, "ReadFlat"),
+                (12, "PerByte"),
+                (0, "PerByte"),
+                (2000, "WriteFlat"),
+                (90, "PerByte"),
+                (240, "PerByte")
+            ]
+        );
         Ok(())
     }
 

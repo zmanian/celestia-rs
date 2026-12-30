@@ -7,6 +7,10 @@
 use celestia_proto::Any;
 use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
+use cosmos_sdk_coins::staking::{
+    Cancellation, CancellationError, CreationError, InitialRates, MinimumError, ValidatorCreation,
+    ValidatorEdit, cancel_unbonding,
+};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, is_valid_denom};
 use sdk::error::sdk as errs;
@@ -23,14 +27,14 @@ use crate::validator::update_validator_commission;
 /// `types.MaxCommissionRate` (60%, celestia fork).
 #[must_use]
 pub fn max_commission_rate() -> LegacyDec {
-    LegacyDec::new_with_prec(60, 2).unwrap_or_default()
+    LegacyDec::from_percent(60)
 }
 
 /// `types.MaxCommissionRate` of the release's cosmos-sdk
 /// ([`sdk::version::Release::max_commission_rate_pct`]).
 #[must_use]
 pub fn max_commission_rate_for(release: &sdk::version::Release) -> LegacyDec {
-    LegacyDec::new_with_prec(i64::from(release.max_commission_rate_pct()), 2).unwrap_or_default()
+    LegacyDec::from_percent(release.max_commission_rate_pct())
 }
 
 fn invalid_addr(what: &str, e: &sdk::SdkError) -> sdk::SdkError {
@@ -52,43 +56,107 @@ pub fn parse_coin(c: Option<&PbCoin>) -> (Coin, bool) {
     }
 }
 
-/// `CommissionRates.Validate` of the decoded rates. An empty customtype
-/// field is a nil `LegacyDec` in Go, which `Validate` dereferences (panic)
-/// as soon as it reaches it, after any earlier failing check.
+fn creation_error(error: CreationError) -> sdk::SdkError {
+    if let Some((space, code)) = error.abci() {
+        return sdk::SdkError::new(space, code, error.to_string());
+    }
+    // The v0.46 and modern recovery scopes both record custom type panics.
+    sdk::error::go_panic(error.to_string())
+}
+
+fn initial_rates(rates: &pb::CommissionRates) -> InitialRates<&str> {
+    InitialRates {
+        rate: &rates.rate,
+        max_rate: &rates.max_rate,
+        max_change_rate: &rates.max_change_rate,
+    }
+}
+
+fn commission_at(
+    rates: InitialRates<LegacyDec>,
+    update_time: protobuf_wkt::Timestamp,
+) -> Commission {
+    Commission {
+        rate: rates.rate,
+        max_rate: rates.max_rate,
+        max_change_rate: rates.max_change_rate,
+        update_time,
+    }
+}
+
+/// Decode the commission custom types in SDK validation order.
 pub fn commission_rates(
     rates: &pb::CommissionRates,
     update_time: protobuf_wkt::Timestamp,
 ) -> Result<Commission> {
-    let nil_dec = |s: &str| -> Result<LegacyDec> {
-        if s.is_empty() {
-            Ok(LegacyDec::zero())
-        } else {
-            wire_dec(s)
-        }
-    };
-    let commission = Commission {
-        rate: nil_dec(&rates.rate)?,
-        max_rate: nil_dec(&rates.max_rate)?,
-        max_change_rate: nil_dec(&rates.max_change_rate)?,
-        update_time,
-    };
-    let one = LegacyDec::one();
-    if rates.max_rate.is_empty() {
-        return Err(nil_deref());
+    let rates = initial_rates(rates).decode().map_err(creation_error)?;
+    Ok(commission_at(rates, update_time))
+}
+
+/// Stateless fields shared by the v0.46 and modern creation handlers.
+pub struct CreateFields<'a> {
+    /// Consensus public key to unpack after checking the owner.
+    pub key: &'a Any,
+    /// Self-delegation with a valid coin and positive amount.
+    pub value: Coin,
+    /// Nonempty description, pending the keeper length checks.
+    pub description: &'a pb::Description,
+    terms: ValidatorCreation,
+}
+
+impl CreateFields<'_> {
+    /// Read the floor before the owner lookup, including the v0.46
+    /// second read when formatting an error.
+    pub fn check_commission(&self, ctx: &mut Context<'_>) -> Result<()> {
+        self.terms.check_commission(
+            ctx.sdk_version(),
+            || store::min_commission_rate(ctx),
+            creation_error,
+        )
     }
-    if !(commission.max_rate.is_negative() || commission.max_rate > one) && rates.rate.is_empty() {
-        return Err(nil_deref());
+
+    /// Install the checked terms and the canonical unpacked consensus key.
+    #[must_use]
+    pub fn into_validator(
+        self,
+        operator: String,
+        key: Any,
+        time: protobuf_wkt::Timestamp,
+    ) -> (Validator, Coin) {
+        let mut validator = Validator::new(operator, key, self.description.clone());
+        validator.commission = commission_at(self.terms.rates, time);
+        validator.min_self_delegation = self.terms.min_self;
+        (validator, self.value)
     }
-    if !(commission.max_rate.is_negative()
-        || commission.max_rate > one
-        || commission.rate.is_negative()
-        || commission.rate > commission.max_rate)
-        && rates.max_change_rate.is_empty()
-    {
-        return Err(nil_deref());
-    }
-    commission.validate_rates()?;
-    Ok(commission)
+}
+
+/// Validate the wire fields after the release-specific signer checks.
+/// Keep description length and key type checks at their keeper positions.
+pub fn check_create_fields(msg: &pb::MsgCreateValidator) -> Result<CreateFields<'_>> {
+    let (value, valid) = parse_coin(msg.value.as_ref());
+    let rates = msg
+        .commission
+        .as_ref()
+        .map(initial_rates)
+        .unwrap_or_default();
+    let description = msg.description.as_ref();
+    let terms = ValidatorCreation::validate_basic(
+        msg.pubkey.is_some(),
+        valid.then_some(&value.amount),
+        description.map(types::description_view).unwrap_or_default(),
+        rates,
+        &msg.min_self_delegation,
+    )
+    .map_err(creation_error)?;
+    Ok(CreateFields {
+        key: msg
+            .pubkey
+            .as_ref()
+            .ok_or_else(errors::empty_validator_pub_key)?,
+        value,
+        description: description.ok_or_else(|| errs::invalid_request("empty description"))?,
+        terms,
+    })
 }
 
 /// Go's recovered nil-pointer panic (a method on a nil `math.Int` /
@@ -141,64 +209,23 @@ pub fn handle_create_validator(
 ) -> Result<pb::MsgCreateValidatorResponse> {
     let val = val_from_string(&msg.validator_address).map_err(|e| invalid_addr("validator", &e))?;
 
-    // msg.Validate
-    let Some(pk_any) = msg.pubkey.as_ref() else {
-        return Err(errors::empty_validator_pub_key());
-    };
-    let (value, value_valid) = parse_coin(msg.value.as_ref());
-    if !value_valid || !value.amount.is_positive() {
-        return Err(errs::invalid_request("invalid delegation amount"));
-    }
-    let description = msg.description.clone().unwrap_or_default();
-    if description == pb::Description::default() {
-        return Err(errs::invalid_request("empty description"));
-    }
-    let rates = msg.commission.clone().unwrap_or_default();
-    if rates == pb::CommissionRates::default() {
-        return Err(errs::invalid_request("empty commission"));
-    }
-    let mut commission = commission_rates(&rates, ctx.header.time)?;
-    if msg.min_self_delegation.is_empty() {
-        return Err(nil_deref());
-    }
-    let min_self = wire_int(&msg.min_self_delegation)?;
-    if !min_self.is_positive() {
-        return Err(errs::invalid_request(
-            "minimum self delegation must be a positive integer",
-        ));
-    }
-    if value.amount < min_self {
-        return Err(errors::self_delegation_below_minimum());
-    }
-
-    let min_rate = store::min_commission_rate(ctx)?;
-    if commission.rate < min_rate {
-        return Err(errors::commission_lt_min_rate().wrap(format!(
-            "cannot set validator commission to less than minimum rate of {min_rate}"
-        )));
-    }
-    let max_rate = max_commission_rate_for(ctx.release());
-    if commission.rate > max_rate {
-        return Err(errors::commission_gt_max_rate().wrap(format!(
-            "cannot set validator commission rate to greater than maximum rate of {max_rate}, proposed {}",
-            commission.max_rate
-        )));
-    }
+    let fields = check_create_fields(msg)?;
+    fields.check_commission(ctx)?;
     if store::get_validator(ctx, &val)?.is_some() {
         return Err(errors::validator_owner_exists());
     }
-    let (pk, pk_type, cons_addr) = unpack_consensus_pubkey(pk_any)?;
+    let (pk, pk_type, cons_addr) = unpack_consensus_pubkey(fields.key)?;
     if store::get_validator_by_cons_addr(ctx, &cons_addr)?.is_some() {
         return Err(errors::validator_pub_key_exists());
     }
     let denom = store::bond_denom(ctx)?;
-    if value.denom != denom {
+    if fields.value.denom != denom {
         return Err(errs::invalid_request(format!(
             "invalid coin denomination: got {}, expected {denom}",
-            value.denom
+            fields.value.denom
         )));
     }
-    types::ensure_description_length(&description)?;
+    types::ensure_description_length(fields.description)?;
     if let Some(vp) = ctx.consensus_params.validator.as_ref()
         && !vp.pub_key_types.iter().any(|t| t == pk_type)
     {
@@ -217,10 +244,8 @@ pub fn handle_create_validator(
 
     // `types.NewValidator` packs the unpacked key again
     // (`NewAnyWithValue`): the stored `Any` is canonical.
-    let mut v = Validator::new(msg.validator_address.clone(), pk.to_any(), description);
-    commission.update_time = ctx.header.time;
-    v.commission = commission;
-    v.min_self_delegation = min_self;
+    let (v, value) =
+        fields.into_validator(msg.validator_address.clone(), pk.to_any(), ctx.header.time);
     store::set_validator(ctx, &v)?;
     store::set_validator_by_cons_addr(ctx, &v)?;
     store::set_new_validator_by_power_index(ctx, &v)?;
@@ -306,78 +331,91 @@ pub fn handle_edit_validator_wire(
     edit_validator(ctx, msg, (empty_field(raw, 4), empty_field(raw, 3)))
 }
 
+/// Validated description and optional fields shared by the v0.46
+/// driver and the current message server.
+pub struct EditFields<'a> {
+    update: ValidatorEdit,
+    description: &'a pb::Description,
+}
+
+/// Run the stateless checks after validating the operator. The two
+/// flags indicate present but empty minimum and rate custom fields.
+pub fn check_edit_fields(
+    msg: &pb::MsgEditValidator,
+    (nil_min_self, nil_rate): (bool, bool),
+) -> Result<EditFields<'_>> {
+    let description = msg
+        .description
+        .as_ref()
+        .ok_or_else(|| errs::invalid_request("empty description"))?;
+    let fields = ValidatorEdit::validate_basic(
+        types::description_view(description),
+        || {
+            if nil_min_self {
+                return Err(nil_deref());
+            }
+            let raw = &msg.min_self_delegation;
+            (!raw.is_empty()).then(|| wire_int(raw)).transpose()
+        },
+        || {
+            if nil_rate {
+                return Err(nil_deref());
+            }
+            let raw = &msg.commission_rate;
+            (!raw.is_empty()).then(|| wire_dec(raw)).transpose()
+        },
+        errs::invalid_request,
+    )?;
+    Ok(EditFields {
+        update: fields,
+        description,
+    })
+}
+
+/// Apply the keeper changes after the executing version's message checks.
+/// The caller emits events using that version's commission encoding.
+pub fn apply_validator_edit(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    fields: EditFields<'_>,
+) -> Result<Validator> {
+    let EditFields {
+        update: fields,
+        description,
+    } = fields;
+    let mut v = store::validator(ctx, val)?;
+    v.description = types::update_description(&v.description, description)?;
+    if let Some(rate) = &fields.rate {
+        let commission = update_validator_commission(ctx, &v, rate)?;
+        crate::hooks::hooks().before_validator_modified(ctx, val)?;
+        v.commission = commission;
+    }
+    fields
+        .check_minimum(&v.min_self_delegation, &v.tokens)
+        .map_err(|error| match error {
+            MinimumError::NotIncreased => errors::min_self_delegation_decreased(),
+            MinimumError::AboveTokens => errors::self_delegation_below_minimum(),
+        })?;
+    if let Some(minimum) = fields.min_self {
+        v.min_self_delegation = minimum;
+    }
+    store::set_validator(ctx, &v)?;
+    Ok(v)
+}
+
 fn edit_validator(
     ctx: &mut Context<'_>,
     msg: &pb::MsgEditValidator,
     (nil_min_self, nil_rate): (bool, bool),
 ) -> Result<pb::MsgEditValidatorResponse> {
     let val = val_from_string(&msg.validator_address).map_err(|e| invalid_addr("validator", &e))?;
-    let description = msg.description.clone().unwrap_or_default();
-    if description == pb::Description::default() {
-        return Err(errs::invalid_request("empty description"));
-    }
-    // `!msg.MinSelfDelegation.IsPositive()` on a nil value.
-    if nil_min_self {
-        return Err(nil_deref());
-    }
-    let min_self = if msg.min_self_delegation.is_empty() {
-        None
-    } else {
-        Some(wire_int(&msg.min_self_delegation)?)
-    };
-    if let Some(m) = &min_self
-        && !m.is_positive()
-    {
-        return Err(errs::invalid_request(
-            "minimum self delegation must be a positive integer",
-        ));
-    }
-    // `msg.CommissionRate.GT(..)` on a nil value, after the check above.
-    if nil_rate {
-        return Err(nil_deref());
-    }
-    let rate = if msg.commission_rate.is_empty() {
-        None
-    } else {
-        Some(wire_dec(&msg.commission_rate)?)
-    };
-    if let Some(r) = &rate {
-        if *r > LegacyDec::one() || r.is_negative() {
-            return Err(errs::invalid_request(
-                "commission rate must be between 0 and 1 (inclusive)",
-            ));
-        }
-        let min = store::min_commission_rate(ctx)?;
-        if *r < min {
-            return Err(errs::invalid_request(format!(
-                "commission rate cannot be less than the min commission rate {min}"
-            )));
-        }
-        let max = max_commission_rate_for(ctx.release());
-        if *r > max {
-            return Err(errs::invalid_request(format!(
-                "commission rate cannot be greater than the max commission rate {max}, proposed: {r}"
-            )));
-        }
-    }
-
-    let mut v = store::validator(ctx, &val)?;
-    v.description = types::update_description(&v.description, &description)?;
-    if let Some(r) = &rate {
-        let c = update_validator_commission(ctx, &v, r)?;
-        crate::hooks::hooks().before_validator_modified(ctx, &val)?;
-        v.commission = c;
-    }
-    if let Some(m) = min_self {
-        if m <= v.min_self_delegation {
-            return Err(errors::min_self_delegation_decreased());
-        }
-        if m > v.tokens {
-            return Err(errors::self_delegation_below_minimum());
-        }
-        v.min_self_delegation = m;
-    }
-    store::set_validator(ctx, &v)?;
+    let fields = check_edit_fields(msg, (nil_min_self, nil_rate))?;
+    fields.update.check_commission(
+        ctx.sdk_version(),
+        || store::min_commission_rate(ctx),
+        errs::invalid_request,
+    )?;
+    let v = apply_validator_edit(ctx, &val, fields)?;
     ctx.events.emit(event(
         "edit_validator",
         [
@@ -510,41 +548,35 @@ pub fn handle_cancel_unbonding_delegation(
             msg.delegator_address, msg.validator_address
         )));
     };
-    let Some(idx) = ubd
-        .entries
-        .iter()
-        .position(|e| e.creation_height == msg.creation_height)
-    else {
-        return Err(errs::not_found(format!(
-            "unbonding delegation entry is not found at block height {}",
-            msg.creation_height
-        )));
-    };
-    let mut entry = ubd.entries[idx].clone();
-    if entry.balance < amount.amount {
-        return Err(errs::invalid_request(
-            "amount is greater than the unbonding delegation entry balance",
-        ));
-    }
-    if sdk::time::before(&entry.completion_time, &ctx.header.time) {
-        return Err(errs::invalid_request(
-            "unbonding delegation is already processed",
-        ));
-    }
+    let entries = ubd.entries.iter().map(types::UbdEntry::as_entry);
+    let update = cancel_unbonding(
+        entries,
+        msg.creation_height,
+        &amount.amount,
+        sdk::time::to_nanos(&ctx.header.time),
+    )
+    .map_err(|error| match error {
+        CancellationError::Missing(_) => errs::not_found(error.to_string()),
+        CancellationError::Arithmetic(err) => math_err(err),
+        CancellationError::Amount
+        | CancellationError::Height
+        | CancellationError::Insufficient
+        | CancellationError::Completed => errs::invalid_request(error.to_string()),
+    })?;
     delegation::delegate(ctx, &del, &amount.amount, BondStatus::Unbonding, &v, false)?;
-    let rest = entry
-        .balance
-        .checked_sub(&amount.amount)
-        .map_err(math_err)?;
-    if rest.is_zero() {
-        ubd.entries.remove(idx);
-    } else {
-        entry.balance = rest;
-        entry.initial_balance = entry
-            .initial_balance
-            .checked_sub(&amount.amount)
-            .map_err(math_err)?;
-        ubd.entries[idx] = entry;
+    match update {
+        Cancellation::Remove { index } => {
+            ubd.entries.remove(index);
+        }
+        Cancellation::Reduce {
+            index,
+            initial_balance,
+            balance,
+        } => {
+            let entry = &mut ubd.entries[index];
+            entry.initial_balance = initial_balance;
+            entry.balance = balance;
+        }
     }
     if ubd.entries.is_empty() {
         store::remove_ubd(ctx, &ubd)?;

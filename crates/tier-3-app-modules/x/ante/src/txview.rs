@@ -15,7 +15,11 @@ use crate::pubkey::PubKey;
 use crate::{Fail, R, idx, internal, panic};
 
 /// `address.MaxAddrLen`.
-pub const MAX_ADDR_LEN: usize = 255;
+pub use cosmos_sdk_types::address::bech32::MAX_ADDRESS_LEN as MAX_ADDR_LEN;
+pub use sdk::address::{
+    acc_from_bech32 as acc_address_from_bech32, codec_to_bytes as bech32_to_bytes,
+    verify_address_format,
+};
 
 /// `tx.AuthInfo.Fee` (a nil pointer dereference in Go when absent).
 pub fn fee(tx: &Tx) -> R<&Fee> {
@@ -30,58 +34,17 @@ pub fn gas(tx: &Tx) -> R<u64> {
     Ok(fee(tx)?.gas_limit)
 }
 
-/// `address.Bech32Codec.StringToBytes`.
-pub fn bech32_to_bytes(text: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
-    if text.trim().is_empty() {
-        return Err(internal("empty address string is not allowed"));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(text).map_err(internal)?;
-    if hrp != prefix {
-        return Err(errs::logic(format!(
-            "hrp does not match bech32 prefix: expected '{prefix}' got '{hrp}'"
-        )));
-    }
-    verify_address_format(&bz)?;
-    Ok(bz)
-}
-
-/// `sdk.VerifyAddressFormat`.
-pub fn verify_address_format(bz: &[u8]) -> Result<(), SdkError> {
-    if bz.is_empty() {
-        return Err(errs::unknown_address("addresses cannot be empty"));
-    }
-    if bz.len() > MAX_ADDR_LEN {
-        return Err(errs::unknown_address(format!(
-            "address max length is {MAX_ADDR_LEN}, got {}",
-            bz.len()
-        )));
-    }
-    Ok(())
-}
-
-/// `sdk.AccAddressFromBech32`.
-pub fn acc_address_from_bech32(text: &str) -> Result<Vec<u8>, SdkError> {
-    if text.trim().is_empty() {
-        return Err(internal("empty address string is not allowed"));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(text).map_err(internal)?;
-    let prefix = prefixes().acc;
-    if hrp != prefix {
-        return Err(internal(format!(
-            "invalid Bech32 prefix; expected {prefix}, got {hrp}"
-        )));
-    }
-    verify_address_format(&bz)?;
-    Ok(bz)
+/// The SDK account codec has a distinct representation for empty input.
+fn encode_account(bytes: &[u8]) -> Result<String, SdkError> {
+    cosmos_sdk_types::address::bech32::Codec::Auth(prefixes().acc)
+        .encode(bytes)
+        .map_err(|e| errs::invalid_address(e.to_string()))
 }
 
 /// `Bech32Codec.BytesToString` for account addresses.
 #[must_use]
 pub fn bytes_to_bech32(bz: &[u8]) -> String {
-    if bz.is_empty() {
-        return String::new();
-    }
-    encoding::bech32::encode(prefixes().acc, bz).unwrap_or_default()
+    encode_account(bz).unwrap_or_default()
 }
 
 /// Signers of one message (`codec.GetMsgAnySigners` via `x/tx` signing
@@ -165,22 +128,14 @@ pub fn tx_msg_signers(tx: &Tx, i: usize) -> Result<Vec<Vec<u8>>, SdkError> {
 
 /// `Tx.GetSigners`: unique message signers in order, then the fee payer.
 pub fn signers(tx: &Tx) -> Result<Vec<Vec<u8>>, SdkError> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for i in 0..tx.msgs().len() {
-        for s in tx_msg_signers(tx, i)? {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
     let payer = tx.auth_info.fee.as_ref().map_or("", |f| f.payer.as_str());
-    if !payer.is_empty() {
-        let addr = bech32_to_bytes(payer, prefixes().acc)?;
-        if !out.contains(&addr) {
-            out.push(addr);
-        }
-    }
-    Ok(out)
+    cosmos_sdk_signing::transaction_signers(
+        sdk::version::sdk_version(0),
+        (0..tx.msgs().len()).map(|i| tx_msg_signers(tx, i)),
+        payer,
+        encode_account,
+        |text| bech32_to_bytes(text, prefixes().acc),
+    )
 }
 
 /// `wrapper.FeePayer`.

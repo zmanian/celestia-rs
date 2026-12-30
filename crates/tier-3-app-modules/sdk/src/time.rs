@@ -9,11 +9,10 @@ use protobuf_wkt::{Duration, Timestamp};
 
 use cosmos_sdk_types::time as utc;
 pub use cosmos_sdk_types::time::{
-    GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, go_duration_string,
-    parse_duration, parse_rfc3339_nano,
+    DurationError, GO_ZERO_UNIX_SECONDS, SORTABLE_TIME_FORMAT, SORTABLE_TIME_LEN, TimestampError,
+    duration_from_proto, go_duration_string, parse_duration, parse_rfc3339_nano,
+    validate_timestamp,
 };
-
-const NANOS_PER_SEC: i128 = 1_000_000_000;
 
 /// Nanoseconds since the Unix epoch.
 #[must_use]
@@ -25,12 +24,13 @@ pub fn to_nanos(ts: &Timestamp) -> i128 {
 #[must_use]
 #[expect(
     clippy::cast_possible_truncation,
-    reason = "callers pass nanos built from i64 seconds, so seconds fit i64; nanos is below 1e9"
+    reason = "keep the existing signed Unix seconds conversion after normalization"
 )]
 pub fn from_nanos(n: i128) -> Timestamp {
+    let (seconds, nanos) = utc::split_unix_nanos(n);
     Timestamp {
-        seconds: n.div_euclid(NANOS_PER_SEC) as i64,
-        nanos: n.rem_euclid(NANOS_PER_SEC) as i32,
+        seconds: seconds as i64,
+        nanos,
     }
 }
 
@@ -43,17 +43,9 @@ pub fn duration_nanos(d: &Duration) -> i128 {
 
 /// Go `Duration` from nanoseconds.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the input is i64 nanos, so seconds fit i64 and the remainder is below 1e9"
-)]
 pub fn duration_from_nanos(n: i64) -> Duration {
-    let n = i128::from(n);
-    // Go's Duration proto encoding keeps seconds and nanos with the same sign.
-    Duration {
-        seconds: (n / NANOS_PER_SEC) as i64,
-        nanos: (n % NANOS_PER_SEC) as i32,
-    }
+    let (seconds, nanos) = utc::duration_to_proto(n);
+    Duration { seconds, nanos }
 }
 
 /// Go `t.Add(d)`.
@@ -64,12 +56,8 @@ pub fn add(ts: &Timestamp, d_nanos: i128) -> Timestamp {
 
 /// Go `a.Sub(b)` in nanoseconds: saturates to the `time.Duration` range.
 #[must_use]
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the value is clamped to the i64 range before the cast"
-)]
 pub fn sub(a: &Timestamp, b: &Timestamp) -> i64 {
-    (to_nanos(a) - to_nanos(b)).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+    utc::saturating_sub((a.seconds, a.nanos), (b.seconds, b.nanos))
 }
 
 /// Go `t.IsZero()` (`0001-01-01T00:00:00Z`).
@@ -158,6 +146,16 @@ pub fn format_rfc3339(ts: &Timestamp) -> String {
 mod tests {
     use super::*;
 
+    // Go's time.Parse accepts both spellings, even though the SDK
+    // always writes a two-digit hour and a decimal point.
+    #[test]
+    fn parses_go_queue_time_spellings_and_writes_canonical_utc() {
+        let t = parse_time_bytes(b"1970-01-01T0:00:00,000000006").unwrap();
+        assert_eq!(t.seconds, 0);
+        assert_eq!(t.nanos, 6);
+        assert_eq!(format_time_bytes(&t), b"1970-01-01T00:00:00.000000006");
+    }
+
     #[test]
     fn sortable_format_matches_go() {
         // 2026-10-13T05:29:15.701265606Z (devnet fibre floor).
@@ -181,6 +179,8 @@ mod tests {
         assert_eq!(parse_time_bytes(b"2026-02-30T00:00:00.000000000"), None);
     }
 
+    // Arithmetic carries over second boundaries and saturates when a
+    // difference is outside the range of a Go time.Duration.
     #[test]
     fn arithmetic() {
         let a = Timestamp {
@@ -196,7 +196,10 @@ mod tests {
             }
         );
         assert_eq!(sub(&b, &a), 200_000_000);
-        assert_eq!(add(&a, -11 * NANOS_PER_SEC).seconds, -1);
+        let before = add(&a, -11_000_000_000);
+        assert_eq!(before.seconds, -1);
+        assert_eq!(before.nanos, 900_000_000);
+        assert_eq!(sub(&a, &before), 11_000_000_000);
         assert_eq!(
             sub(
                 &go_zero(),

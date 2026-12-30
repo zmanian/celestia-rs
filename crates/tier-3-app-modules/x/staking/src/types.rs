@@ -4,12 +4,13 @@
 //! `Marshal()` text (`LegacyDec` as its scaled integer), while proto3 JSON
 //! carries decimal strings; [`Repr`] selects which form a proto holds.
 
+use cosmos_sdk_store::staking::UnbondingId;
 use std::fmt::Write as _;
 
 use celestia_proto::Any;
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
-use cosmos_sdk_coins::staking::{DEFAULT_POWER_REDUCTION, ExchangeRate};
+use cosmos_sdk_coins::staking::{Description, ExchangeError, ExchangeRate, PowerReduction};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
@@ -32,6 +33,15 @@ pub enum Repr {
 #[must_use]
 pub fn math_err(e: math::MathError) -> SdkError {
     sdk::error::go_panic(e.to_string())
+}
+
+fn exchange_error(error: ExchangeError) -> SdkError {
+    match error {
+        ExchangeError::NoBacking => errors::insufficient_shares(),
+        ExchangeError::ExceedsDelegation => errs::invalid_request("invalid shares amount"),
+        ExchangeError::ExceedsValidator => sdk::error::go_panic(error.to_string()),
+        ExchangeError::Arithmetic(e) => math_err(e),
+    }
 }
 
 pub(crate) fn dec(s: &str, r: Repr) -> Result<LegacyDec> {
@@ -63,59 +73,29 @@ pub fn int_str(i: &Int) -> String {
 /// `sdk.DefaultPowerReduction` (10^6).
 #[must_use]
 pub fn power_reduction() -> Int {
-    Int::from_u64(DEFAULT_POWER_REDUCTION)
+    PowerReduction::default().units
 }
 
 /// `sdk.TokensToConsensusPower`.
 pub fn tokens_to_consensus_power(tokens: &Int) -> Result<i64> {
-    tokens
-        .checked_quo(&power_reduction())
-        .map_err(math_err)?
-        .to_i64()
-        .ok_or_else(|| sdk::error::go_panic("Int64() out of bound"))
+    PowerReduction::default()
+        .potential(tokens)
+        .map_err(power_error)
+}
+
+pub(super) fn power_error(error: math::MathError) -> SdkError {
+    match error {
+        math::MathError::ConversionOutOfRange => sdk::error::go_panic("Int64() out of bound"),
+        other => math_err(other),
+    }
 }
 
 /// `sdk.TokensFromConsensusPower`.
 pub fn tokens_from_consensus_power(power: i64) -> Result<Int> {
-    Int::from_i64(power)
-        .checked_mul(&power_reduction())
-        .map_err(math_err)
+    PowerReduction::default().tokens(power).map_err(math_err)
 }
 
-/// Validator bond status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BondStatus {
-    /// `BOND_STATUS_UNSPECIFIED`.
-    Unspecified = 0,
-    /// `BOND_STATUS_UNBONDED`.
-    Unbonded = 1,
-    /// `BOND_STATUS_UNBONDING`.
-    Unbonding = 2,
-    /// `BOND_STATUS_BONDED`.
-    Bonded = 3,
-}
-
-impl BondStatus {
-    fn from_i32(v: i32) -> Self {
-        match v {
-            1 => Self::Unbonded,
-            2 => Self::Unbonding,
-            3 => Self::Bonded,
-            _ => Self::Unspecified,
-        }
-    }
-
-    /// Go `BondStatus.String()`.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Unspecified => "BOND_STATUS_UNSPECIFIED",
-            Self::Unbonded => "BOND_STATUS_UNBONDED",
-            Self::Unbonding => "BOND_STATUS_UNBONDING",
-            Self::Bonded => "BOND_STATUS_BONDED",
-        }
-    }
-}
+pub use cosmos_sdk_coins::staking::BondStatus;
 
 /// `Commission`.
 #[derive(Debug, Clone, PartialEq)]
@@ -130,47 +110,40 @@ pub struct Commission {
     pub update_time: Timestamp,
 }
 
+fn commission_error(error: cosmos_sdk_coins::staking::CommissionError) -> SdkError {
+    use cosmos_sdk_coins::staking::CommissionError as Failure;
+    match error {
+        Failure::Negative => errors::commission_negative(),
+        Failure::AboveOne => errors::commission_huge(),
+        Failure::AboveMaximum => errors::commission_gt_max_rate(),
+        Failure::TooSoon => errors::commission_update_time(),
+        Failure::NegativeChange => errors::commission_change_rate_negative(),
+        Failure::ChangeAboveMaximum => errors::commission_change_rate_gt_max_rate(),
+        Failure::IncreaseTooLarge => errors::commission_gt_max_change_rate(),
+        Failure::Arithmetic(error) => math_err(error),
+    }
+}
+
 impl Commission {
-    /// `CommissionRates.Validate`.
-    pub fn validate_rates(&self) -> Result<()> {
-        let one = LegacyDec::one();
-        if self.max_rate.is_negative() {
-            return Err(errors::commission_negative());
+    fn rates(&self) -> cosmos_sdk_coins::staking::CommissionRates<'_> {
+        cosmos_sdk_coins::staking::CommissionRates {
+            rate: &self.rate,
+            max_rate: &self.max_rate,
+            max_change_rate: &self.max_change_rate,
         }
-        if self.max_rate > one {
-            return Err(errors::commission_huge());
-        }
-        if self.rate.is_negative() {
-            return Err(errors::commission_negative());
-        }
-        if self.rate > self.max_rate {
-            return Err(errors::commission_gt_max_rate());
-        }
-        if self.max_change_rate.is_negative() {
-            return Err(errors::commission_change_rate_negative());
-        }
-        if self.max_change_rate > self.max_rate {
-            return Err(errors::commission_change_rate_gt_max_rate());
-        }
-        Ok(())
     }
 
-    /// `Commission.ValidateNewRate`.
+    /// Validate initial rates in SDK field order.
+    pub fn validate_rates(&self) -> Result<()> {
+        self.rates().validate().map_err(commission_error)
+    }
+
+    /// Validate an edit using the SDK's saturating timestamp subtraction.
     pub fn validate_new_rate(&self, new_rate: &LegacyDec, block_time: &Timestamp) -> Result<()> {
-        const DAY_NANOS: i64 = 24 * 3600 * 1_000_000_000;
-        if sdk::time::sub(block_time, &self.update_time) < DAY_NANOS {
-            return Err(errors::commission_update_time());
-        }
-        if new_rate.is_negative() {
-            return Err(errors::commission_negative());
-        }
-        if *new_rate > self.max_rate {
-            return Err(errors::commission_gt_max_rate());
-        }
-        if new_rate.checked_sub(&self.rate).map_err(math_err)? > self.max_change_rate {
-            return Err(errors::commission_gt_max_change_rate());
-        }
-        Ok(())
+        let elapsed = sdk::time::sub(block_time, &self.update_time);
+        self.rates()
+            .validate_new_rate(new_rate, elapsed)
+            .map_err(commission_error)
     }
 
     fn rates_proto(&self) -> pb::CommissionRates {
@@ -364,7 +337,9 @@ impl Validator {
         self.status == BondStatus::Unbonding
     }
 
-    fn exchange_rate(&self) -> ExchangeRate<'_> {
+    /// Token and share balances for staking and distribution conversions.
+    #[must_use]
+    pub fn exchange_rate(&self) -> ExchangeRate<'_> {
         ExchangeRate {
             tokens: &self.tokens,
             shares: &self.delegator_shares,
@@ -413,11 +388,9 @@ impl Validator {
 
     /// `ConsensusPower`.
     pub fn consensus_power(&self) -> Result<i64> {
-        if self.is_bonded() {
-            self.potential_consensus_power()
-        } else {
-            Ok(0)
-        }
+        PowerReduction::default()
+            .consensus(&self.tokens, self.is_bonded())
+            .map_err(power_error)
     }
 
     /// `PotentialConsensusPower`.
@@ -427,16 +400,13 @@ impl Validator {
 
     /// `AddTokensFromDel`: returns the issued shares.
     pub fn add_tokens_from_del(&mut self, amount: &Int) -> Result<LegacyDec> {
-        if self.tokens.is_zero() && !self.delegator_shares.is_zero() {
-            return Err(errors::insufficient_shares());
-        }
-        let issued = self.exchange_rate().issued(amount).map_err(math_err)?;
-        self.tokens = self.tokens.checked_add(amount).map_err(math_err)?;
-        self.delegator_shares = self
-            .delegator_shares
-            .checked_add(&issued)
-            .map_err(math_err)?;
-        Ok(issued)
+        let update = self
+            .exchange_rate()
+            .add_tokens_from_delegation(amount)
+            .map_err(exchange_error)?;
+        self.tokens = update.tokens;
+        self.delegator_shares = update.shares;
+        Ok(update.issued)
     }
 
     /// `RemoveTokens`.
@@ -456,26 +426,22 @@ impl Validator {
         Ok(())
     }
 
-    /// `RemoveDelShares`: returns the removed tokens.
+    /// `ValidateUnbondAmount` after loading the validator and delegation.
+    pub(crate) fn unbond_shares(&self, amount: &Int, held: &LegacyDec) -> Result<LegacyDec> {
+        self.exchange_rate()
+            .unbond_shares(amount, held)
+            .map_err(exchange_error)
+    }
+
+    /// `RemoveDelShares` returns the tokens released by the redeemed shares.
     pub fn remove_del_shares(&mut self, del_shares: &LegacyDec) -> Result<Int> {
-        let remaining = self
-            .delegator_shares
-            .checked_sub(del_shares)
-            .map_err(math_err)?;
-        let issued = if remaining.is_zero() {
-            std::mem::replace(&mut self.tokens, Int::zero())
-        } else {
-            let issued = self.tokens_from_shares(del_shares)?.truncate_int();
-            self.tokens = self.tokens.checked_sub(&issued).map_err(math_err)?;
-            if self.tokens.is_negative() {
-                return Err(sdk::error::go_panic(
-                    "attempting to remove more tokens than available in validator",
-                ));
-            }
-            issued
-        };
-        self.delegator_shares = remaining;
-        Ok(issued)
+        let result = self
+            .exchange_rate()
+            .remove_shares(del_shares)
+            .map_err(exchange_error)?;
+        self.tokens = result.tokens;
+        self.delegator_shares = result.shares;
+        Ok(result.payout)
     }
 
     /// `ABCIValidatorUpdate`.
@@ -552,6 +518,15 @@ pub struct UbdEntry {
 }
 
 impl UbdEntry {
+    pub(crate) fn as_entry(&self) -> cosmos_sdk_coins::staking::UnbondingEntry<'_> {
+        cosmos_sdk_coins::staking::UnbondingEntry {
+            creation_height: self.creation_height,
+            completion_ns: sdk::time::to_nanos(&self.completion_time),
+            initial_balance: &self.initial_balance,
+            balance: &self.balance,
+        }
+    }
+
     /// `IsMature`.
     #[must_use]
     pub fn is_mature(&self, now: &Timestamp) -> bool {
@@ -636,10 +611,24 @@ impl UnbondingDelegation {
         balance: &Int,
         id: u64,
     ) -> Result<bool> {
-        if let Some(e) = self.entries.iter_mut().find(|e| {
-            e.creation_height == creation_height
-                && sdk::time::cmp(&e.completion_time, &min_time).is_eq()
-        }) {
+        self.add_entry_for(creation_height, min_time, balance, UnbondingId::Indexed(id))
+    }
+
+    pub(crate) fn add_entry_for(
+        &mut self,
+        creation_height: i64,
+        min_time: Timestamp,
+        balance: &Int,
+        id: UnbondingId,
+    ) -> Result<bool> {
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| (e.creation_height, sdk::time::to_nanos(&e.completion_time)));
+        if let Some(index) =
+            id.merge_index(creation_height, sdk::time::to_nanos(&min_time), entries)
+        {
+            let e = &mut self.entries[index];
             e.balance = e.balance.checked_add(balance).map_err(math_err)?;
             e.initial_balance = e.initial_balance.checked_add(balance).map_err(math_err)?;
             return Ok(false);
@@ -649,7 +638,7 @@ impl UnbondingDelegation {
             completion_time: min_time,
             initial_balance: balance.clone(),
             balance: balance.clone(),
-            unbonding_id: id,
+            unbonding_id: id.value(),
             unbonding_on_hold_ref_count: 0,
         });
         Ok(true)
@@ -865,52 +854,140 @@ impl Params {
     }
 }
 
+pub(crate) fn description_view(d: &pb::Description) -> Description<'_> {
+    Description {
+        moniker: &d.moniker,
+        identity: &d.identity,
+        website: &d.website,
+        security_contact: &d.security_contact,
+        details: &d.details,
+    }
+}
+
 /// `Description.EnsureLength`.
 pub fn ensure_description_length(d: &pb::Description) -> Result<()> {
-    let checks = [
-        ("moniker", gostr::go_len(&d.moniker), 70),
-        ("identity", gostr::go_len(&d.identity), 3000),
-        ("website", gostr::go_len(&d.website), 140),
-        ("security contact", gostr::go_len(&d.security_contact), 140),
-        ("details", gostr::go_len(&d.details), 280),
-    ];
-    for (name, got, max) in checks {
-        if got > max {
-            return Err(errs::invalid_request(format!(
-                "invalid {name} length; got: {got}, max: {max}"
-            )));
-        }
-    }
-    Ok(())
+    description_view(d)
+        .validate(gostr::go_len)
+        .map_err(|e| errs::invalid_request(e.to_string()))
 }
 
 /// `Description.UpdateDescription`.
 pub fn update_description(old: &pb::Description, new: &pb::Description) -> Result<pb::Description> {
-    const KEEP: &str = "[do-not-modify]";
-    let pick = |n: &String, o: &String| if n == KEEP { o.clone() } else { n.clone() };
-    let d = pb::Description {
-        moniker: pick(&new.moniker, &old.moniker),
-        identity: pick(&new.identity, &old.identity),
-        website: pick(&new.website, &old.website),
-        security_contact: pick(&new.security_contact, &old.security_contact),
-        details: pick(&new.details, &old.details),
-    };
-    ensure_description_length(&d)?;
-    Ok(d)
+    let d = description_view(old)
+        .updated(description_view(new), gostr::go_len)
+        .map_err(|e| errs::invalid_request(e.to_string()))?;
+    Ok(pb::Description {
+        moniker: d.moniker.to_owned(),
+        identity: d.identity.to_owned(),
+        website: d.website.to_owned(),
+        security_contact: d.security_contact.to_owned(),
+        details: d.details.to_owned(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // Each escaped byte of the retained moniker still counts as one.
+    // The new security contact uses two UTF-8 bytes per character.
     #[test]
-    fn validator_roundtrip_matches_fixture() {
+    fn description_edits_count_the_original_go_bytes() {
+        let old = pb::Description {
+            moniker: gostr::from_go_vec(vec![0xff; 70]),
+            website: "old".into(),
+            ..Default::default()
+        };
+        let mut edit = pb::Description {
+            moniker: "[do-not-modify]".into(),
+            security_contact: "é".repeat(70),
+            ..Default::default()
+        };
+        let changed = update_description(&old, &edit).unwrap();
+        assert_eq!(changed.moniker, old.moniker);
+        assert!(changed.website.is_empty());
+        assert_eq!(changed.security_contact, edit.security_contact);
+
+        edit.security_contact.push('x');
+        let error = update_description(&old, &edit).unwrap_err();
+        assert_eq!(error.code, 18);
+        assert_eq!(error.codespace, "sdk");
+        assert!(
+            error
+                .to_string()
+                .contains("invalid security contact length")
+        );
+    }
+
+    // The time check wins even if a rate also exceeds the validator's maximum.
+    #[test]
+    fn commission_updates_preserve_staking_errors_and_the_daily_boundary() {
+        let mut c = Commission {
+            rate: LegacyDec::new_with_prec(10, 2).unwrap(),
+            max_rate: LegacyDec::new_with_prec(30, 2).unwrap(),
+            max_change_rate: LegacyDec::new_with_prec(5, 2).unwrap(),
+            update_time: Timestamp {
+                seconds: 10,
+                nanos: 1,
+            },
+        };
+        let mut day = Timestamp {
+            seconds: 86_410,
+            nanos: 0,
+        };
+        let early = c.validate_new_rate(&LegacyDec::one(), &day).unwrap_err();
+        assert_eq!(early.codespace, "staking");
+        assert_eq!(early.code, 12);
+        day.nanos = 1;
+        let excessive = c.validate_new_rate(&LegacyDec::one(), &day).unwrap_err();
+        assert_eq!(excessive.code, 11);
+        let increase = LegacyDec::new_with_prec(16, 2).unwrap();
+        assert_eq!(c.validate_new_rate(&increase, &day).unwrap_err().code, 15);
+        let allowed = LegacyDec::new_with_prec(15, 2).unwrap();
+        c.validate_new_rate(&allowed, &day).unwrap();
+        c.validate_new_rate(&LegacyDec::zero(), &day).unwrap();
+        c.max_change_rate = LegacyDec::one();
+        assert_eq!(c.validate_rates().unwrap_err().code, 14);
+        c.rate = LegacyDec::one();
+        assert_eq!(c.validate_rates().unwrap_err().code, 11);
+    }
+
+    fn validator_bytes() -> Vec<u8> {
         // staking 0x21 value at height 1 of the `empty` devnet scenario.
         let hex = "0a3663656c657374696176616c6f70657231736e34617230306b34746e39726838326e6e7878716a72613474357261703764796b6b7a643912430a1d2f636f736d6f732e63727970746f2e656432353531392e5075624b657912220a2067178e96d872300264d24c8bb80c59f63427efed4cf0f5dff43d435c132a54f120032a0a35303030303030303030321c353030303030303030303030303030303030303030303030303030303a060a0476616c304a00524b0a3b0a1231303030303030303030303030303030303012123230303030303030303030303030303030301a113130303030303030303030303030303030120c08aba6bcd60610c6edb1ce025a0131";
-        let b: Vec<u8> = (0..hex.len())
+        (0..hex.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-            .collect();
+            .collect()
+    }
+
+    // A partial redemption leaves the truncated fraction for the last share holder.
+    #[test]
+    fn redeems_without_overdrawing_the_validator() -> Result<()> {
+        let mut validator = Validator::decode(&validator_bytes())?;
+        validator.tokens = Int::from_u64(7);
+        validator.delegator_shares = LegacyDec::new(3);
+        let shares = validator.unbond_shares(&Int::from_u64(3), &LegacyDec::new(3))?;
+        assert_eq!(validator.remove_del_shares(&shares)?, Int::from_u64(2));
+        let remaining = validator.delegator_shares.clone();
+        let error = validator
+            .unbond_shares(&Int::from_u64(6), &remaining)
+            .unwrap_err();
+        assert_eq!(error, errs::invalid_request("invalid shares amount"));
+        assert_eq!(validator.remove_del_shares(&remaining)?, Int::from_u64(5));
+        assert!(validator.delegator_shares.is_zero());
+        assert!(validator.tokens.is_zero());
+        let error = validator
+            .unbond_shares(&Int::one(), &remaining)
+            .unwrap_err();
+        assert_eq!(error, errors::insufficient_shares());
+        Ok(())
+    }
+
+    // Encoding also preserves the original consensus public key bytes.
+    #[test]
+    fn validator_roundtrip_matches_fixture() {
+        let b = validator_bytes();
         let v = Validator::decode(&b).unwrap();
         assert_eq!(v.tokens, Int::from_u64(5_000_000_000));
         assert_eq!(v.consensus_power().unwrap(), 5000);
@@ -920,6 +997,22 @@ mod tests {
             crate::addr::cons_to_string(&v.cons_addr().unwrap()).unwrap(),
             "celestiavalcons130ac546luk0yh33fteucdqpzxy575z02jyus7k"
         );
+    }
+
+    // Only the candidate index uses the potential power of an inactive
+    // validator. Its active power stays zero without a narrowing conversion.
+    #[test]
+    fn inactive_validator_skips_power_narrowing() {
+        let mut v = Validator::decode(&validator_bytes()).unwrap();
+        let maximum = tokens_from_consensus_power(i64::MAX).unwrap();
+        assert_eq!(tokens_to_consensus_power(&maximum).unwrap(), i64::MAX);
+        v.tokens = maximum.checked_add(&power_reduction()).unwrap();
+        v.status = BondStatus::Unbonding;
+        assert_eq!(v.consensus_power().unwrap(), 0);
+        let error = v.potential_consensus_power().unwrap_err();
+        assert_eq!(error.log, "Int64() out of bound");
+        v.status = BondStatus::Bonded;
+        assert_eq!(v.consensus_power().unwrap_err().log, error.log);
     }
 
     // Found by `fuzz-diff deliver` (security.md 69): a gov proposal whose

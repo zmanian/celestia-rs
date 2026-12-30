@@ -12,6 +12,8 @@ use sdk::{Context, Result};
 
 use crate::errors::{channel as cherr, client as clerr, connection as conerr, port as porterr};
 use crate::host;
+use cosmos_sdk_ibc::acknowledgement::Response;
+use cosmos_sdk_ibc::events::{self, Operation, Value};
 
 /// Sub-module name.
 pub const SUB_MODULE_NAME: &str = "channel";
@@ -229,12 +231,7 @@ pub fn init_genesis(ctx: &mut Context<'_>, gs: &GenesisState) -> Result<()> {
 // Keeper: identifiers, lookups and packet state
 // ---------------------------------------------------------------------------
 
-/// `IsValidChannelID`: `^channel-[0-9]{1,20}$` with a `uint64` sequence.
-#[must_use]
-pub fn is_valid_channel_id(id: &str) -> bool {
-    id.strip_prefix(CHANNEL_PREFIX)
-        .is_some_and(|n| !n.is_empty() && n.len() <= 20 && crate::height::parse_u64(n).is_some())
-}
+pub use ibc_types::transfer::is_valid_channel_id;
 
 /// `GenerateChannelIdentifier`.
 pub fn generate_channel_identifier(ctx: &mut Context<'_>) -> Result<String> {
@@ -333,10 +330,7 @@ pub fn get_recv_start_sequence(
     port: &str,
     chan: &str,
 ) -> Result<Option<u64>> {
-    get_u64(
-        ctx,
-        format!("recvStartSequence/ports/{port}/channels/{chan}").as_bytes(),
-    )
+    get_u64(ctx, &host::recv_start_sequence_key(port, chan))
 }
 
 /// `GetPacketReceipt`.
@@ -414,28 +408,31 @@ fn packet_received_log(next_sequence_recv: u64, packet_sequence: u64, on_close: 
     )
 }
 
-/// `Packet.ValidateBasic`.
+/// Validate a packet for the default Celestia IBC host.
 pub fn validate_packet(p: &Packet) -> Result<()> {
-    host::port_identifier_validator(&p.source_port)
-        .map_err(|e| e.wrap("invalid source port ID"))?;
-    host::port_identifier_validator(&p.destination_port)
-        .map_err(|e| e.wrap("invalid destination port ID"))?;
-    host::channel_identifier_validator(&p.source_channel)
-        .map_err(|e| e.wrap("invalid source channel ID"))?;
-    host::channel_identifier_validator(&p.destination_channel)
-        .map_err(|e| e.wrap("invalid destination channel ID"))?;
-    if p.sequence == 0 {
-        return Err(cherr::invalid_packet("packet sequence cannot be 0"));
-    }
-    if crate::height::is_zero(&p.timeout_height.unwrap_or_default()) && p.timeout_timestamp == 0 {
-        return Err(cherr::invalid_packet(
-            "packet timeout height and packet timeout timestamp cannot both be 0",
-        ));
-    }
-    if p.data.is_empty() {
-        return Err(cherr::invalid_packet("packet data bytes cannot be empty"));
-    }
-    Ok(())
+    validate_packet_for(host::DEFAULT_HOST, p)
+}
+
+/// Apply the caller's ibc-go packet rules to the original Go string bytes.
+pub fn validate_packet_for(ibc: host::IbcGo, p: &Packet) -> Result<()> {
+    use cosmos_sdk_ibc::packet::{BasicPacket, PacketError};
+
+    ibc.validate_packet(BasicPacket {
+        source_port: &gostr::to_go_bytes(&p.source_port),
+        destination_port: &gostr::to_go_bytes(&p.destination_port),
+        source_channel: &gostr::to_go_bytes(&p.source_channel),
+        destination_channel: &gostr::to_go_bytes(&p.destination_channel),
+        sequence: p.sequence,
+        timeout_height: ibc_types::height::parts(&p.timeout_height.unwrap_or_default()),
+        timeout_timestamp: p.timeout_timestamp,
+        data_len: p.data.len(),
+    })
+    .map_err(|error| match error {
+        PacketError::Identifier { field, id, reason } => {
+            host::err_invalid_id(&reason.log(&gostr::from_go_bytes(id))).wrap(field)
+        }
+        PacketError::Invalid(reason) => cherr::invalid_packet(reason),
+    })
 }
 
 /// `Channel.ValidateBasic` (`Counterparty.ValidateBasic` included).
@@ -498,16 +495,10 @@ pub fn state_name(s: i32) -> std::borrow::Cow<'static, str> {
 pub(crate) type Event = celestia_proto::celestia_core_proto::abci::Event;
 
 pub(crate) fn with_message(e: Event) -> [Event; 2] {
-    [e, sdk::event::event("message", [("module", "ibc_channel")])]
-}
-
-fn hex_lower(b: &[u8]) -> String {
-    use std::fmt::Write as _;
-    b.iter()
-        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
-            let _ = write!(s, "{x:02x}");
-            s
-        })
+    [
+        e,
+        sdk::event::event("message", [("module", events::MODULE)]),
+    ]
 }
 
 pub(crate) fn hop(ch: &Channel) -> String {
@@ -538,56 +529,52 @@ fn channel_event(
     with_message(sdk::event::event(ty, attrs))
 }
 
-fn packet_attrs(p: &Packet, data: bool) -> Vec<(&'static str, String)> {
-    let mut attrs = Vec::new();
-    if data {
-        attrs.push(("packet_data", gostr::from_go_bytes(&p.data).into_owned()));
-        attrs.push(("packet_data_hex", hex_lower(&p.data)));
+/// Borrow the wire fields of a packet. Event callers supply the channel context.
+#[must_use]
+pub fn packet_fields(p: &Packet) -> events::Packet<'_> {
+    events::Packet {
+        sequence: p.sequence,
+        source_port: &p.source_port,
+        source_channel: &p.source_channel,
+        destination_port: &p.destination_port,
+        destination_channel: &p.destination_channel,
+        data: &p.data,
+        timeout_height: ibc_types::height::parts(&p.timeout_height.unwrap_or_default()),
+        timeout_timestamp: p.timeout_timestamp,
+        ordering: "",
+        connection: "",
     }
-    attrs.extend([
-        (
-            "packet_timeout_height",
-            crate::height::to_string(&p.timeout_height.unwrap_or_default()),
-        ),
-        ("packet_timeout_timestamp", p.timeout_timestamp.to_string()),
-        ("packet_sequence", p.sequence.to_string()),
-        ("packet_src_port", p.source_port.clone()),
-        ("packet_src_channel", p.source_channel.clone()),
-        ("packet_dst_port", p.destination_port.clone()),
-        ("packet_dst_channel", p.destination_channel.clone()),
-    ]);
-    attrs
 }
 
-fn emit_packet_event(
-    ctx: &mut Context<'_>,
-    ty: &str,
+/// Build both keeper events before the application decides whether to
+/// publish, cache or discard them. Go strings retain arbitrary data bytes.
+#[must_use]
+pub fn packet_event_for(
+    ibc: host::IbcGo,
+    operation: Operation<'_>,
     p: &Packet,
     ch: &Channel,
-    ack: Option<&[u8]>,
-) {
-    let data = matches!(ty, "send_packet" | "recv_packet" | "write_acknowledgement");
-    let mut attrs = packet_attrs(p, data);
-    if let Some(a) = ack {
-        attrs.push(("packet_ack", gostr::from_go_bytes(a).into_owned()));
-        attrs.push(("packet_ack_hex", hex_lower(a)));
-    }
-    if ty == "timeout_packet" {
-        attrs.push(("connection_id", hop(ch)));
-        attrs.push((
-            "packet_channel_ordering",
-            order_name(ch.ordering).into_owned(),
-        ));
-    } else {
-        attrs.push((
-            "packet_channel_ordering",
-            order_name(ch.ordering).into_owned(),
-        ));
-        attrs.push(("packet_connection", hop(ch)));
-        attrs.push(("connection_id", hop(ch)));
-    }
+) -> [Event; 2] {
+    let ordering = order_name(ch.ordering);
+    let packet = events::Packet {
+        ordering: &ordering,
+        connection: ch.connection_hops.first().map_or("", String::as_str),
+        ..packet_fields(p)
+    };
+    let attrs = ibc.packet_attributes(operation, &packet);
+    let attrs = attrs.into_iter().map(|(key, value)| {
+        let value = match value {
+            Value::Raw(bytes) => gostr::from_go_bytes(bytes).into_owned(),
+            Value::Text(text) => text.into_owned(),
+        };
+        (key, value)
+    });
+    with_message(sdk::event::event(operation.name(), attrs))
+}
+
+fn emit_packet_event(ctx: &mut Context<'_>, operation: Operation<'_>, p: &Packet, ch: &Channel) {
     ctx.events
-        .emit_all(with_message(sdk::event::event(ty, attrs)));
+        .emit_all(packet_event_for(host::DEFAULT_HOST, operation, p, ch));
 }
 
 // ---------------------------------------------------------------------------
@@ -1139,12 +1126,8 @@ pub fn send_packet(
     let commitment = commit_packet(&packet);
     set_next_sequence_send(ctx, port, chan, seq.wrapping_add(1))?;
     set_packet_commitment(ctx, port, chan, seq, &commitment)?;
-    emit_packet_event(ctx, "send_packet", &packet, &ch, None);
+    emit_packet_event(ctx, Operation::Send, &packet, &ch);
     Ok(seq)
-}
-
-fn recv_states_ok(s: i32) -> bool {
-    s == State::Open as i32 || s == State::Flushing as i32 || s == State::Flushcomplete as i32
 }
 
 /// Outcome of a packet-verification step that may be a no-op.
@@ -1177,7 +1160,7 @@ pub fn recv_packet(
 ) -> Result<Outcome> {
     let ch = get_channel(ctx, &p.destination_port, &p.destination_channel)?
         .ok_or_else(|| cherr::channel_not_found(&p.destination_channel))?;
-    if !recv_states_ok(ch.state) {
+    if !host::DEFAULT_HOST.allows_inbound_packet_channel_state(ch.state) {
         return Err(cherr::invalid_channel_state(format!(
             "expected channel state to be one of [STATE_OPEN, STATE_FLUSHING, STATE_FLUSHCOMPLETE], but got {}",
             state_name(ch.state)
@@ -1246,48 +1229,43 @@ pub fn recv_packet(
     apply_replay_protection(ctx, p, &ch)
 }
 
-/// `applyReplayProtection` (emits `recv_packet` also for a no-op).
-fn apply_replay_protection(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
-    let start = get_recv_start_sequence(ctx, &p.destination_port, &p.destination_channel)?
-        .unwrap_or_default();
-    if p.sequence < start {
-        return Err(cherr::packet_received(
-            "packet already processed in previous channel upgrade",
-        ));
+/// Apply the channel's replay check and its single pending write.
+/// The caller owns the event cache, which differs between v8 and v10.
+pub fn mark_received(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
+    use cosmos_sdk_ibc::replay::{self, Action, ReceiveError};
+
+    let port = &p.destination_port;
+    let chan = &p.destination_channel;
+    let sequence = p.sequence;
+    let action = replay::check_packet(port, chan, sequence, ch.ordering.into(), |key| {
+        ctx.get(crate::STORE_KEY, key)
+    })
+    .map_err(|error| match error {
+        ReceiveError::Read(e) => e,
+        ReceiveError::TruncatedSequence => sdk::error::go_panic("truncated IBC receive sequence"),
+        ReceiveError::PreviousUpgrade => {
+            cherr::packet_received("packet already processed in previous channel upgrade")
+        }
+        ReceiveError::MissingSequence => cherr::sequence_receive_not_found(format!(
+            "destination port: {port}, destination channel: {chan}"
+        )),
+        ReceiveError::OutOfOrder { expected } => cherr::packet_sequence_out_of_order(format!(
+            "packet sequence ≠ next receive sequence ({sequence} ≠ {expected})"
+        )),
+    })?;
+    match action {
+        Action::Duplicate => return Ok(Outcome::NoOp),
+        Action::Write { key, value } => ctx.set(crate::STORE_KEY, key, value)?,
+        Action::Untracked => {}
     }
-    if ch.ordering == Order::Unordered as i32 {
-        if has_packet_receipt(ctx, &p.destination_port, &p.destination_channel, p.sequence)? {
-            emit_packet_event(ctx, "recv_packet", p, ch, None);
-            return Ok(Outcome::NoOp);
-        }
-        set_packet_receipt(ctx, &p.destination_port, &p.destination_channel, p.sequence)?;
-    } else if ch.ordering == Order::Ordered as i32 {
-        let next = get_next_sequence_recv(ctx, &p.destination_port, &p.destination_channel)?
-            .ok_or_else(|| {
-                cherr::sequence_receive_not_found(format!(
-                    "destination port: {}, destination channel: {}",
-                    p.destination_port, p.destination_channel
-                ))
-            })?;
-        if p.sequence < next {
-            emit_packet_event(ctx, "recv_packet", p, ch, None);
-            return Ok(Outcome::NoOp);
-        }
-        if p.sequence != next {
-            return Err(cherr::packet_sequence_out_of_order(format!(
-                "packet sequence ≠ next receive sequence ({} ≠ {next})",
-                p.sequence
-            )));
-        }
-        set_next_sequence_recv(
-            ctx,
-            &p.destination_port,
-            &p.destination_channel,
-            next.wrapping_add(1),
-        )?;
-    }
-    emit_packet_event(ctx, "recv_packet", p, ch, None);
     Ok(Outcome::Done)
+}
+
+/// The v8 keeper emits the receive event even for a no-op.
+fn apply_replay_protection(ctx: &mut Context<'_>, p: &Packet, ch: &Channel) -> Result<Outcome> {
+    let outcome = mark_received(ctx, p, ch)?;
+    emit_packet_event(ctx, Operation::Receive, p, ch);
+    Ok(outcome)
 }
 
 /// `RecvPacketReCheckTx`.
@@ -1306,7 +1284,7 @@ pub fn write_acknowledgement(
 ) -> Result<()> {
     let ch = get_channel(ctx, &p.destination_port, &p.destination_channel)?
         .ok_or_else(|| cherr::channel_not_found(&p.destination_channel))?;
-    if !recv_states_ok(ch.state) {
+    if !host::DEFAULT_HOST.allows_inbound_packet_channel_state(ch.state) {
         return Err(cherr::invalid_channel_state(format!(
             "expected one of [STATE_OPEN, STATE_FLUSHING, STATE_FLUSHCOMPLETE], got {}",
             state_name(ch.state)
@@ -1333,7 +1311,7 @@ pub fn write_acknowledgement(
         p.sequence,
         &commit_acknowledgement(ack),
     )?;
-    emit_packet_event(ctx, "write_acknowledgement", p, &ch, Some(ack));
+    emit_packet_event(ctx, Operation::WriteAcknowledgement(ack), p, &ch);
     Ok(())
 }
 
@@ -1348,24 +1326,41 @@ pub enum AckResponse {
     Error(String),
 }
 
+enum AckEncoding {
+    Module,
+    Channel(host::IbcGo),
+}
+
 impl AckResponse {
+    /// The escaped Go representation may own its decoded bytes. Keep
+    /// those bytes alive only until the selected encoder has finished.
+    fn encode(&self, nil_result: bool, encoding: AckEncoding) -> Vec<u8> {
+        let error;
+        let response = match self {
+            Self::Empty => Response::Empty,
+            Self::Result(r) if nil_result && r.is_empty() => Response::Result(None),
+            Self::Result(r) => Response::Result(Some(r)),
+            Self::Error(e) => {
+                error = gostr::to_go_bytes(e);
+                Response::Error(&error)
+            }
+        };
+        match encoding {
+            AckEncoding::Module => response.marshal_json(),
+            AckEncoding::Channel(version) => response.acknowledgement(version),
+        }
+    }
+
     /// `Acknowledgement.Success()`.
     #[must_use]
     pub fn success(&self) -> bool {
         matches!(self, Self::Result(_))
     }
 
-    /// `ModuleCdc.MarshalJSON(&ack)` (also `MustSortJSON` of it: one key).
+    /// `ModuleCdc.MarshalJSON(&ack)` in the Go string representation.
     #[must_use]
     pub fn marshal(&self) -> String {
-        match self {
-            Self::Empty => "{}".into(),
-            Self::Result(r) => format!(
-                "{{\"result\":{}}}",
-                crate::gojson::escape_string(&crate::router::base64_std(r))
-            ),
-            Self::Error(e) => format!("{{\"error\":{}}}", crate::gojson::escape_string(e)),
-        }
+        gostr::from_go_bytes(&marshal_acknowledgement_go(self, false)).into_owned()
     }
 }
 
@@ -1383,41 +1378,18 @@ pub fn decode_acknowledgement(bz: &[u8]) -> core::result::Result<AckResponse, St
 /// `null`: `MarshalJSON` writes it back as `null`; see
 /// [`marshal_acknowledgement_go`]).
 pub fn decode_acknowledgement_go(bz: &[u8]) -> core::result::Result<(AckResponse, bool), String> {
-    let v = gojson::parse_first(bz)?;
-    let mut fields: std::collections::BTreeMap<&str, &gojson::Value> = match &v.kind {
-        gojson::Kind::Null => return Ok((AckResponse::Empty, false)),
-        gojson::Kind::Object(ms) => ms.iter().map(|(k, v)| (k.as_str(), v)).collect(),
-        _ => return Err("cannot unmarshal into Acknowledgement".into()),
-    };
-    if let Some(r) = fields.remove("response")
-        && !matches!(r.kind, gojson::Kind::Null)
-    {
-        // `json.UnmarshalTypeError` for the oneof interface.
-        return Err(format!(
-            "json: cannot unmarshal {} into Go value of type types.isAcknowledgement_Response",
-            r.kind.type_name()
-        ));
+    use cosmos_sdk_ibc::acknowledgement::{DecodedResponse, decode_json};
+    match decode_json(bz)? {
+        DecodedResponse::Empty => Ok((AckResponse::Empty, false)),
+        DecodedResponse::Result(bytes) => {
+            let nil = bytes.is_none();
+            Ok((AckResponse::Result(bytes.unwrap_or_default()), nil))
+        }
+        DecodedResponse::Error(text) => {
+            let message = gostr::from_go_bytes(text.as_bytes()).into_owned();
+            Ok((AckResponse::Error(message), false))
+        }
     }
-    let mut out = AckResponse::Empty;
-    let mut nil_result = false;
-    if let Some(e) = fields.remove("error") {
-        out = match &e.kind {
-            gojson::Kind::Null => AckResponse::Error(String::new()),
-            gojson::Kind::String(s) => {
-                AckResponse::Error(gostr::from_go_bytes(s.as_bytes()).into_owned())
-            }
-            _ => return Err("invalid value for field error".into()),
-        };
-    }
-    if let Some(r) = fields.remove("result") {
-        let b = gojson::bytes_value(r)?;
-        nil_result = b.is_none();
-        out = AckResponse::Result(b.unwrap_or_default());
-    }
-    if let Some(k) = fields.keys().next() {
-        return Err(format!("unknown field {k:?} in types.Acknowledgement"));
-    }
-    Ok((out, nil_result))
 }
 
 /// `ModuleCdc.MustMarshalJSON(&ack)` (and `ack.Acknowledgement()`, its
@@ -1426,22 +1398,25 @@ pub fn decode_acknowledgement_go(bz: &[u8]) -> core::result::Result<(AckResponse
 /// written as `null`.
 #[must_use]
 pub fn marshal_acknowledgement_go(ack: &AckResponse, nil_result: bool) -> Vec<u8> {
-    if nil_result && matches!(ack, AckResponse::Result(r) if r.is_empty()) {
-        return b"{\"result\":null}".to_vec();
-    }
-    gostr::to_go_bytes(&ack.marshal()).into_owned()
+    ack.encode(nil_result, AckEncoding::Module)
 }
 
-/// `AcknowledgePacket`'s marshalling check: a decodable JSON
-/// acknowledgement must re-marshal (sorted) to the same bytes (a nil
-/// `result` marshals as `null`).
+/// `AcknowledgePacket` checks the channel encoding only if its codec
+/// could unmarshal the acknowledgement.
 #[must_use]
-pub fn ack_marshalling_mismatch(ack: &[u8]) -> bool {
+pub fn ack_marshalling_mismatch_for(version: host::IbcGo, ack: &[u8]) -> bool {
     match decode_acknowledgement_go(ack) {
-        Ok((a, nil_result)) => marshal_acknowledgement_go(&a, nil_result) != ack,
+        Ok((a, nil_result)) => a.encode(nil_result, AckEncoding::Channel(version)) != ack,
         Err(_) => false,
     }
 }
+
+/// Celestia uses the default channel keeper.
+#[must_use]
+pub fn ack_marshalling_mismatch(ack: &[u8]) -> bool {
+    ack_marshalling_mismatch_for(host::DEFAULT_HOST, ack)
+}
+
 /// `AcknowledgePacket`.
 pub fn acknowledge_packet(
     ctx: &mut Context<'_>,
@@ -1486,7 +1461,7 @@ pub fn acknowledge_packet(
     connection_open(&conn)?;
     let commitment = get_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
     if commitment.is_empty() {
-        emit_packet_event(ctx, "acknowledge_packet", p, &ch, None);
+        emit_packet_event(ctx, Operation::Acknowledge, p, &ch);
         return Ok(Outcome::NoOp);
     }
     let packet_commitment = commit_packet(p);
@@ -1533,7 +1508,7 @@ pub fn acknowledge_packet(
         set_next_sequence_ack(ctx, &p.source_port, &p.source_channel, next.wrapping_add(1))?;
     }
     delete_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
-    emit_packet_event(ctx, "acknowledge_packet", p, &ch, None);
+    emit_packet_event(ctx, Operation::Acknowledge, p, &ch);
     crate::upgrade::flush_on_ack(ctx, &p.source_port, &p.source_channel, ch)?;
     Ok(Outcome::Done)
 }
@@ -1577,7 +1552,7 @@ pub fn timeout_packet(
     }
     let commitment = get_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
     if commitment.is_empty() {
-        emit_packet_event(ctx, "timeout_packet", p, &ch, None);
+        emit_packet_event(ctx, Operation::Timeout, p, &ch);
         return Ok(Outcome::NoOp);
     }
     let packet_commitment = commit_packet(p);
@@ -1698,7 +1673,7 @@ pub fn timeout_executed(ctx: &mut Context<'_>, cap: &Capability, p: &Packet) -> 
             ],
         )));
     }
-    emit_packet_event(ctx, "timeout_packet", p, &ch, None);
+    emit_packet_event(ctx, Operation::Timeout, p, &ch);
     Ok(())
 }
 
@@ -1745,7 +1720,7 @@ pub fn timeout_on_close(
     let conn = get_connection(ctx, &hop(&ch))?;
     let commitment = get_packet_commitment(ctx, &p.source_port, &p.source_channel, p.sequence)?;
     if commitment.is_empty() {
-        emit_packet_event(ctx, "timeout_packet", p, &ch, None);
+        emit_packet_event(ctx, Operation::Timeout, p, &ch);
         return Ok(Outcome::NoOp);
     }
     let packet_commitment = commit_packet(p);
@@ -1852,9 +1827,17 @@ mod tests {
             data: data.clone(),
             ..Default::default()
         };
-        let attrs = packet_attrs(&p, true);
-        assert_eq!(attrs[0].0, "packet_data");
-        assert_eq!(gostr::to_go_bytes(&attrs[0].1).as_ref(), data.as_slice());
+        let [event, _] = packet_event_for(
+            host::DEFAULT_HOST,
+            Operation::Receive,
+            &p,
+            &Channel::default(),
+        );
+        assert_eq!(event.attributes[0].key, "packet_data");
+        assert_eq!(
+            gostr::to_go_bytes(&event.attributes[0].value).as_ref(),
+            data.as_slice()
+        );
     }
 
     #[test]

@@ -18,11 +18,16 @@ default = ["rocksdb"]
 rocksdb = ["app/rocksdb"]
 
 [dependencies]
+cosmos-sdk-json.workspace = true
 grpc-reflection = { path = "../grpc-reflection" }
 grpc-transport = { path = "../grpc-transport" }
 gostr = { path = "../../tier-0-primitives/gostr" }
 axum = { version = "=0.7.9", default-features = false, features = ["http1", "http2", "tokio", "ws"] }
 base64 = "0.23"
+go-compat-base64.workspace = true
+go-compat-binary.workspace = true
+go-compat-hex.workspace = true
+go-compat-time.workspace = true
 bytes = "1"
 ctypes = { path = "../../tier-1-protocol-types/ctypes" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

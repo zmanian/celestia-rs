@@ -1,13 +1,16 @@
 //! `Keeper.Tally` (staking-weighted vote tally).
 
-use std::collections::BTreeMap;
-
 use celestia_proto::cosmos::gov::v1::{Proposal, TallyResult, WeightedVoteOption};
-use math::{Int, LegacyDec};
+use cosmos_sdk_coins::governance::{
+    CountError, Decision, Tally as VoteTally, TallyParams, ValidatorPower, VoteCounter,
+    defer_vote_removal,
+};
+use math::LegacyDec;
+use sdk::version::{CosmosSdk, SdkVersion};
 use sdk::{Context, Result};
 
 use crate::keeper::{decode, parse_dec};
-use crate::{STORE_KEY, VOTES_PREFIX, get_params};
+use crate::{STORE_KEY, get_params};
 
 fn math_err(e: math::MathError) -> sdk::SdkError {
     sdk::error::go_panic(e.to_string())
@@ -16,184 +19,147 @@ fn math_err(e: math::MathError) -> sdk::SdkError {
 /// Outcome of a tally.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tally {
-    /// The proposal passes.
-    pub passes: bool,
-    /// Deposits are burned.
-    pub burn_deposits: bool,
+    /// Shared approval and deposit decision, before expedited conversion.
+    pub decision: Decision,
     /// Final tally.
     pub result: TallyResult,
 }
 
-struct ValGovInfo {
-    bonded_tokens: Int,
-    delegator_shares: LegacyDec,
-    deductions: LegacyDec,
-    vote: Vec<WeightedVoteOption>,
-}
-
-fn add_weighted(
-    results: &mut [LegacyDec; 5],
-    power: &LegacyDec,
-    options: &[WeightedVoteOption],
-) -> Result<()> {
-    for o in options {
-        // Go ignores the parse error (weights were validated on vote).
-        let w = LegacyDec::from_str_go(&o.weight).unwrap_or_default();
-        let sub = power.checked_mul(&w).map_err(math_err)?;
-        let i = usize::try_from(o.option).unwrap_or(0).min(4);
-        results[i] = results[i].checked_add(&sub).map_err(math_err)?;
+fn count_error(error: CountError) -> sdk::SdkError {
+    match error {
+        CountError::Arithmetic(err) => math_err(err),
+        CountError::UnknownChoice(_) => sdk::error::go_panic(error.to_string()),
     }
-    Ok(())
 }
 
-/// The votes of a proposal weighted by stake: per option (index 1 yes,
-/// 2 abstain, 3 no, 4 no with veto) and in total.
+/// Stake-weighted votes before the deposit and approval decisions.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Counted {
-    /// Voting power per option.
-    pub results: [LegacyDec; 5],
-    /// Total voting power that voted.
-    pub total: LegacyDec,
-}
+pub struct Counted(VoteTally);
 
 impl Counted {
     /// `NewTallyResultFromMap`.
     #[must_use]
     pub fn result(&self) -> TallyResult {
+        let [yes, abstain, no, veto] = self.0.counts();
         TallyResult {
-            yes_count: self.results[1].truncate_int().to_string(),
-            abstain_count: self.results[2].truncate_int().to_string(),
-            no_count: self.results[3].truncate_int().to_string(),
-            no_with_veto_count: self.results[4].truncate_int().to_string(),
+            yes_count: yes.to_string(),
+            abstain_count: abstain.to_string(),
+            no_count: no.to_string(),
+            no_with_veto_count: veto.to_string(),
         }
+    }
+
+    fn decide(
+        &self,
+        ctx: &mut Context<'_>,
+        sdk: SdkVersion,
+        expedited: bool,
+        params: impl FnOnce(&mut Context<'_>) -> Result<TallyParams>,
+    ) -> Result<Tally> {
+        let decision = self.0.decide(
+            ctx,
+            sdk,
+            expedited,
+            params,
+            x_staking::validator::total_bonded_tokens,
+            math_err,
+        )?;
+        Ok(Tally {
+            decision,
+            result: self.result(),
+        })
     }
 }
 
-/// The counting part of `Tally`: deletes the proposal's votes as they are
-/// counted. The arithmetic is the same in cosmos-sdk v0.46 and v0.50; v0.46
-/// keys validators by the re-encoded operator address (`String()`), which
-/// equals the stored string for every address v0.46 stores (always
-/// canonical).
+/// Count the proposal's votes and remove them in the executing SDK's order.
 pub fn count_votes(ctx: &mut Context<'_>, proposal_id: u64) -> Result<Counted> {
-    let mut results: [LegacyDec; 5] = Default::default();
-    let mut total = LegacyDec::zero();
     // Go keys `currValidators` by the operator address string exactly as stored
     // (`validator.GetOperator()`), not by its decoded bytes. A validator whose
     // stored operator address is valid Bech32 in a non-canonical form (e.g. all
     // uppercase) therefore only matches lookups using that exact string. Mirror
     // that, and skip validators whose operator address fails to decode.
-    let mut vals: BTreeMap<String, ValGovInfo> = BTreeMap::new();
-    for v in x_staking::store::get_bonded_validators_by_power(ctx)? {
-        if v.operator().is_err() {
-            continue;
-        }
-        vals.insert(
-            v.operator_address.clone(),
-            ValGovInfo {
-                bonded_tokens: v.tokens.clone(),
-                delegator_shares: v.delegator_shares.clone(),
-                deductions: LegacyDec::zero(),
-                vote: Vec::new(),
-            },
-        );
-    }
-
-    let mut prefix = vec![VOTES_PREFIX];
-    prefix.extend_from_slice(&proposal_id.to_be_bytes());
-    let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
-    while let Some((key, value)) = it.next(ctx)? {
-        let vote: celestia_proto::cosmos::gov::v1::Vote = decode(&value)?;
-        let voter = sdk::address::acc_from_bech32(&vote.voter)?;
-        // Go: `ValidatorAddressCodec().BytesToString(voter)`, i.e. the canonical
-        // lowercase valoper string.
-        let voter_val = x_staking::addr::val_to_string(&voter)?;
-        if let Some(val) = vals.get_mut(&voter_val) {
-            val.vote.clone_from(&vote.options);
-        }
-        let mut dit =
-            ctx.prefix_iter(x_staking::STORE_KEY, &x_staking::keys::delegations(&voter))?;
-        while let Some((_, dv)) = dit.next(ctx)? {
-            let d = x_staking::types::Delegation::decode(&dv)?;
-            // Go: `currValidators[delegation.GetValidatorAddr()]`, a string lookup.
-            if let Some(val) = vals.get_mut(&d.validator_address) {
-                val.deductions = val.deductions.checked_add(&d.shares).map_err(math_err)?;
-                let power = d
-                    .shares
-                    .checked_mul_int(&val.bonded_tokens)
-                    .and_then(|x| x.checked_quo(&val.delegator_shares))
-                    .map_err(math_err)?;
-                add_weighted(&mut results, &power, &vote.options)?;
-                total = total.checked_add(&power).map_err(math_err)?;
+    let bonded = x_staking::store::get_bonded_validators_by_power(ctx)?
+        .into_iter()
+        .filter(|v| v.operator().is_ok())
+        .map(|v| {
+            (
+                v.operator_address,
+                ValidatorPower::new(v.tokens, v.delegator_shares),
+            )
+        });
+    let mut counter = VoteCounter::new(bonded, |o: &WeightedVoteOption| {
+        (o.option, o.weight.as_str())
+    });
+    let prefix = cosmos_sdk_store::governance::votes(proposal_id);
+    let defer = defer_vote_removal(ctx.sdk_version());
+    let mut pending = Vec::new();
+    {
+        let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
+        while let Some((key, value)) = it.next(ctx)? {
+            let vote: celestia_proto::cosmos::gov::v1::Vote = decode(&value)?;
+            let voter = sdk::address::acc_from_bech32(&vote.voter)?;
+            // Go: `ValidatorAddressCodec().BytesToString(voter)`, i.e. the canonical
+            // lowercase valoper string.
+            let voter_val = x_staking::addr::val_to_string(&voter)?;
+            let mut dit =
+                ctx.prefix_iter(x_staking::STORE_KEY, &x_staking::keys::delegations(&voter))?;
+            while let Some((_, dv)) = dit.next(ctx)? {
+                let d = x_staking::types::Delegation::decode(&dv)?;
+                // Go: `currValidators[delegation.GetValidatorAddr()]`, a string lookup.
+                counter
+                    .record_delegation(&d.validator_address, &d.shares, &vote.options)
+                    .map_err(count_error)?;
+            }
+            counter.record_validator(&voter_val, vote.options);
+            if defer {
+                pending.push(key);
+            } else {
+                ctx.delete(STORE_KEY, &key)?;
             }
         }
+    }
+    // The upstream keeper waits until Votes.Walk has succeeded.
+    for key in pending {
         ctx.delete(STORE_KEY, &key)?;
     }
 
-    // Go iterates a map here; the result is order-independent because each
-    // validator's power is computed on its own and only summed.
-    for val in vals.values() {
-        if val.vote.is_empty() {
-            continue;
-        }
-        let after = val
-            .delegator_shares
-            .checked_sub(&val.deductions)
-            .map_err(math_err)?;
-        let power = after
-            .checked_mul_int(&val.bonded_tokens)
-            .and_then(|x| x.checked_quo(&val.delegator_shares))
-            .map_err(math_err)?;
-        add_weighted(&mut results, &power, &val.vote)?;
-        total = total.checked_add(&power).map_err(math_err)?;
-    }
-
-    Ok(Counted { results, total })
+    Ok(Counted(counter.finish().map_err(count_error)?))
 }
 
-/// `Tally`: deletes the proposal's votes as they are counted.
-pub fn tally(ctx: &mut Context<'_>, proposal: &Proposal) -> Result<Tally> {
-    let Counted { results, total } = count_votes(ctx, proposal.id)?;
-    let params = get_params(ctx)?;
-    // Option order: 1 yes, 2 abstain, 3 no, 4 no with veto.
-    let result = TallyResult {
-        yes_count: results[1].truncate_int().to_string(),
-        abstain_count: results[2].truncate_int().to_string(),
-        no_count: results[3].truncate_int().to_string(),
-        no_with_veto_count: results[4].truncate_int().to_string(),
-    };
-    let done = |passes, burn_deposits, result: &TallyResult| Tally {
-        passes,
-        burn_deposits,
-        result: result.clone(),
-    };
-
-    let total_bonded = x_staking::validator::total_bonded_tokens(ctx)?;
-    if total_bonded.is_zero() {
-        return Ok(done(false, false, &result));
-    }
-    let percent = total
-        .checked_quo(&total_bonded.to_legacy_dec())
-        .map_err(math_err)?;
-    let quorum = parse_dec(&params.quorum).unwrap_or_default();
-    if percent < quorum {
-        return Ok(done(false, params.burn_vote_quorum, &result));
-    }
-    let non_abstain = total.checked_sub(&results[2]).map_err(math_err)?;
-    if non_abstain.is_zero() {
-        return Ok(done(false, false, &result));
-    }
-    let veto = parse_dec(&params.veto_threshold).unwrap_or_default();
-    if results[4].checked_quo(&total).map_err(math_err)? > veto {
-        return Ok(done(false, params.burn_vote_veto, &result));
-    }
-    let threshold = parse_dec(if proposal.expedited {
-        &params.expedited_threshold
-    } else {
-        &params.threshold
+/// v0.46 reads the parameters from the legacy parameter subspace and
+/// applies fixed deposit rules. The keeper reads stake twice if nonzero.
+pub fn tally_legacy(
+    ctx: &mut Context<'_>,
+    proposal_id: u64,
+    read: impl FnOnce(&mut Context<'_>) -> Result<[LegacyDec; 3]>,
+) -> Result<Tally> {
+    let counted = count_votes(ctx, proposal_id)?;
+    counted.decide(ctx, SdkVersion::Celestia(CosmosSdk::V0_46), false, |ctx| {
+        let [quorum, threshold, veto_threshold] = read(ctx)?;
+        Ok(TallyParams {
+            quorum,
+            threshold,
+            veto_threshold,
+            expedited_threshold: LegacyDec::zero(),
+            burn_vote_quorum: false,
+            burn_vote_veto: true,
+        })
     })
-    .unwrap_or_default();
-    if results[1].checked_quo(&non_abstain).map_err(math_err)? > threshold {
-        return Ok(done(true, false, &result));
-    }
-    Ok(done(false, false, &result))
+}
+
+/// Tally a v1 proposal using the parameters in the governance store.
+pub fn tally(ctx: &mut Context<'_>, proposal: &Proposal) -> Result<Tally> {
+    let sdk = ctx.sdk_version();
+    let counted = count_votes(ctx, proposal.id)?;
+    counted.decide(ctx, sdk, proposal.expedited, |ctx| {
+        let params = get_params(ctx)?;
+        Ok(TallyParams {
+            quorum: parse_dec(&params.quorum).unwrap_or_default(),
+            threshold: parse_dec(&params.threshold).unwrap_or_default(),
+            expedited_threshold: parse_dec(&params.expedited_threshold).unwrap_or_default(),
+            veto_threshold: parse_dec(&params.veto_threshold).unwrap_or_default(),
+            burn_vote_quorum: params.burn_vote_quorum,
+            burn_vote_veto: params.burn_vote_veto,
+        })
+    })
 }

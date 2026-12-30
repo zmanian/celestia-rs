@@ -13,6 +13,8 @@ publish = false
 workspace = true
 
 [dependencies]
+cosmos-sdk-ibc.workspace = true
+cosmos-sdk-json.workspace = true
 gojson = { path = "../../../tier-0-primitives/gojson" }
 gostr = { path = "../../../tier-0-primitives/gostr" }
 celestia-proto = { path = "../../../tier-1-protocol-types/celestia-proto" }
@@ -20,8 +22,9 @@ prost = "0.13"
 sdk = { path = "../../sdk" }
 serde_json = "1"
 encoding = { path = "../../../tier-0-primitives/encoding" }
-hash = { path = "../../../tier-0-primitives/hash" }
 x-bank = { path = "../bank" }
 x-ibc = { path = "../ibc" }
 x-transfer = { path = "../transfer" }
 
+[dev-dependencies]
+hash = { path = "../../../tier-0-primitives/hash" }

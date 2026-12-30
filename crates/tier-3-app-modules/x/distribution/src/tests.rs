@@ -40,6 +40,7 @@ fn dec(s: &str) -> String {
     reason = "test code: keeps the allocate, withdraw and commission flow in one test"
 )]
 fn allocate_withdraw_rewards_and_commission() {
+    // Allocations reach the delegator and validator through distinct withdrawals.
     x_staking::set_hooks(Arc::new(crate::Hooks));
     let mut m = MultiStore::new();
     for s in [
@@ -218,6 +219,20 @@ fn slash_event_handler_runs_before_the_events_iteration_gas() {
     assert_eq!(ctx.gas.consumed() - start, 630);
 }
 
+// The legacy genesis driver initializes the parameter subspace before staking.
+fn seed_legacy_staking(ctx: &mut Context<'_>) {
+    for (key, value) in [
+        ("UnbondingTime", r#""1000000000000""#),
+        ("MaxValidators", "10"),
+        ("MaxEntries", "7"),
+        ("HistoricalEntries", "0"),
+        ("BondDenom", r#""utia""#),
+        ("MinCommissionRate", r#""0.05""#),
+    ] {
+        x_params::set_raw(ctx, "staking", key.as_bytes(), value.as_bytes().to_vec()).unwrap();
+    }
+}
+
 /// A store with one bonded validator whose operator is `[1; 20]`.
 fn store_with_validator() -> MultiStore {
     let mut m = MultiStore::new();
@@ -225,12 +240,17 @@ fn store_with_validator() -> MultiStore {
         x_staking::STORE_KEY,
         crate::STORE_KEY,
         x_auth::STORE_KEY,
+        x_params::STORE_KEY,
         x_bank::STORE_KEY,
     ] {
         m.mount(s, Kind::Iavl).unwrap();
     }
+    m.mount(x_params::TSTORE_KEY, Kind::Transient).unwrap();
     {
         let mut ctx = Context::new(&mut m, header(0), ExecMode::Finalize);
+        if ctx.is_sdk_v046() {
+            seed_legacy_staking(&mut ctx);
+        }
         crate::init_genesis(
         &mut ctx,
         &serde_json::json!({
@@ -280,27 +300,36 @@ fn store_with_validator() -> MultiStore {
     m
 }
 
-/// `WithdrawDelegationRewards` for a delegator with no delegation:
-/// cosmos-sdk v1.29.4-sdk-v0.50.14 and v1.31.0-sdk-v0.50.14 (celestia-app
-/// v4.1.0, v5.0.12) return `stakingKeeper.Delegation`'s `ErrNoDelegation`;
-/// v0.51.8 on look for outstanding rewards (`ErrEmptyDelegationDistInfo`
-/// when there are none).
+/// The v0.46 staking keeper returns nil for missing records. The newer
+/// keepers return staking errors. Starting with the v0.51.8 fork, a missing
+/// delegation still permits a lookup of accrued user rewards.
 #[test]
 fn withdraw_without_delegation_follows_the_release() {
     x_staking::set_hooks(Arc::new(crate::Hooks));
     let prev = sdk::version::app_version();
-    for (version, codespace, code) in [
-        (4, "staking", 19),
-        (5, "staking", 19),
-        (6, "distribution", 5),
+    for (version, legacy, namespace, code) in [
+        (3, true, "distribution", 5),
+        (3, false, "distribution", 5),
+        (4, false, "staking", 19),
+        (5, false, "staking", 19),
+        (6, false, "distribution", 5),
+        (12, false, "distribution", 5),
     ] {
         sdk::version::set_app_version(version);
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(version));
         let mut m = store_with_validator();
         let mut ctx = Context::new(&mut m, header(0), ExecMode::Finalize);
-        let op = vec![1u8; 20];
-        let err =
-            crate::keeper::withdraw_delegation_rewards_for(&mut ctx, &[2u8; 20], &op).unwrap_err();
-        assert_eq!((err.codespace, err.code), (codespace, code), "v{version}");
+        let err = crate::keeper::withdraw_delegation_rewards_for(&mut ctx, &[2; 20], &[3; 20])
+            .unwrap_err();
+        let expected = if legacy {
+            ("distribution", 6)
+        } else {
+            ("staking", 3)
+        };
+        assert_eq!((err.codespace, err.code), expected, "v{version}");
+        let err = crate::keeper::withdraw_delegation_rewards_for(&mut ctx, &[2; 20], &[1; 20])
+            .unwrap_err();
+        assert_eq!((err.codespace, err.code), (namespace, code), "v{version}");
     }
     sdk::version::set_app_version(prev);
 }
@@ -343,4 +372,458 @@ fn increment_validator_period_wraps_like_go_uint64() {
             .reference_count,
         1
     );
+}
+
+#[test]
+fn release_order_matches_the_executing_reward_keeper() {
+    // Only the newer keeper retains the old reference when reward addition fails.
+    use sdk::dec_coins::{DecCoin, DecCoins};
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let previous = sdk::version::app_version();
+    for version in [11, 9] {
+        sdk::version::set_app_version(version);
+        let mut m = store_with_validator();
+        let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+        let op = [1u8; 20];
+        let mut validator = x_staking::store::get_validator(&mut ctx, &op)
+            .unwrap()
+            .unwrap();
+        validator.tokens = Int::from_u64(1);
+        // Both decimals are in range. Their sum crosses the SDK bound.
+        let amount = LegacyDec::from_str_go(
+            "57896044618658097711785492504343953926634992332820282019728792003956564819968",
+        )
+        .unwrap();
+        let coins = DecCoins(vec![DecCoin::new("utia", amount)]);
+        store::set_historical(
+            &mut ctx,
+            &op,
+            8,
+            &store::HistoricalRewards {
+                cumulative_reward_ratio: coins.clone(),
+                reference_count: 2,
+            },
+        )
+        .unwrap();
+        store::set_current(
+            &mut ctx,
+            &op,
+            &store::CurrentRewards {
+                rewards: coins,
+                period: 9,
+            },
+        )
+        .unwrap();
+        let err =
+            sdk::error::recover(|| crate::keeper::increment_validator_period(&mut ctx, &validator))
+                .unwrap_err();
+        let old = store::get_historical(&mut ctx, &op, 8).unwrap();
+        assert_eq!(store::get_current(&mut ctx, &op).unwrap().period, 9);
+        if version == 9 {
+            assert!(err.is_panic());
+            assert_eq!(old.reference_count, 1);
+        } else {
+            assert!(!err.is_panic());
+            assert!(err.log.contains("reward ratio overflow"));
+            assert_eq!(old.reference_count, 2);
+        }
+    }
+    sdk::version::set_app_version(previous);
+}
+
+#[test]
+fn historical_reference_limit_matches_celestia() {
+    // Celestia checks the old count and so permits the third reference.
+    let mut stores = store_with_validator();
+    let ctx = &mut Context::new(&mut stores, header(1), ExecMode::Finalize);
+    let op = [1; 20];
+    let history = store::HistoricalRewards {
+        cumulative_reward_ratio: sdk::dec_coins::DecCoins::new(),
+        reference_count: 2,
+    };
+    store::set_historical(ctx, &op, 19, &history).unwrap();
+    crate::keeper::increment_reference_count(ctx, &op, 19).unwrap();
+    assert_eq!(
+        store::get_historical(ctx, &op, 19).unwrap().reference_count,
+        3
+    );
+    let err = crate::keeper::increment_reference_count(ctx, &op, 19).unwrap_err();
+    assert!(err.is_panic());
+    assert!(err.log.contains("reference count should never exceed 2"));
+    for count in [2, 1, 0] {
+        crate::keeper::decrement_reference_count(ctx, &op, 19).unwrap();
+        assert_eq!(
+            store::get_historical(ctx, &op, 19).unwrap().reference_count,
+            count
+        );
+    }
+    assert!(
+        ctx.get(crate::STORE_KEY, &store::historical_key(&op, 19))
+            .unwrap()
+            .is_none()
+    );
+    let err = crate::keeper::decrement_reference_count(ctx, &op, 19).unwrap_err();
+    assert!(err.is_panic());
+    assert!(err.log.contains("cannot set negative reference count"));
+}
+
+// The staking hook pays old rewards immediately and accrues later ones.
+#[test]
+fn staking_hook_pays_legacy_and_accrues_modern_whole_coins() {
+    use sdk::dec_coins::DecCoins;
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let prev = sdk::version::app_version();
+    for (version, legacy) in [(3, true), (3, false), (4, false), (9, false), (12, false)] {
+        sdk::version::set_app_version(version);
+        let _scope = legacy.then(|| sdk::version::SdkV046Scope::enter(version));
+        let mut m = store_with_validator();
+        let mut ctx = Context::new(&mut m, header(2), ExecMode::Finalize);
+        let op = [1u8; 20];
+        let module = x_auth::get_module_account(&mut ctx, crate::MODULE_NAME)
+            .unwrap()
+            .unwrap();
+        let account = x_auth::Account::Module(module).address().unwrap();
+        let fees = Coin::new("utia", 11);
+        x_bank::set_balance(&mut ctx, &account, &fees).unwrap();
+        let tokens = DecCoins::from_coins(&Coins(vec![fees])).unwrap();
+        let val = x_staking::store::get_validator(&mut ctx, &op)
+            .unwrap()
+            .unwrap();
+        let del = x_staking::store::get_delegation(&mut ctx, &op, &op)
+            .unwrap()
+            .unwrap();
+        crate::keeper::allocate_tokens_to_validator(&mut ctx, &val, &tokens).unwrap();
+        let paid = crate::keeper::withdraw_delegation_rewards(&mut ctx, &val, &del, false).unwrap();
+        let accrued = store::get_user_outstanding(&mut ctx, &op, &op).unwrap();
+        let balance = x_bank::get_balance(&mut ctx, &op, "utia").unwrap().amount;
+        if legacy {
+            assert_eq!(paid.to_string(), "9utia");
+            assert_eq!(balance, Int::from_u64(5_000_009));
+            assert!(accrued.is_none());
+        } else {
+            assert_eq!(paid.to_string(), "0utia");
+            assert_eq!(balance, Int::from_u64(5_000_000));
+            assert_eq!(accrued.unwrap().to_string(), "9utia");
+        }
+        assert_eq!(
+            store::get_fee_pool(&mut ctx).unwrap().amount_of("utia"),
+            LegacyDec::from_str_go("0.9").unwrap()
+        );
+        assert_eq!(
+            store::get_outstanding(&mut ctx, &op)
+                .unwrap()
+                .amount_of("utia"),
+            LegacyDec::from_str_go("1.1").unwrap()
+        );
+    }
+    sdk::version::set_app_version(prev);
+}
+
+/// The keeper settles fractional-only commission without asking for an
+/// address. Whole coins reach the destination resolver after accounting.
+#[test]
+fn validator_commission_resolves_the_destination_only_after_accounting() {
+    use sdk::dec_coins::{DecCoin, DecCoins};
+
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [1u8; 20];
+    let coins = |s| {
+        DecCoins(vec![DecCoin::new(
+            "utia",
+            LegacyDec::from_str_go(s).unwrap(),
+        )])
+    };
+    store::set_outstanding(&mut ctx, &op, &coins("8.5")).unwrap();
+    store::set_commission(&mut ctx, &op, &coins("0.5")).unwrap();
+    let paid = crate::keeper::withdraw_validator_commission_with(&mut ctx, &op, |_, _| {
+        Err(sdk::error::go_panic("unexpected destination lookup"))
+    })
+    .unwrap();
+    assert!(paid.is_empty());
+    assert_eq!(store::get_commission(&mut ctx, &op).unwrap(), coins("0.5"));
+    assert_eq!(store::get_outstanding(&mut ctx, &op).unwrap(), coins("8.5"));
+
+    store::set_commission(&mut ctx, &op, &coins("3.25")).unwrap();
+    let error = crate::keeper::withdraw_validator_commission_with(&mut ctx, &op, |ctx, val| {
+        assert_eq!(val, op);
+        assert_eq!(store::get_commission(ctx, val)?, coins("0.25"));
+        assert_eq!(store::get_outstanding(ctx, val)?, coins("5.5"));
+        Err(sdk::error::sdk::unauthorized("rejected destination"))
+    })
+    .unwrap_err();
+    assert!(error.log.contains("rejected destination"));
+}
+
+// A zero-token period must balance community and outstanding rewards before updating history.
+#[test]
+fn empty_validator_routes_current_rewards_before_history() {
+    use sdk::dec_coins::{DecCoin, DecCoins};
+
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [1_u8; 20];
+    let coins = |value| {
+        DecCoins(vec![DecCoin::new(
+            "utia",
+            LegacyDec::from_str_go(value).unwrap(),
+        )])
+    };
+    let mut validator = x_staking::store::get_validator(&mut ctx, &op)
+        .unwrap()
+        .unwrap();
+    validator.tokens = Int::zero();
+    store::set_fee_pool(&mut ctx, &coins("1.125")).unwrap();
+    store::set_current(
+        &mut ctx,
+        &op,
+        &store::CurrentRewards {
+            rewards: coins("1.875"),
+            period: 9,
+        },
+    )
+    .unwrap();
+    store::set_historical(
+        &mut ctx,
+        &op,
+        8,
+        &store::HistoricalRewards {
+            cumulative_reward_ratio: coins("2.25"),
+            reference_count: 2,
+        },
+    )
+    .unwrap();
+
+    // Both balances are calculated before the keeper writes the first.
+    store::set_outstanding(&mut ctx, &op, &coins("1")).unwrap();
+    let result = crate::keeper::increment_validator_period(&mut ctx, &validator);
+    assert!(result.is_err_and(|err| err.log.contains("negative coin amount")));
+    assert_eq!(store::get_fee_pool(&mut ctx).unwrap(), coins("1.125"));
+    assert_eq!(
+        store::get_historical(&mut ctx, &op, 8)
+            .unwrap()
+            .reference_count,
+        2
+    );
+
+    store::set_outstanding(&mut ctx, &op, &coins("9.875")).unwrap();
+    let ended = crate::keeper::increment_validator_period(&mut ctx, &validator).unwrap();
+    assert_eq!(ended, 9);
+    assert_eq!(store::get_fee_pool(&mut ctx).unwrap(), coins("3"));
+    assert_eq!(store::get_outstanding(&mut ctx, &op).unwrap(), coins("8"));
+    assert_eq!(
+        store::get_historical(&mut ctx, &op, 8)
+            .unwrap()
+            .reference_count,
+        1
+    );
+    assert_eq!(
+        store::get_historical(&mut ctx, &op, 9)
+            .unwrap()
+            .cumulative_reward_ratio,
+        coins("2.25")
+    );
+    let next = store::get_current(&mut ctx, &op).unwrap();
+    assert_eq!(next.period, 10);
+    assert_eq!(next.rewards, DecCoins::new());
+}
+
+// Only the later Celestia app defers these fees. Every height records its proposer.
+#[test]
+fn carried_fees_follow_the_celestia_upgrade_without_votes() {
+    let previous = sdk::version::app_version();
+    for (version, height, moved) in [(11, 1, false), (11, 2, true), (12, 2, false)] {
+        sdk::version::set_app_version(version);
+        let mut stores = MultiStore::new();
+        for key in [x_auth::STORE_KEY, x_bank::STORE_KEY, crate::STORE_KEY] {
+            stores.mount(key, Kind::Iavl).unwrap();
+        }
+        let mut block = header(height);
+        block.proposer_address = vec![9; 20];
+        let mut ctx = Context::new(&mut stores, block, ExecMode::Finalize);
+        store::set_fee_pool(&mut ctx, &sdk::dec_coins::DecCoins::new()).unwrap();
+        let collector = x_bank::module_account_addr(&mut ctx, x_auth::FEE_COLLECTOR).unwrap();
+        x_bank::set_balance(&mut ctx, &collector, &Coin::new("utia", 7)).unwrap();
+        crate::begin_block(&mut ctx).unwrap();
+        let left = x_bank::get_all_balances(&mut ctx, &collector).unwrap();
+        assert_eq!(left.is_empty(), moved);
+        let pool = store::get_fee_pool(&mut ctx).unwrap();
+        assert_eq!(
+            pool.amount_of("utia"),
+            LegacyDec::new(if moved { 7 } else { 0 })
+        );
+        assert_eq!(store::get_previous_proposer(&mut ctx).unwrap(), vec![9; 20]);
+    }
+    sdk::version::set_app_version(previous);
+}
+
+// Fees depend on voting power even when the validator missed this vote.
+#[test]
+fn absent_vote_still_receives_its_reward() {
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let previous = sdk::version::app_version();
+    for version in [9, 11, 12] {
+        sdk::version::set_app_version(version);
+        let mut stores = store_with_validator();
+        let mut ctx = Context::new(&mut stores, header(2), ExecMode::Finalize);
+        let collector = x_bank::module_account_addr(&mut ctx, x_auth::FEE_COLLECTOR).unwrap();
+        x_bank::set_balance(&mut ctx, &collector, &Coin::new("utia", 7)).unwrap();
+        ctx.vote_infos = vec![VoteInfo {
+            validator: Some(AbciValidator {
+                address: hash::sha256(&[7; 32])[..20].to_vec(),
+                power: 5,
+            }),
+            block_id_flag: 1,
+        }];
+        crate::begin_block(&mut ctx).unwrap();
+        let earned = store::get_outstanding(&mut ctx, &[1; 20]).unwrap();
+        assert_eq!(
+            earned.amount_of("utia"),
+            LegacyDec::from_str_go("6.86").unwrap()
+        );
+        let pool = store::get_fee_pool(&mut ctx).unwrap();
+        assert_eq!(
+            pool.amount_of("utia"),
+            LegacyDec::from_str_go("0.14").unwrap()
+        );
+    }
+    sdk::version::set_app_version(previous);
+}
+
+// An invalid commission stops before any write. Removing one validator preserves its neighbors.
+#[test]
+fn removal_keeps_other_validators_and_pays_fractional_dust_before_cleanup() {
+    use sdk::dec_coins::{DecCoin, DecCoins};
+    use x_staking::StakingHooks as _;
+
+    let mut m = MultiStore::new();
+    m.mount(crate::STORE_KEY, Kind::Iavl).unwrap();
+    let ctx = &mut Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [1_u8; 20];
+    let other = [2_u8; 20];
+    let coins = |value| {
+        DecCoins(vec![DecCoin::new(
+            "utia",
+            LegacyDec::from_str_go(value).unwrap(),
+        )])
+    };
+    let records = |val: &[u8]| {
+        [
+            store::historical_key(val, 1),
+            store::historical_key(val, 2),
+            store::slash_event_key(val, 3, 1),
+            store::slash_event_key(val, 4, 2),
+            store::current_key(val),
+        ]
+    };
+    for key in records(&op).into_iter().chain(records(&other)) {
+        ctx.set(crate::STORE_KEY, key, [1]).unwrap();
+    }
+    store::set_fee_pool(ctx, &coins("1.25")).unwrap();
+    store::set_outstanding(ctx, &op, &coins("3.75")).unwrap();
+    store::set_commission(ctx, &op, &coins("4")).unwrap();
+    let error = crate::Hooks
+        .after_validator_removed(ctx, &[], &op)
+        .unwrap_err();
+    assert!(error.to_string().contains("negative coin amount"));
+    assert_eq!(store::get_fee_pool(ctx).unwrap(), coins("1.25"));
+    assert_eq!(store::get_outstanding(ctx, &op).unwrap(), coins("3.75"));
+
+    // No bank store is mounted. Fractional commission cannot trigger a send.
+    store::set_commission(ctx, &op, &coins("0.25")).unwrap();
+    crate::Hooks.after_validator_removed(ctx, &[], &op).unwrap();
+    assert_eq!(store::get_fee_pool(ctx).unwrap(), coins("5"));
+    for key in records(&op)
+        .into_iter()
+        .chain([store::commission_key(&op), store::outstanding_key(&op)])
+    {
+        assert!(ctx.get(crate::STORE_KEY, &key).unwrap().is_none());
+    }
+    for key in records(&other) {
+        assert_eq!(ctx.get(crate::STORE_KEY, &key).unwrap(), Some(vec![1]));
+    }
+}
+
+// Empty rewards and commission are stored values. Check presence directly
+// because the public getters also return zero for absent records.
+#[test]
+fn initial_rewards_are_visible_before_the_first_delegation() {
+    let mut m = MultiStore::new();
+    m.mount(crate::STORE_KEY, Kind::Iavl).unwrap();
+    let mut ctx = Context::new(&mut m, header(1), ExecMode::Finalize);
+    let op = [5; 20];
+    crate::keeper::initialize_validator(&mut ctx, &op).unwrap();
+    let history = store::get_historical(&mut ctx, &op, 0).unwrap();
+    assert_eq!(history.reference_count, 1);
+    assert!(history.cumulative_reward_ratio.is_zero());
+    let current = store::get_current(&mut ctx, &op).unwrap();
+    assert_eq!(current.period, 1);
+    assert!(current.rewards.is_zero());
+    for key in [store::commission_key(&op), store::outstanding_key(&op)] {
+        assert_eq!(ctx.get(crate::STORE_KEY, &key).unwrap(), Some(Vec::new()));
+    }
+}
+
+/// Repeated infractions at the same height retain separate reward periods.
+/// The event uses the period being closed, including its second reference.
+#[test]
+fn slashes_at_the_same_height_close_distinct_periods() {
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let op = [1; 20];
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(17), ExecMode::Finalize);
+    let first = store::get_current(&mut ctx, &op).unwrap().period;
+    let fraction = LegacyDec::from_str_go("0.125").unwrap();
+    assert_eq!(first, 2);
+    for period in [first, first + 1] {
+        let start = ctx.gas.consumed();
+        crate::keeper::update_validator_slash_fraction(&mut ctx, &op, &fraction).unwrap();
+        assert_eq!(ctx.gas.consumed() - start, 21_552);
+        let history = store::get_historical(&mut ctx, &op, period).unwrap();
+        assert_eq!(history.reference_count, 2);
+        let key = store::slash_event_key(&op, 17, period);
+        let value = ctx.get(crate::STORE_KEY, &key).unwrap().unwrap();
+        let event = pb::ValidatorSlashEvent {
+            validator_period: period,
+            fraction: dec("0.125"),
+        };
+        assert_eq!(value, prost::Message::encode_to_vec(&event));
+    }
+    assert_eq!(store::get_current(&mut ctx, &op).unwrap().period, first + 2);
+    let invalid = LegacyDec::from_str_go("1.000000000000000001").unwrap();
+    let start = ctx.gas.consumed();
+    let err = crate::keeper::update_validator_slash_fraction(&mut ctx, &op, &invalid).unwrap_err();
+    assert!(err.is_panic());
+    assert_eq!(ctx.gas.consumed(), start);
+}
+
+/// Delegation rewards use a truncated initial stake. The historical
+/// record retains one reference for the validator and one for the owner.
+#[test]
+fn starting_stake_keeps_the_truncated_share_conversion() {
+    x_staking::set_hooks(Arc::new(crate::Hooks));
+    let op = [1; 20];
+    let mut m = store_with_validator();
+    let mut ctx = Context::new(&mut m, header(23), ExecMode::Finalize);
+    let mut validator = x_staking::store::get_validator(&mut ctx, &op)
+        .unwrap()
+        .unwrap();
+    validator.tokens = Int::from_u64(2);
+    validator.delegator_shares = LegacyDec::new(3);
+    x_staking::store::set_validator(&mut ctx, &validator).unwrap();
+    let mut delegation = x_staking::store::get_delegation(&mut ctx, &op, &op)
+        .unwrap()
+        .unwrap();
+    delegation.shares = LegacyDec::one();
+    x_staking::store::set_delegation(&mut ctx, &delegation).unwrap();
+    let period = crate::keeper::increment_validator_period(&mut ctx, &validator).unwrap();
+    let start = ctx.gas.consumed();
+    crate::keeper::initialize_delegation(&mut ctx, &op, &op).unwrap();
+    assert_eq!(ctx.gas.consumed() - start, 12_401);
+    let saved = store::get_starting_info(&mut ctx, &op, &op).unwrap();
+    assert_eq!(saved.height, 23);
+    assert_eq!(saved.previous_period, period);
+    assert_eq!(saved.stake.as_scaled().to_string(), "666666666666666666");
+    let retained = store::get_historical(&mut ctx, &op, period).unwrap();
+    assert_eq!(retained.reference_count, 2);
 }

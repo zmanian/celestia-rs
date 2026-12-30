@@ -4,6 +4,8 @@
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
 use celestia_proto::cosmos::base::v1beta1::IntProto;
 use celestia_proto::cosmos::staking::v1beta1 as pb;
+use cosmos_sdk_coins::staking::ValidatorQueue;
+use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, UnbondingKind};
 use math::{Int, LegacyDec};
 use prost::Message;
 use protobuf_wkt::Timestamp;
@@ -360,13 +362,11 @@ pub fn insert_unbonding_validator_queue(ctx: &mut Context<'_>, v: &Validator) ->
 /// `DeleteValidatorQueue`.
 pub fn delete_validator_queue(ctx: &mut Context<'_>, v: &Validator) -> Result<()> {
     let addrs = get_unbonding_validators(ctx, &v.unbonding_time, v.unbonding_height)?;
-    let deleting = v.operator()?;
-    let mut keep = Vec::new();
-    for a in addrs {
-        if crate::addr::val_from_string(&a)? != deleting {
-            keep.push(a);
-        }
-    }
+    let keep = ValidatorQueue::for_sdk(ctx.sdk_version()).remove_operator(
+        addrs,
+        &v.operator_address,
+        crate::addr::val_from_string,
+    )?;
     if keep.is_empty() {
         return ctx.delete(
             STORE_KEY,
@@ -390,9 +390,8 @@ pub fn set_delegation(ctx: &mut Context<'_>, d: &Delegation) -> Result<()> {
     let del = crate::addr::acc_from_string(&d.delegator_address)?;
     let val = crate::addr::val_from_string(&d.validator_address)?;
     let keys = keys::delegation_keys(ctx.sdk_version().store_layout(), &del, &val);
-    ctx.set(STORE_KEY, keys.primary, d.encode())?;
-    if let Some(index) = keys.by_validator {
-        ctx.set(STORE_KEY, index, Vec::new())?;
+    for (key, value) in keys.into_writes(d.encode()) {
+        ctx.set(STORE_KEY, key, value)?;
     }
     Ok(())
 }
@@ -403,9 +402,8 @@ pub fn remove_delegation(ctx: &mut Context<'_>, d: &Delegation) -> Result<()> {
     let val = crate::addr::val_from_string(&d.validator_address)?;
     hooks::hooks().before_delegation_removed(ctx, &del, &val)?;
     let keys = keys::delegation_keys(ctx.sdk_version().store_layout(), &del, &val);
-    ctx.delete(STORE_KEY, &keys.primary)?;
-    if let Some(index) = keys.by_validator {
-        ctx.delete(STORE_KEY, &index)?;
+    for key in keys.into_keys() {
+        ctx.delete(STORE_KEY, &key)?;
     }
     Ok(())
 }
@@ -461,16 +459,20 @@ pub fn set_ubd(ctx: &mut Context<'_>, u: &UnbondingDelegation) -> Result<()> {
     let del = crate::addr::acc_from_string(&u.delegator_address)?;
     let bz = u.encode();
     let val = crate::addr::val_from_string(&u.validator_address)?;
-    ctx.set(STORE_KEY, keys::ubd(&del, &val), bz)?;
-    ctx.set(STORE_KEY, keys::ubd_by_val(&del, &val), Vec::new())
+    for (key, value) in keys::unbonding_keys(&del, &val).into_writes(bz) {
+        ctx.set(STORE_KEY, key, value)?;
+    }
+    Ok(())
 }
 
 /// `RemoveUnbondingDelegation`.
 pub fn remove_ubd(ctx: &mut Context<'_>, u: &UnbondingDelegation) -> Result<()> {
     let del = crate::addr::acc_from_string(&u.delegator_address)?;
     let val = crate::addr::val_from_string(&u.validator_address)?;
-    ctx.delete(STORE_KEY, &keys::ubd(&del, &val))?;
-    ctx.delete(STORE_KEY, &keys::ubd_by_val(&del, &val))
+    for key in keys::unbonding_keys(&del, &val).into_keys() {
+        ctx.delete(STORE_KEY, &key)?;
+    }
+    Ok(())
 }
 
 /// `GetUnbondingDelegationsFromValidator`.
@@ -522,25 +524,19 @@ fn red_addrs(r: &Redelegation) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>)> {
 pub fn set_red(ctx: &mut Context<'_>, r: &Redelegation) -> Result<()> {
     let bz = r.encode();
     let (del, src, dst) = red_addrs(r)?;
-    ctx.set(STORE_KEY, keys::red(&del, &src, &dst), bz)?;
-    ctx.set(
-        STORE_KEY,
-        keys::red_by_val_src(&del, &src, &dst),
-        Vec::new(),
-    )?;
-    ctx.set(
-        STORE_KEY,
-        keys::red_by_val_dst(&del, &src, &dst),
-        Vec::new(),
-    )
+    for (key, value) in keys::redelegation_keys(&del, &src, &dst).into_writes(bz) {
+        ctx.set(STORE_KEY, key, value)?;
+    }
+    Ok(())
 }
 
 /// `RemoveRedelegation`.
 pub fn remove_red(ctx: &mut Context<'_>, r: &Redelegation) -> Result<()> {
     let (del, src, dst) = red_addrs(r)?;
-    ctx.delete(STORE_KEY, &keys::red(&del, &src, &dst))?;
-    ctx.delete(STORE_KEY, &keys::red_by_val_src(&del, &src, &dst))?;
-    ctx.delete(STORE_KEY, &keys::red_by_val_dst(&del, &src, &dst))
+    for key in keys::redelegation_keys(&del, &src, &dst).into_keys() {
+        ctx.delete(STORE_KEY, &key)?;
+    }
+    Ok(())
 }
 
 /// `GetRedelegationsFromSrcValidator`.
@@ -630,10 +626,9 @@ pub fn insert_red_queue(ctx: &mut Context<'_>, r: &Redelegation, t: &Timestamp) 
 
 /// Iterates `[prefix, inclusive_end]` in key order, deleting each entry
 /// (`DequeueAllMatureUBDQueue` / `DequeueAllMatureRedelegationQueue`).
-fn dequeue(ctx: &mut Context<'_>, prefix: u8, end_inclusive: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut end = end_inclusive.to_vec();
-    end.push(0);
-    let mut it = ctx.iterator(STORE_KEY, Some(&[prefix]), Some(&end))?;
+fn dequeue(ctx: &mut Context<'_>, queue: MaturityQueue, now: &Timestamp) -> Result<Vec<Vec<u8>>> {
+    let range = queue.range(&sdk::time::format_time_bytes(now));
+    let mut it = ctx.iterator(STORE_KEY, Some(&range.start), Some(&range.end))?;
     let mut vals = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
         vals.push(v);
@@ -648,7 +643,7 @@ pub fn dequeue_all_mature_ubd_queue(
     now: &Timestamp,
 ) -> Result<Vec<pb::DvPair>> {
     let mut out = Vec::new();
-    for v in dequeue(ctx, keys::UNBONDING_QUEUE, &keys::ubd_queue(now))? {
+    for v in dequeue(ctx, MaturityQueue::Unbondings, now)? {
         out.extend(decode::<pb::DvPairs>(&v)?.pairs);
     }
     Ok(out)
@@ -660,7 +655,7 @@ pub fn dequeue_all_mature_red_queue(
     now: &Timestamp,
 ) -> Result<Vec<pb::DvvTriplet>> {
     let mut out = Vec::new();
-    for v in dequeue(ctx, keys::REDELEGATION_QUEUE, &keys::red_queue(now))? {
+    for v in dequeue(ctx, MaturityQueue::Redelegations, now)? {
         out.extend(decode::<pb::DvvTriplets>(&v)?.triplets);
     }
     Ok(out)
@@ -668,32 +663,30 @@ pub fn dequeue_all_mature_red_queue(
 
 // ---- unbonding IDs ----
 
-/// `IncrementUnbondingID`.
+/// Allocate before loading the entry. A merge also consumes an ID.
+pub(crate) fn allocate_unbonding_id(ctx: &mut Context<'_>) -> Result<UnbondingId> {
+    let allocated = UnbondingId::next(ctx.sdk_version().store_layout(), |key| {
+        ctx.get(STORE_KEY, key)
+            .map(|b| b.and_then(|bytes| sdk::codec::decode_u64(&bytes)))
+    })?;
+    if let UnbondingId::Indexed(id) = allocated {
+        ctx.set(
+            STORE_KEY,
+            keys::UNBONDING_ID.to_vec(),
+            id.to_be_bytes().to_vec(),
+        )?;
+    }
+    Ok(allocated)
+}
+
+/// `IncrementUnbondingID`. Legacy keepers have no counter and encode zero.
 pub fn increment_unbonding_id(ctx: &mut Context<'_>) -> Result<u64> {
-    let cur = ctx
-        .get(STORE_KEY, keys::UNBONDING_ID)?
-        .and_then(|b| sdk::codec::decode_u64(&b))
-        .unwrap_or(0);
-    let id = cur + 1;
-    ctx.set(
-        STORE_KEY,
-        keys::UNBONDING_ID.to_vec(),
-        id.to_be_bytes().to_vec(),
-    )?;
-    Ok(id)
+    Ok(allocate_unbonding_id(ctx)?.value())
 }
 
 /// `DeleteUnbondingIndex`.
 pub fn delete_unbonding_index(ctx: &mut Context<'_>, id: u64) -> Result<()> {
     ctx.delete(STORE_KEY, &keys::unbonding_index(id))
-}
-
-fn set_unbonding_type(ctx: &mut Context<'_>, id: u64, ty: u64) -> Result<()> {
-    ctx.set(
-        STORE_KEY,
-        keys::unbonding_type(id),
-        ty.to_be_bytes().to_vec(),
-    )
 }
 
 /// `SetUnbondingDelegationByUnbondingID`.
@@ -704,26 +697,31 @@ pub fn set_ubd_by_unbonding_id(
 ) -> Result<()> {
     let del = crate::addr::acc_from_string(&u.delegator_address)?;
     let val = crate::addr::val_from_string(&u.validator_address)?;
-    ctx.set(STORE_KEY, keys::unbonding_index(id), keys::ubd(&del, &val))?;
-    set_unbonding_type(ctx, id, 1)
+    UnbondingId::Indexed(id).write_indexes(
+        UnbondingKind::Delegation,
+        keys::ubd(&del, &val),
+        |k, v| ctx.set(STORE_KEY, k, v),
+    )
 }
 
 /// `SetRedelegationByUnbondingID`.
 pub fn set_red_by_unbonding_id(ctx: &mut Context<'_>, r: &Redelegation, id: u64) -> Result<()> {
     let (del, src, dst) = red_addrs(r)?;
-    ctx.set(
-        STORE_KEY,
-        keys::unbonding_index(id),
+    UnbondingId::Indexed(id).write_indexes(
+        UnbondingKind::Redelegation,
         keys::red(&del, &src, &dst),
-    )?;
-    set_unbonding_type(ctx, id, 2)
+        |k, v| ctx.set(STORE_KEY, k, v),
+    )
 }
 
 /// `SetValidatorByUnbondingID`.
 pub fn set_validator_by_unbonding_id(ctx: &mut Context<'_>, v: &Validator, id: u64) -> Result<()> {
     let op = v.operator()?;
-    ctx.set(STORE_KEY, keys::unbonding_index(id), keys::validator(&op))?;
-    set_unbonding_type(ctx, id, 3)
+    UnbondingId::Indexed(id).write_indexes(
+        UnbondingKind::Validator,
+        keys::validator(&op),
+        |k, v| ctx.set(STORE_KEY, k, v),
+    )
 }
 
 // ---- historical info / validator updates ----
@@ -733,19 +731,35 @@ pub fn get_historical_info(
     ctx: &mut Context<'_>,
     height: i64,
 ) -> Result<Option<pb::HistoricalInfo>> {
-    ctx.get(STORE_KEY, &historical_info_key(ctx, height))?
-        .map(|b| decode(&b))
-        .transpose()
+    historical_info_at(ctx, &historical_info_key(ctx, height))
+}
+
+fn historical_info_at(ctx: &mut Context<'_>, key: &[u8]) -> Result<Option<pb::HistoricalInfo>> {
+    ctx.get(STORE_KEY, key)?.map(|b| decode(&b)).transpose()
 }
 
 /// The `HistoricalInfo` key of `height` in the executing SDK's layout.
 #[must_use]
 pub fn historical_info_key(ctx: &Context<'_>, height: i64) -> Vec<u8> {
-    if ctx.is_sdk_v046() {
-        keys::historical_info_v046(height)
-    } else {
-        keys::historical_info(height)
-    }
+    cosmos_sdk_store::staking::historical_info(ctx.sdk_version().store_layout(), height)
+}
+
+/// Remove the expired tail and return the destination for this block.
+/// Read and decode each entry first to preserve keeper errors and gas.
+pub(crate) fn prune_history(ctx: &mut Context<'_>) -> Result<Option<Vec<u8>>> {
+    let keep = historical_entries(ctx)?;
+    cosmos_sdk_store::staking::prune_history(
+        ctx.sdk_version().store_layout(),
+        ctx.header.height,
+        keep,
+        |_, key| {
+            if historical_info_at(ctx, key)?.is_none() {
+                return Ok(false);
+            }
+            ctx.delete(STORE_KEY, key)?;
+            Ok(true)
+        },
+    )
 }
 
 /// `SetValidatorUpdates`.

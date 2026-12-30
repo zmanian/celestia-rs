@@ -12,6 +12,7 @@ use celestia_proto::ibc::core::commitment::v1::{MerklePath, MerkleRoot};
 use celestia_proto::ibc::lightclients::tendermint::v1::{
     ClientState, ConsensusState, Fraction, Header, Misbehaviour,
 };
+use cosmos_sdk_ibc::tendermint::{self as history, ConsensusKeys};
 use prost::Message;
 use protobuf_wkt::{Duration, Timestamp};
 use sdk::{Context, Result, SdkError};
@@ -23,8 +24,8 @@ use crate::height;
 
 pub use ibc_types::tendermint::KEY_ITERATE_CONSENSUS_STATE_PREFIX;
 use ibc_types::tendermint::{
-    client_key as ckey, consensus_state_key, iteration_key, processed_height_key,
-    processed_time_key,
+    ConsensusUpdate, client_key as ckey, consensus_metadata, consensus_state_key, consensus_update,
+    header_time_in_order, iteration_key, processed_height_key, processed_time_key,
 };
 
 /// `SentinelRoot`.
@@ -132,7 +133,7 @@ fn trusting_period(cs: &ClientState) -> i128 {
 /// `ClientState.IsExpired(latestTimestamp, now)`.
 #[must_use]
 pub fn is_expired(cs: &ClientState, latest_timestamp: Nanos, now: Nanos) -> bool {
-    latest_timestamp + trusting_period(cs) <= now
+    history::is_expired(latest_timestamp, trusting_period(cs), now)
 }
 
 /// Current block time.
@@ -145,16 +146,12 @@ pub fn block_time(ctx: &Context<'_>) -> Nanos {
 // Client store
 // ---------------------------------------------------------------------------
 
-fn height_from_iteration_key(k: &[u8]) -> Height {
-    let b = &k[KEY_ITERATE_CONSENSUS_STATE_PREFIX.len()..];
-    let mut rn = [0u8; 8];
-    let mut rh = [0u8; 8];
-    rn.copy_from_slice(&b[..8]);
-    rh.copy_from_slice(&b[8..16]);
-    Height {
-        revision_number: u64::from_be_bytes(rn),
-        revision_height: u64::from_be_bytes(rh),
-    }
+fn height_from_iteration_key(key: &[u8]) -> Result<Height> {
+    // Go reads two uint64 values and ignores any trailing bytes.
+    let len = KEY_ITERATE_CONSENSUS_STATE_PREFIX.len() + 16;
+    key.get(..len)
+        .and_then(ibc_types::tendermint::height_from_iteration_key)
+        .ok_or_else(|| sdk::error::go_panic("invalid consensus state iteration key"))
 }
 
 /// `setClientState`.
@@ -263,21 +260,10 @@ fn set_consensus_metadata_with_values(
     processed_height: &Height,
     processed_time: u64,
 ) -> Result<()> {
-    ctx.set(
-        crate::STORE_KEY,
-        ckey(client_id, &processed_time_key(h)),
-        processed_time.to_be_bytes().to_vec(),
-    )?;
-    ctx.set(
-        crate::STORE_KEY,
-        ckey(client_id, &processed_height_key(h)),
-        height::to_string(processed_height).into_bytes(),
-    )?;
-    ctx.set(
-        crate::STORE_KEY,
-        ckey(client_id, &iteration_key(h)),
-        consensus_state_key(h),
-    )
+    for (key, value) in consensus_metadata(h, processed_height, processed_time) {
+        ctx.set(crate::STORE_KEY, ckey(client_id, &key), value)?;
+    }
+    Ok(())
 }
 
 /// `setConsensusMetadata`: self height and block time.
@@ -297,10 +283,11 @@ fn delete_consensus_state_and_metadata(
     client_id: &str,
     h: &Height,
 ) -> Result<()> {
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &consensus_state_key(h)))?;
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &processed_time_key(h)))?;
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &processed_height_key(h)))?;
-    ctx.delete(crate::STORE_KEY, &ckey(client_id, &iteration_key(h)))
+    let keys = ConsensusKeys::new(client_id, ibc_types::height::parts(h));
+    for key in keys.deletion_order() {
+        ctx.delete(crate::STORE_KEY, &key)?;
+    }
+    Ok(())
 }
 
 /// `GetPreviousConsensusState`: highest consensus state below `h`.
@@ -446,16 +433,22 @@ pub fn zero_custom_fields(cs: &ClientState) -> ClientState {
 
 /// `ClientState.Status`.
 pub fn status(ctx: &mut Context<'_>, client_id: &str, cs: &ClientState) -> Result<Status> {
-    if !height::is_zero(&frozen(cs)) {
-        return Ok(Status::Frozen);
-    }
-    let Some(cons) = get_consensus_state(ctx, client_id, &latest(cs))? else {
-        return Ok(Status::Expired);
-    };
-    if is_expired(cs, ts_nanos(cons.timestamp.as_ref()), block_time(ctx)) {
-        return Ok(Status::Expired);
-    }
-    Ok(Status::Active)
+    let status = history::status(
+        height::parts(&frozen(cs)),
+        trusting_period(cs),
+        block_time(ctx),
+        || {
+            Ok::<_, SdkError>(
+                get_consensus_state(ctx, client_id, &latest(cs))?
+                    .map(|cons| ts_nanos(cons.timestamp.as_ref())),
+            )
+        },
+    )?;
+    Ok(match status {
+        history::ClientStatus::Active { .. } => Status::Active,
+        history::ClientStatus::Expired => Status::Expired,
+        history::ClientStatus::Frozen => Status::Frozen,
+    })
 }
 
 /// `ClientState.GetTimestampAtHeight`.
@@ -564,6 +557,10 @@ pub fn validate_header_basic(h: &Header) -> Result<()> {
 
 /// `Misbehaviour.ValidateBasic`.
 pub fn validate_misbehaviour_basic(m: &Misbehaviour) -> Result<()> {
+    validate_misbehaviour_for(crate::host::DEFAULT_HOST, m)
+}
+
+fn validate_misbehaviour_for(ibc: crate::host::IbcGo, m: &Misbehaviour) -> Result<()> {
     let (Some(h1), Some(h2)) = (m.header_1.as_ref(), m.header_2.as_ref()) else {
         return Err(tmerr::invalid_header(if m.header_1.is_none() {
             "misbehaviour Header1 cannot be nil"
@@ -607,7 +604,7 @@ pub fn validate_misbehaviour_basic(m: &Misbehaviour) -> Result<()> {
         deprecated,
         reason = "ibc-go still validates the deprecated Misbehaviour.client_id"
     )]
-    crate::host::client_identifier_validator(&m.client_id)
+    crate::host::client_identifier_validator_for(ibc, &m.client_id)
         .map_err(|e| e.wrap("misbehaviour client ID is invalid"))?;
     validate_header_basic(h1).map_err(|e| {
         cerr::invalid_misbehaviour(format!("header 1 failed validation: {}", e.log))
@@ -805,6 +802,16 @@ pub fn check_misbehaviour_header(
     h: &Header,
     now: Nanos,
 ) -> Result<()> {
+    check_misbehaviour_header_for(crate::host::DEFAULT_HOST, cs, cons, h, now)
+}
+
+fn check_misbehaviour_header_for(
+    ibc: crate::host::IbcGo,
+    cs: &ClientState,
+    cons: &ConsensusState,
+    h: &Header,
+    now: Nanos,
+) -> Result<()> {
     let tvals = light::ValidatorSet::from_proto(h.trusted_validators.as_ref()).map_err(|e| {
         crate::errors::unregistered(format!(
             "trusted validator set is not tendermint validator set type: {e}"
@@ -828,7 +835,8 @@ pub fn check_misbehaviour_header(
     }
     let mut chain_id = cs.chain_id.clone();
     if client::is_revision_format(&chain_id) {
-        chain_id = client::set_revision_number(&chain_id, header_height(h)?.revision_number);
+        chain_id =
+            client::set_revision_number_for(ibc, &chain_id, header_height(h)?.revision_number);
     }
     let tl = trust_level(cs);
     light::verify_commit_light_trusting(&chain_id, &tvals, &commit, tl.numerator, tl.denominator)
@@ -841,6 +849,7 @@ pub fn check_misbehaviour_header(
 
 /// `verifyMisbehaviour`.
 fn verify_misbehaviour(
+    ibc: crate::host::IbcGo,
     ctx: &mut Context<'_>,
     client_id: &str,
     cs: &ClientState,
@@ -863,9 +872,9 @@ fn verify_misbehaviour(
         ))
     })?;
     let now = block_time(ctx);
-    check_misbehaviour_header(cs, &c1, &h1, now)
+    check_misbehaviour_header_for(ibc, cs, &c1, &h1, now)
         .map_err(|e| e.wrap("verifying Header1 in Misbehaviour failed"))?;
-    check_misbehaviour_header(cs, &c2, &h2, now)
+    check_misbehaviour_header_for(ibc, cs, &c2, &h2, now)
         .map_err(|e| e.wrap("verifying Header2 in Misbehaviour failed"))
 }
 
@@ -876,9 +885,20 @@ pub fn verify_client_message(
     cs: &ClientState,
     msg: &ClientMessage,
 ) -> Result<()> {
+    verify_client_message_for(crate::host::DEFAULT_HOST, ctx, client_id, cs, msg)
+}
+
+/// Select the keeper that interprets the revision on both evidence headers.
+pub fn verify_client_message_for(
+    ibc: crate::host::IbcGo,
+    ctx: &mut Context<'_>,
+    client_id: &str,
+    cs: &ClientState,
+    msg: &ClientMessage,
+) -> Result<()> {
     match msg {
         ClientMessage::Header(h) => verify_header(ctx, client_id, cs, h),
-        ClientMessage::Misbehaviour(m) => verify_misbehaviour(ctx, client_id, cs, m),
+        ClientMessage::Misbehaviour(m) => verify_misbehaviour(ibc, ctx, client_id, cs, m),
     }
 }
 
@@ -899,13 +919,11 @@ pub fn check_for_misbehaviour(
             let t = ts_nanos(cons.timestamp.as_ref());
             let prev = get_previous_consensus_state(ctx, client_id, &hh)?;
             let next = get_next_consensus_state(ctx, client_id, &hh)?;
-            if prev.is_some_and(|p| ts_nanos(p.timestamp.as_ref()) >= t) {
-                return Ok(true);
-            }
-            if next.is_some_and(|n| ts_nanos(n.timestamp.as_ref()) <= t) {
-                return Ok(true);
-            }
-            Ok(false)
+            Ok(!header_time_in_order(
+                prev.map(|p| ts_nanos(p.timestamp.as_ref())),
+                t,
+                next.map(|n| ts_nanos(n.timestamp.as_ref())),
+            ))
         }
         ClientMessage::Misbehaviour(m) => {
             let h1 = m.header_1.clone().unwrap_or_default();
@@ -945,7 +963,7 @@ pub fn prune_oldest_consensus_state(
     if let Some((k, _)) = it.next(ctx)? {
         let h = height_from_iteration_key(
             &k[prefix.len() - KEY_ITERATE_CONSENSUS_STATE_PREFIX.len()..],
-        );
+        )?;
         let cons = get_consensus_state(ctx, client_id, &h)?.ok_or_else(|| {
             sdk::error::go_panic("failed to retrieve consensus state while pruning")
         })?;
@@ -973,11 +991,13 @@ pub fn update_state(
         prune_oldest_consensus_state(ctx, client_id, cs)?;
     }
     let hh = header_height(h)?;
-    if get_consensus_state(ctx, client_id, &hh)?.is_some() {
+    let stored = get_consensus_state(ctx, client_id, &hh)?.is_some();
+    let action = consensus_update(&latest(cs), &hh, stored);
+    if action == ConsensusUpdate::Duplicate {
         return Ok(vec![hh]);
     }
     let mut cs = cs.clone();
-    if height::gt(&hh, &latest(&cs)) {
+    if action == ConsensusUpdate::Advance {
         cs.latest_height = Some(hh);
     }
     let cons = header_consensus_state(h);
@@ -1009,48 +1029,48 @@ fn verify_delay_period_passed(
     delay_time: u64,
     delay_block: u64,
 ) -> Result<()> {
-    if delay_time != 0 {
-        let processed = get_processed_time(ctx, store_client, proof_height)?.ok_or_else(|| {
-            tmerr::processed_time_not_found(format!(
+    use ibc_types::height::parts;
+    use ibc_types::tendermint::{Delay, DelayError};
+
+    #[expect(
+        clippy::cast_sign_loss,
+        clippy::cast_possible_truncation,
+        reason = "Go uses uint64(ctx.BlockTime().UnixNano())"
+    )]
+    let now = block_time(ctx) as u64;
+    let delay = Delay {
+        time_nanos: delay_time,
+        blocks: delay_block,
+    };
+    delay
+        .verify(
+            ctx,
+            now,
+            |ctx| get_processed_time(ctx, store_client, proof_height),
+            |ctx| {
+                Ok(get_processed_height(ctx, store_client, proof_height)?
+                    .as_ref()
+                    .map(parts))
+            },
+            |ctx| Ok(parts(&client::get_self_height(ctx)?)),
+        )
+        .map_err(|error| match error {
+            DelayError::Source(error) => error,
+            DelayError::MissingTime => tmerr::processed_time_not_found(format!(
                 "processed time not found for height: {}",
                 height::to_string(proof_height)
-            ))
-        })?;
-        #[expect(
-            clippy::cast_sign_loss,
-            clippy::cast_possible_truncation,
-            reason = "Go uses uint64(ctx.BlockTime().UnixNano()); block times fall in 1970 to 2262"
-        )]
-        let now = block_time(ctx) as u64;
-        let valid = processed.wrapping_add(delay_time);
-        if now < valid {
-            return Err(tmerr::delay_period_not_passed(format!(
-                "cannot verify packet until time: {valid}, current time: {now}"
-            )));
-        }
-    }
-    if delay_block != 0 {
-        let processed =
-            get_processed_height(ctx, store_client, proof_height)?.ok_or_else(|| {
-                tmerr::processed_height_not_found(format!(
-                    "processed height not found for height: {}",
-                    height::to_string(proof_height)
-                ))
-            })?;
-        let current = client::get_self_height(ctx)?;
-        let valid = Height {
-            revision_number: processed.revision_number,
-            revision_height: processed.revision_height.wrapping_add(delay_block),
-        };
-        if height::lt(&current, &valid) {
-            return Err(tmerr::delay_period_not_passed(format!(
-                "cannot verify packet until height: {}, current height: {}",
-                height::to_string(&valid),
-                height::to_string(&current)
-            )));
-        }
-    }
-    Ok(())
+            )),
+            DelayError::MissingHeight => tmerr::processed_height_not_found(format!(
+                "processed height not found for height: {}",
+                height::to_string(proof_height)
+            )),
+            DelayError::Time { current, required } => tmerr::delay_period_not_passed(format!(
+                "cannot verify packet until time: {required}, current time: {current}"
+            )),
+            DelayError::Height { current, required } => tmerr::delay_period_not_passed(format!(
+                "cannot verify packet until height: {required}, current height: {current}"
+            )),
+        })
 }
 
 /// `ClientState.VerifyMembership` (`value = None` for `VerifyNonMembership`).
@@ -1216,25 +1236,41 @@ pub fn ics23_proof(
     })
 }
 
-/// `IsMatchingClientState`.
-fn is_matching(subject: &ClientState, substitute: &ClientState) -> bool {
-    let strip = |c: &ClientState| {
-        let mut c = normalize_client_state(c.clone());
-        c.latest_height = Some(Height::default());
-        c.frozen_height = Some(Height::default());
-        c.trusting_period = Some(Duration::default());
-        c.chain_id = String::new();
-        #[expect(
-            deprecated,
-            reason = "Go's IsMatchingClientState also resets the deprecated allow_update_* fields"
-        )]
-        {
-            c.allow_update_after_expiry = true;
-            c.allow_update_after_misbehaviour = true;
-        }
-        c
+// Use the non-nullable values seen by gogoproto. Proof specifications
+// and upgrade paths can be large, so compare them in the original state.
+#[expect(deprecated, reason = "the subject retains both flags on recovery")]
+fn recovery_state(
+    cs: &ClientState,
+) -> history::RecoveryState<'_, ics23::ProofSpec, Option<Duration>> {
+    let level = trust_level(cs);
+    history::RecoveryState {
+        chain_id: &cs.chain_id,
+        trust_level: (level.numerator, level.denominator),
+        trusting_period: cs.trusting_period,
+        unbonding_period_ns: dur_nanos(cs.unbonding_period.as_ref()),
+        max_clock_drift_ns: dur_nanos(cs.max_clock_drift.as_ref()),
+        frozen_height: height::parts(&frozen(cs)),
+        latest_height: height::parts(&latest(cs)),
+        proof_specs: &cs.proof_specs,
+        upgrade_path: &cs.upgrade_path,
+        allow_update_after_expiry: cs.allow_update_after_expiry,
+        allow_update_after_misbehaviour: cs.allow_update_after_misbehaviour,
+    }
+}
+
+fn substitute_error(error: history::RestoreError<SdkError>) -> SdkError {
+    use history::SubstituteError;
+    let reason = match error {
+        history::RestoreError::Source(e) => return e,
+        history::RestoreError::Keeper(reason) => reason,
     };
-    strip(subject) == strip(substitute)
+    match reason {
+        SubstituteError::Different => cerr::invalid_substitute(reason.detail()),
+        SubstituteError::MissingConsensus => cerr::consensus_state_not_found(reason.detail()),
+        SubstituteError::MissingHeight | SubstituteError::MissingTime => {
+            cerr::update_client_failed(reason.detail())
+        }
+    }
 }
 
 /// `ClientState.CheckSubstituteAndUpdateState`.
@@ -1252,36 +1288,47 @@ pub fn check_substitute_and_update_state(
             decoded_substitute.go_type()
         )));
     };
-    if !is_matching(cs, &sub) {
-        return Err(cerr::invalid_substitute(
-            "subject client state does not match substitute client state",
-        ));
-    }
+    let proto = |h: cosmos_sdk_ibc::Height| Height {
+        revision_number: h.revision_number,
+        revision_height: h.revision_height,
+    };
+    let restored = recovery_state(cs)
+        .restore(
+            recovery_state(&sub),
+            ctx,
+            // The light client rechecks the subject even after the host
+            // has admitted it. The extra consensus read consumes gas.
+            |ctx| status(ctx, subject_id, cs).map(|_| ()),
+            |ctx, height| {
+                let h = proto(height);
+                let Some(consensus) = get_consensus_state(ctx, substitute_id, &h)? else {
+                    return Ok(false);
+                };
+                set_consensus_state(ctx, subject_id, &consensus, &h)?;
+                Ok(true)
+            },
+            |ctx, h| {
+                Ok(get_processed_height(ctx, substitute_id, &proto(h))?
+                    .as_ref()
+                    .map(height::parts))
+            },
+            |ctx, h| get_processed_time(ctx, substitute_id, &proto(h)),
+        )
+        .map_err(substitute_error)?;
+    let update = restored.client;
+    let h = proto(update.latest_height);
+    set_consensus_metadata_with_values(
+        ctx,
+        subject_id,
+        &h,
+        &proto(restored.processed_height),
+        restored.processed_time_ns,
+    )?;
     let mut cs = cs.clone();
-    if status(ctx, subject_id, &cs)? == Status::Frozen {
-        cs.frozen_height = Some(Height::default());
-    }
-    let h = latest(&sub);
-    let cons = get_consensus_state(ctx, substitute_id, &h)?.ok_or_else(|| {
-        cerr::consensus_state_not_found(
-            "unable to retrieve latest consensus state for substitute client",
-        )
-    })?;
-    set_consensus_state(ctx, subject_id, &cons, &h)?;
-    let ph = get_processed_height(ctx, substitute_id, &h)?.ok_or_else(|| {
-        cerr::update_client_failed(
-            "unable to retrieve processed height for substitute client latest height",
-        )
-    })?;
-    let pt = get_processed_time(ctx, substitute_id, &h)?.ok_or_else(|| {
-        cerr::update_client_failed(
-            "unable to retrieve processed time for substitute client latest height",
-        )
-    })?;
-    set_consensus_metadata_with_values(ctx, subject_id, &h, &ph, pt)?;
-    cs.latest_height = sub.latest_height;
-    cs.chain_id.clone_from(&sub.chain_id);
-    cs.trusting_period = sub.trusting_period;
+    cs.frozen_height = Some(proto(update.frozen_height));
+    cs.latest_height = Some(h);
+    update.chain_id.clone_into(&mut cs.chain_id);
+    cs.trusting_period = update.trusting_period;
     set_client_state(ctx, subject_id, &cs)
 }
 
@@ -1305,9 +1352,16 @@ pub fn unpack_client_message(any: &Any) -> Option<core::result::Result<ClientMes
 
 /// `ClientMessage.ValidateBasic`.
 pub fn validate_client_message(msg: &ClientMessage) -> Result<()> {
+    validate_client_message_for(crate::host::DEFAULT_HOST, msg)
+}
+
+pub(crate) fn validate_client_message_for(
+    ibc: crate::host::IbcGo,
+    msg: &ClientMessage,
+) -> Result<()> {
     match msg {
         ClientMessage::Header(h) => validate_header_basic(h),
-        ClientMessage::Misbehaviour(m) => validate_misbehaviour_basic(m),
+        ClientMessage::Misbehaviour(m) => validate_misbehaviour_for(ibc, m),
     }
 }
 
@@ -1357,6 +1411,219 @@ mod delay_tests {
         ms.mount(crate::STORE_KEY, sdk::Kind::Iavl)
             .expect("mount IBC store");
         (ms, sdk::Header::default())
+    }
+
+    // The keeper writes the consensus state in the proposal cache first.
+    // It must still fail when processing height or time cannot be retrieved.
+    #[test]
+    fn recovery_requires_height_before_time_in_the_proposal_cache() {
+        let (mut ms, header) = context();
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let subject = "07-tendermint-29";
+        let substitute = "07-tendermint-30";
+        let latest = Height {
+            revision_number: 2,
+            revision_height: 1,
+        };
+        let old = ClientState {
+            chain_id: "source-1".into(),
+            frozen_height: Some(FROZEN_HEIGHT),
+            ..Default::default()
+        };
+        let next = client_state_any(&ClientState {
+            chain_id: "new-2".into(),
+            latest_height: Some(latest),
+            ..Default::default()
+        });
+        let state = normalize_consensus_state(ConsensusState::default());
+        set_consensus_state(&mut ctx, substitute, &state, &latest).unwrap();
+        let height_key = ckey(substitute, &processed_height_key(&latest));
+        for (input, field) in [("bad", "height"), ("1-123", "time")] {
+            ctx.set(
+                crate::STORE_KEY,
+                height_key.clone(),
+                input.as_bytes().to_vec(),
+            )
+            .unwrap();
+            let cache = ctx.branch();
+            let error =
+                check_substitute_and_update_state(&mut ctx, subject, &old, substitute, &next)
+                    .unwrap_err();
+            assert_eq!(error.code, 23);
+            assert!(
+                error
+                    .log
+                    .contains(&format!("unable to retrieve processed {field}"))
+            );
+            assert_eq!(
+                get_consensus_state(&mut ctx, subject, &latest)
+                    .unwrap()
+                    .as_ref(),
+                Some(&state)
+            );
+            ctx.discard(cache);
+            assert!(
+                get_consensus_state(&mut ctx, subject, &latest)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    // A recovered client keeps its own flags and gets the substitute's
+    // consensus record, including the original local processing time.
+    #[test]
+    #[expect(
+        deprecated,
+        reason = "recovery retains the deprecated subject flags in stored state"
+    )]
+    fn recovery_copies_the_substitute_history_and_keeps_subject_flags() {
+        let (mut ms, header) = context();
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let subject = "07-tendermint-29";
+        let substitute = "07-tendermint-30";
+        let old = Height {
+            revision_number: 1,
+            revision_height: 8,
+        };
+        let latest = Height {
+            revision_number: 2,
+            revision_height: 1,
+        };
+        let processed = Height {
+            revision_number: 1,
+            revision_height: 123,
+        };
+        let original = ClientState {
+            chain_id: "source-1".into(),
+            frozen_height: Some(old),
+            latest_height: Some(old),
+            allow_update_after_expiry: true,
+            ..Default::default()
+        };
+        let other = ClientState {
+            chain_id: "new-2".into(),
+            latest_height: Some(latest),
+            trusting_period: Some(Duration {
+                seconds: 3600,
+                nanos: 1,
+            }),
+            allow_update_after_misbehaviour: true,
+            ..Default::default()
+        };
+        let cons = normalize_consensus_state(ConsensusState::default());
+        set_consensus_state(&mut ctx, substitute, &cons, &latest).unwrap();
+        set_consensus_metadata_with_values(&mut ctx, substitute, &latest, &processed, 23).unwrap();
+        check_substitute_and_update_state(
+            &mut ctx,
+            subject,
+            &original,
+            substitute,
+            &client_state_any(&other),
+        )
+        .unwrap();
+        let expected = ClientState {
+            chain_id: other.chain_id,
+            latest_height: Some(latest),
+            frozen_height: Some(Height::default()),
+            trusting_period: other.trusting_period,
+            ..original
+        };
+        let recovered = client::client_state(&mut ctx, subject).unwrap().unwrap();
+        assert_eq!(recovered.to_any(), client_state_any(&expected));
+        assert_eq!(
+            get_consensus_state(&mut ctx, subject, &latest).unwrap(),
+            Some(cons)
+        );
+        assert_eq!(
+            get_processed_height(&mut ctx, subject, &latest).unwrap(),
+            Some(processed)
+        );
+        assert_eq!(
+            get_processed_time(&mut ctx, subject, &latest).unwrap(),
+            Some(23)
+        );
+    }
+
+    // ibc-go's pruneOldestConsensusState removes only the first index
+    // entry and its records, even when a second height is also expired.
+    #[test]
+    fn expiry_removes_one_consensus_state_with_its_metadata() {
+        let (mut ms, header) = context();
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let id = "07-tendermint-9";
+        let client = ClientState {
+            trusting_period: Some(Duration {
+                seconds: 0,
+                nanos: 50,
+            }),
+            ..ClientState::default()
+        };
+        let consensus = ConsensusState {
+            timestamp: Some(Timestamp {
+                seconds: 0,
+                nanos: 100,
+            }),
+            ..ConsensusState::default()
+        };
+        let heights = [10, 30].map(|revision_height| Height {
+            revision_number: 5,
+            revision_height,
+        });
+        for h in &heights {
+            set_consensus_state(&mut ctx, id, &consensus, h).unwrap();
+            set_consensus_metadata_with_values(&mut ctx, id, h, h, 20).unwrap();
+        }
+        ctx.header.time.nanos = 149;
+        prune_oldest_consensus_state(&mut ctx, id, &client).unwrap();
+        assert!(
+            get_consensus_state(&mut ctx, id, &heights[0])
+                .unwrap()
+                .is_some()
+        );
+        ctx.header.time.nanos = 150;
+        prune_oldest_consensus_state(&mut ctx, id, &client).unwrap();
+        for (index, h) in heights.iter().enumerate() {
+            let expected = index == 1;
+            for key in [
+                consensus_state_key(h),
+                processed_time_key(h),
+                processed_height_key(h),
+                iteration_key(h),
+            ] {
+                let value = ctx.get(crate::STORE_KEY, &ckey(id, &key)).unwrap();
+                assert_eq!(value.is_some(), expected);
+            }
+        }
+    }
+
+    // A failing time check masks height errors until the first valid nanosecond.
+    #[test]
+    fn time_delay_precedes_height_and_accepts_the_exact_boundary() {
+        let (mut ms, mut header) = context();
+        header.time.nanos = 11;
+        let mut ctx = Context::new(&mut ms, header, sdk::ExecMode::Finalize);
+        let proof = Height {
+            revision_number: 1,
+            revision_height: 5,
+        };
+        let id = "07-tendermint-0";
+        verify_delay_period_passed(&mut ctx, id, &proof, 0, 0).unwrap();
+        let missing = verify_delay_period_passed(&mut ctx, id, &proof, 3, 1).unwrap_err();
+        assert!(
+            missing
+                .log
+                .contains("processed time not found for height: 1-5")
+        );
+        set_consensus_metadata_with_values(&mut ctx, id, &proof, &proof, 9).unwrap();
+        let early = verify_delay_period_passed(&mut ctx, id, &proof, 3, 1).unwrap_err();
+        assert!(
+            early
+                .log
+                .contains("cannot verify packet until time: 12, current time: 11")
+        );
+        ctx.header.time.nanos = 12;
+        verify_delay_period_passed(&mut ctx, id, &proof, 3, 0).unwrap();
     }
 
     #[test]
@@ -1409,8 +1676,14 @@ mod delay_tests {
             }),
             ..Misbehaviour::default()
         };
-        let error = verify_misbehaviour(&mut ctx, "07-tendermint-0", &ClientState::default(), &m)
-            .expect_err("the trusted consensus state is absent");
+        let error = verify_misbehaviour(
+            crate::host::DEFAULT_HOST,
+            &mut ctx,
+            "07-tendermint-0",
+            &ClientState::default(),
+            &m,
+        )
+        .expect_err("the trusted consensus state is absent");
         assert!(error.log.starts_with(
             "could not get trusted consensus state from clientStore for Header1 at TrustedHeight: 4-99"
         ));

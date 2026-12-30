@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 
 use celestia_proto::celestia_core_proto::abci::ValidatorUpdate;
+use cosmos_sdk_coins::staking::{
+    LastPower, PoolTransfer, PowerReduction, RankDecision, RankError, ValidatorSelection,
+};
+use cosmos_sdk_store::staking::{MaturityQueue, UnbondingId, ValidatorQueueKey};
 use math::{Int, LegacyDec};
 use sdk::coins::{Coin, Coins};
 use sdk::{Context, Result};
@@ -34,20 +38,20 @@ pub fn not_bonded_tokens_to_bonded(ctx: &mut Context<'_>, tokens: &Int) -> Resul
 
 /// `burnBondedTokens`.
 pub fn burn_bonded_tokens(ctx: &mut Context<'_>, amt: &Int) -> Result<()> {
-    if !amt.is_positive() {
-        return Ok(());
-    }
-    let coins = bond_coins(ctx, amt)?;
-    x_bank::burn_coins(ctx, BONDED_POOL, &coins)
+    burn_tokens(ctx, BONDED_POOL, amt)
 }
 
 /// `burnNotBondedTokens`.
 pub fn burn_not_bonded_tokens(ctx: &mut Context<'_>, amt: &Int) -> Result<()> {
+    burn_tokens(ctx, NOT_BONDED_POOL, amt)
+}
+
+pub(super) fn burn_tokens(ctx: &mut Context<'_>, pool: &str, amt: &Int) -> Result<()> {
     if !amt.is_positive() {
         return Ok(());
     }
     let coins = bond_coins(ctx, amt)?;
-    x_bank::burn_coins(ctx, NOT_BONDED_POOL, &coins)
+    x_bank::burn_coins(ctx, pool, &coins)
 }
 
 /// `TotalBondedTokens`.
@@ -107,14 +111,11 @@ pub fn update_validator_commission(
     let mut c = v.commission.clone();
     let block_time = ctx.header.time;
     c.validate_new_rate(new_rate, &block_time)?;
-    let mut min = store::min_commission_rate(ctx)?;
-    if *new_rate < min {
-        if ctx.is_sdk_v046() {
-            // cosmos-sdk v0.46 reads the parameter again for the error
-            // message (`k.MinCommissionRate(ctx)` in `fmt.Errorf`): a
-            // second metered read.
-            min = store::min_commission_rate(ctx)?;
-        }
+    let rejected_minimum =
+        cosmos_sdk_coins::staking::commission_below_minimum(ctx.sdk_version(), new_rate, || {
+            store::min_commission_rate(ctx)
+        })?;
+    if let Some(min) = rejected_minimum {
         return Err(sdk::error::internal(format!(
             "cannot set validator commission to less than minimum rate of {min}"
         )));
@@ -129,20 +130,14 @@ pub fn remove_validator(ctx: &mut Context<'_>, op: &[u8]) -> Result<()> {
     let Some(v) = store::get_validator(ctx, op)? else {
         return Ok(());
     };
-    if !v.is_unbonded() {
-        return Err(errors::bad_remove_validator()
-            .wrap("cannot call RemoveValidator on bonded or unbonding validators"));
-    }
-    if v.tokens.is_positive() {
-        return Err(errors::bad_remove_validator()
-            .wrap("attempting to remove a validator which still contains tokens"));
-    }
+    cosmos_sdk_coins::staking::check_removal(v.status, &v.tokens)
+        .map_err(|reason| errors::bad_remove_validator().wrap(reason.message()))?;
     let cons = v.cons_addr()?;
-    ctx.delete(STORE_KEY, &keys::validator(op))?;
-    ctx.delete(STORE_KEY, &keys::validator_by_cons_addr(&cons))?;
-    ctx.delete(
-        STORE_KEY,
-        &keys::power_index(v.potential_consensus_power()?, op),
+    cosmos_sdk_store::staking::delete_validator(
+        &sdk::codec::length_prefixed(op),
+        &sdk::codec::length_prefixed(&cons),
+        || v.potential_consensus_power(),
+        |key| ctx.delete(STORE_KEY, &key),
     )?;
     let op = v.operator()?;
     // Go logs and ignores hook errors here.
@@ -210,11 +205,9 @@ pub fn begin_unbonding_validator(ctx: &mut Context<'_>, mut v: Validator) -> Res
             "should not already be unbonded or unbonding",
         ));
     }
-    // cosmos-sdk v0.46 has no unbonding IDs.
-    let id = if ctx.is_sdk_v046() {
-        None
-    } else {
-        Some(store::increment_unbonding_id(ctx)?)
+    let id = match store::allocate_unbonding_id(ctx)? {
+        UnbondingId::Legacy => None,
+        UnbondingId::Indexed(id) => Some(id),
     };
     v.status = BondStatus::Unbonding;
     v.unbonding_time = sdk::time::add_duration(&ctx.header.time, &params.unbonding_time);
@@ -240,16 +233,17 @@ pub fn apply_and_return_validator_set_updates(
 ) -> Result<Vec<ValidatorUpdate>> {
     let params = get_params(ctx)?;
     let max = params.max_validators as usize;
-    let mut total_power = Int::zero();
-    let mut from_bonded = Int::zero();
-    let mut to_bonded = Int::zero();
-
+    let sdk = ctx.sdk_version();
     // getLastValidatorsByAddr
-    let mut last: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    let mut last = BTreeMap::new();
     for (k, v) in store::collect_prefix(ctx, &[keys::LAST_VALIDATOR_POWER])? {
-        last.insert(keys::address_from_key(&k), v);
+        let power =
+            LastPower::from_store(sdk, v).map_err(|e| sdk::error::go_panic(e.to_string()))?;
+        last.insert(keys::address_from_key(&k), power);
     }
 
+    let reduction = PowerReduction::default();
+    let mut selection = ValidatorSelection::new(last);
     let mut updates = Vec::new();
     let prefix = [keys::VALIDATORS_BY_POWER_INDEX];
     let end = sdk::context::prefix_end(&prefix);
@@ -258,40 +252,31 @@ pub fn apply_and_return_validator_set_updates(
     while count < max {
         let Some((_, op)) = it.next(ctx)? else { break };
         let mut v = store::must_get_validator(ctx, &op)?;
-        if v.jailed {
-            return Err(sdk::error::go_panic(
-                "should never retrieve a jailed validator from the power store",
-            ));
-        }
-        if v.potential_consensus_power()? == 0 {
-            break;
-        }
-        match v.status {
-            BondStatus::Unbonded | BondStatus::Unbonding => {
+        let decision = reduction
+            .ranked(sdk, &v.tokens, v.status, v.jailed)
+            .map_err(|error| match error {
+                RankError::Panic(message) => sdk::error::go_panic(message),
+                RankError::Keeper(message) => sdk::error::internal(message),
+                RankError::Power(error) => crate::types::power_error(error),
+            })?;
+        let (new_power, bond) = match decision {
+            RankDecision::Stop => break,
+            RankDecision::Bond(power) => {
                 v = bond_validator(ctx, v)?;
-                to_bonded = to_bonded.checked_add(&v.tokens).map_err(math_err)?;
+                (power, Some(&v.tokens))
             }
-            BondStatus::Bonded => {}
-            BondStatus::Unspecified => {
-                return Err(sdk::error::go_panic("unexpected validator status"));
-            }
-        }
-        let new_power = v.consensus_power()?;
-        let new_bytes = store::int64_value(new_power);
-        if last.get(&op) != Some(&new_bytes) {
+            RankDecision::Retain(power) => (power, None),
+        };
+        if let Some(encoded) = selection.select(&op, new_power, bond).map_err(math_err)? {
             updates.push(v.abci_update()?);
-            store::set_last_validator_power(ctx, &op, new_power)?;
+            ctx.set(STORE_KEY, keys::last_validator_power(&op), encoded)?;
         }
-        last.remove(&op);
         count += 1;
-        total_power = total_power
-            .checked_add(&Int::from_i64(new_power))
-            .map_err(math_err)?;
     }
 
-    // sortNoLongerBonded: BTreeMap keys are already in byte order.
-    for op in last.keys() {
-        let v = store::must_get_validator(ctx, op)?;
+    let (removed, mut changes) = selection.removals();
+    for op in removed {
+        let v = store::must_get_validator(ctx, &op)?;
         if !v.is_bonded() {
             return Err(sdk::error::go_panic(
                 "bad state transition bondedToUnbonding",
@@ -299,18 +284,18 @@ pub fn apply_and_return_validator_set_updates(
         }
         let v = begin_unbonding_validator(ctx, v)?;
         let op = v.operator()?;
-        from_bonded = from_bonded.checked_add(&v.tokens).map_err(math_err)?;
+        changes.unbond(&v.tokens).map_err(math_err)?;
         store::delete_last_validator_power(ctx, &op)?;
         updates.push(v.abci_update_zero()?);
     }
 
-    if to_bonded > from_bonded {
-        not_bonded_tokens_to_bonded(ctx, &to_bonded.checked_sub(&from_bonded).map_err(math_err)?)?;
-    } else if to_bonded < from_bonded {
-        bonded_tokens_to_not_bonded(ctx, &from_bonded.checked_sub(&to_bonded).map_err(math_err)?)?;
+    match changes.transfer().map_err(math_err)? {
+        Some(PoolTransfer::Bond(amount)) => not_bonded_tokens_to_bonded(ctx, &amount)?,
+        Some(PoolTransfer::Unbond(amount)) => bonded_tokens_to_not_bonded(ctx, &amount)?,
+        None => {}
     }
 
-    if !updates.is_empty() {
+    if let Some(total_power) = changes.total_power {
         store::set_last_total_power(ctx, &total_power)?;
     }
     store::set_validator_updates(ctx, &updates)?;
@@ -319,18 +304,21 @@ pub fn apply_and_return_validator_set_updates(
 
 /// `UnbondAllMatureValidators`.
 pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
+    use cosmos_sdk_coins::staking::{ValidatorQueue, ValidatorStep};
+
+    let queue = ValidatorQueue::for_sdk(ctx.sdk_version());
     let block_time = ctx.header.time;
     let block_height = ctx.header.height;
-    let mut end = keys::validator_queue(&block_time, block_height);
-    end.push(0);
-    let mut it = ctx.iterator(STORE_KEY, Some(&[keys::VALIDATOR_QUEUE]), Some(&end))?;
     let block_time_bytes = sdk::time::format_time_bytes(&block_time);
+    let range = MaturityQueue::Validators {
+        height: block_height,
+    }
+    .range(&block_time_bytes);
+    let mut it = ctx.iterator(STORE_KEY, Some(&range.start), Some(&range.end))?;
     while let Some((k, val)) = it.next(ctx)? {
-        let (key_time, key_height) = keys::parse_validator_queue(&k)
+        let entry = ValidatorQueueKey::parse(&k)
             .ok_or_else(|| sdk::error::internal("failed to parse unbonding key"))?;
-        // FormatTimeBytes is order preserving, so byte comparison equals
-        // `keyTime.Before(blockTime) || keyTime.Equal(blockTime)`.
-        if !(key_height <= block_height && key_time <= block_time_bytes) {
+        if !entry.is_mature(&block_time_bytes, block_height) {
             continue;
         }
         let addrs =
@@ -348,20 +336,25 @@ pub fn unbond_all_mature_validators(ctx: &mut Context<'_>) -> Result<()> {
                     "unexpected validator in unbonding queue; status was not unbonding",
                 ));
             }
-            if v.unbonding_on_hold_ref_count == 0 {
-                for id in v.unbonding_ids.clone() {
-                    store::delete_unbonding_index(ctx, id)?;
+            let Some(completion) =
+                queue.completion(v.unbonding_on_hold_ref_count, &v.unbonding_ids)
+            else {
+                continue;
+            };
+            for step in completion.steps(v.delegator_shares.is_zero()) {
+                match step {
+                    ValidatorStep::DeleteIndex(id) => store::delete_unbonding_index(ctx, id)?,
+                    ValidatorStep::StoreUnbonded => {
+                        v.status = BondStatus::Unbonded;
+                        store::set_validator(ctx, &v)?;
+                    }
+                    ValidatorStep::RemoveValidator => remove_validator(ctx, &v.operator()?)?,
+                    ValidatorStep::Dequeue => store::delete_validator_queue(ctx, &v)?,
                 }
-                // UnbondingToUnbonded -> completeUnbondingValidator
-                v.status = BondStatus::Unbonded;
-                store::set_validator(ctx, &v)?;
-                if v.delegator_shares.is_zero() {
-                    remove_validator(ctx, &v.operator()?)?;
-                } else {
-                    v.unbonding_ids.clear();
-                }
-                store::delete_validator_queue(ctx, &v)?;
             }
+        }
+        if queue == ValidatorQueue::WholeBatch {
+            ctx.delete(STORE_KEY, &k)?;
         }
     }
     Ok(())

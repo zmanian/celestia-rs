@@ -90,91 +90,18 @@ pub fn err_invalid_validator(log: impl AsRef<str>) -> SdkError {
 
 /// Go `net.SplitHostPort`.
 pub fn split_host_port(hostport: &str) -> core::result::Result<(&str, &str), &'static str> {
-    let b = hostport.as_bytes();
-    let Some(i) = hostport.rfind(':') else {
-        return Err("missing port in address");
-    };
-    let (host, j, k);
-    if b.first() == Some(&b'[') {
-        let Some(end) = hostport.find(']') else {
-            return Err("missing ']' in address");
-        };
-        if end + 1 == b.len() {
-            return Err("missing port in address");
-        } else if end + 1 != i {
-            if b[end + 1] == b':' {
-                return Err("too many colons in address");
-            }
-            return Err("missing port in address");
-        }
-        host = &hostport[1..end];
-        j = 1;
-        k = end + 1;
-    } else {
-        host = &hostport[..i];
-        if host.contains(':') {
-            return Err("too many colons in address");
-        }
-        j = 0;
-        k = 0;
-    }
-    if hostport[j..].contains('[') {
-        return Err("unexpected '[' in address");
-    }
-    if hostport[k..].contains(']') {
-        return Err("unexpected ']' in address");
-    }
-    Ok((host, &hostport[i + 1..]))
+    go_compat_net::split_host_port(hostport).map_err(|error| error.kind.message())
 }
 
-/// Go `strconv.Atoi` (base 10, optional sign, int64 range).
+/// Go `strconv.Atoi` with a 64-bit int.
 #[must_use]
 pub fn atoi(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
-    }
-    let v: i128 = digits.parse().ok()?;
-    let v = if s.starts_with('-') { -v } else { v };
-    i64::try_from(v).ok()
+    go_compat_strconv::atoi(s.as_bytes(), go_compat_strconv::IntSize::Bits64).ok()
 }
 
-/// `strconv.Atoi` with Go's errors (`strconv.Atoi: parsing "x": invalid
-/// syntax` / `value out of range`; the first problem from the left wins).
 fn atoi_go(s: &str) -> core::result::Result<i64, String> {
-    let fail = |why: &str| format!("strconv.Atoi: parsing {}: {why}", gostr::quote(s));
-    let b = gostr::to_go_bytes(s);
-    let (neg, digits) = match b.first() {
-        Some(b'+') => (false, &b[1..]),
-        Some(b'-') => (true, &b[1..]),
-        _ => (false, &b[..]),
-    };
-    if digits.is_empty() {
-        return Err(fail("invalid syntax"));
-    }
-    let mut n: u64 = 0;
-    for &c in digits {
-        if !c.is_ascii_digit() {
-            return Err(fail("invalid syntax"));
-        }
-        n = n
-            .checked_mul(10)
-            .and_then(|n| n.checked_add(u64::from(c - b'0')))
-            .ok_or_else(|| fail("value out of range"))?;
-    }
-    let limit = i64::MAX.unsigned_abs() + u64::from(neg);
-    if n > limit {
-        return Err(fail("value out of range"));
-    }
-    #[expect(
-        clippy::cast_possible_wrap,
-        reason = "n is at most i64::MAX + 1 by the check above; that case wraps to i64::MIN"
-    )]
-    Ok(if neg {
-        (n as i64).wrapping_neg()
-    } else {
-        n as i64
-    })
+    go_compat_strconv::atoi(&gostr::to_go_bytes(s), go_compat_strconv::IntSize::Bits64)
+        .map_err(|error| error.to_string())
 }
 
 /// `ValidateHost`.
@@ -484,6 +411,25 @@ mod tests {
         assert_eq!(
             validate_host(&too_long).unwrap_err().log,
             "host must be at most 100 characters, got 101: invalid host address"
+        );
+    }
+
+    /// The SDK echoes the original Go bytes and preserves the first parse error.
+    #[test]
+    fn provider_ports_retain_go_errors() {
+        assert_eq!(atoi("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(atoi("+65535"), Some(65535));
+        assert_eq!(
+            atoi_go(&gostr::from_go_bytes(b"\xff")),
+            Err(r#"strconv.Atoi: parsing "\xff": invalid syntax"#.into())
+        );
+        assert_eq!(
+            atoi_go("18446744073709551616x"),
+            Err(r#"strconv.Atoi: parsing "18446744073709551616x": value out of range"#.into())
+        );
+        assert_eq!(
+            split_host_port("[host]:80:1"),
+            Err("too many colons in address")
         );
     }
 
