@@ -8,7 +8,7 @@ use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 use celestia_proto::cosmos::vesting::v1beta1 as pb;
 use cosmos_sdk_coins::vesting::{self, Amounts, BalanceError, Delegated, DelegatedCoins, Schedule};
 use protobuf_wkt::Timestamp;
-use sdk::coins::{Amount, Coin, Coins};
+use sdk::coins::{Coin, Coins};
 use sdk::{Result, SdkError};
 
 use crate::Account;
@@ -140,15 +140,6 @@ pub fn vesting_coins(acc: &Account, now: &Timestamp) -> Result<Coins> {
     remaining(acc, now.seconds, base).map(into_coins)
 }
 
-/// Sorted SDK coins use binary search, including when the requested
-/// denomination has no entry in a delegated balance.
-fn lookup(coins: &Coins, denom: &str) -> Amount {
-    coins
-        .0
-        .binary_search_by(|c| c.denom.as_str().cmp(denom))
-        .map_or_else(|_| Amount::zero(), |i| coins.0[i].amount.clone())
-}
-
 /// `LockedCoins(blockTime)` returns no value for non-vesting accounts.
 pub fn locked_coins(acc: &Account, now: &Timestamp) -> Result<Option<Coins>> {
     let Some(base) = base_vesting(acc) else {
@@ -195,8 +186,8 @@ pub fn track_delegation(
     track(base, amount, |state, coin| {
         state
             .delegate(
-                &lookup(balance, &coin.denom),
-                &lookup(&unvested, &coin.denom),
+                &balance.amount_of(&coin.denom),
+                &unvested.amount_of(&coin.denom),
                 &coin.amount,
             )
             .map_err(|e| panic(e.to_string()))
@@ -235,7 +226,7 @@ pub fn update_schedule_for(
         return Ok(());
     };
     for coin in &mut base.original_vesting {
-        let reward = lookup(amount, &coin.denom);
+        let reward = amount.amount_of(&coin.denom);
         if reward.is_zero() {
             continue;
         }
