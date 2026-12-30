@@ -18,6 +18,10 @@ default = ["rocksdb"]
 rocksdb = ["app/rocksdb"]
 
 [dependencies]
+base64 = "0.23"
+cosmos-sdk-json.workspace = true
+go-compat-base64.workspace = true
+go-compat-strconv.workspace = true
 grpc-reflection = { path = "../grpc-reflection" }
 grpc-transport = { path = "../grpc-transport" }
 gostr = { path = "../../tier-0-primitives/gostr" }

@@ -13,6 +13,9 @@ publish = false
 workspace = true
 
 [dependencies]
+go-compat-strconv.workspace = true
+gostr = { path = "../../tier-0-primitives/gostr" }
+go-compat-hex.workspace = true
 cosmos-sdk-coins.workspace = true
 celestia-proto = { path = "../../tier-1-protocol-types/celestia-proto" }
 flate2 = { version = "=1.1.2", default-features = false, features = ["rust_backend"] }

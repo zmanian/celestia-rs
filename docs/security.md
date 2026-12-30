@@ -163,11 +163,12 @@ reason; re-check them at every triage (next: 2027-01-15, or when
 ark-ff releases). On 2026-10-15 `cargo audit` reported no vulnerability,
 only three warnings; two of them left with reed-solomon-erasure.
 
-`cargo deny check sources` also fails for a crate from a registry other
-than crates.io, or from a git URL that `deny.toml` does not allow
-(`[sources]`): the two the DA bridge features pin by commit, and
-`iqlusioninc/cosmos-sdk-rs`. The node's state machine uses that one, so
-review the source diff when you change its pinned commit.
+`cargo deny check sources` rejects registries other than crates.io and
+Git sources outside the allowlist in `deny.toml`. Each Git source must
+specify a revision. The bridge uses
+`celestiaorg/lumina` and `shiguredo/tobi-quic`. The state machine uses
+`iqlusioninc/cosmos-sdk-rs` and `iqlusioninc/go-compat-rs`. Review the
+source diff when updating any of these pinned commits.
 
 ### Curve25519 AVX-512 arithmetic advisory (2026-11-30)
 

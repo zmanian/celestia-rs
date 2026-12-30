@@ -13,6 +13,7 @@ publish = false
 workspace = true
 
 [dependencies]
+go-compat-binary.workspace = true
 cosmos-sdk-ibc.workspace = true
 base64 = "0.22"
 cosmos-sdk-json.workspace = true

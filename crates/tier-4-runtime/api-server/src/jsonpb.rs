@@ -22,26 +22,7 @@ const DEC: &str = "cosmossdk.io/math.LegacyDec";
 const INT: &str = "cosmossdk.io/math.Int";
 
 fn decode_b64(s: &str) -> Option<Vec<u8>> {
-    use std::collections::BTreeMap;
-    // Standard alphabet with padding (pbjson's encoding).
-    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let table: BTreeMap<u8, u32> = alphabet
-        .iter()
-        .enumerate()
-        .map(|(i, c)| (*c, u32::try_from(i).unwrap_or_default()))
-        .collect();
-    let mut out = Vec::new();
-    let mut acc = 0u32;
-    let mut bits = 0u32;
-    for c in s.bytes().filter(|c| *c != b'=') {
-        acc = (acc << 6) | table.get(&c)?;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(u8::try_from((acc >> bits) & 0xff).unwrap_or_default());
-        }
-    }
-    Some(out)
+    go_compat_base64::STD.decode(s.as_bytes()).ok()
 }
 
 /// Converts the wire text of a customtype value to Go's JSON form.

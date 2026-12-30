@@ -349,29 +349,15 @@ fn extract_index_from_key(key: &[u8]) -> Result<u32, String> {
 }
 
 fn extract_value_from_key(key: &[u8]) -> String {
-    let idx: Vec<usize> = key
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| **b == b'/')
-        .map(|(i, _)| i)
-        .collect();
-    if idx.len() < 2 {
+    // The value may itself contain slashes. Strip height and index from
+    // the end and the tag from the start before trimming the raw bytes.
+    let Some(prefix) = key.rsplitn(3, |b| *b == b'/').nth(2) else {
         return String::new();
-    }
-    let v = &key[idx[0] + 1..idx[idx.len() - 2]];
-    let v = trim_go_space(v);
-    String::from_utf8_lossy(v).into_owned()
-}
-
-fn trim_go_space(b: &[u8]) -> &[u8] {
-    let s = String::from_utf8_lossy(b);
-    let lead = s.len() - s.trim_start().len();
-    let trail = s.len() - s.trim_end().len();
-    if s.len() == b.len() {
-        &b[lead..b.len() - trail]
-    } else {
-        b
-    }
+    };
+    let Some(value) = prefix.splitn(2, |b| *b == b'/').nth(1) else {
+        return String::new();
+    };
+    String::from_utf8_lossy(gostr::trim_space_bytes(value)).into_owned()
 }
 
 fn extract_event_seq_from_key(key: &[u8]) -> String {
@@ -1320,6 +1306,23 @@ pub fn index_block(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Go trims the value without treating a slash in the payload as a
+    // suffix separator or replacing malformed bytes before trimming.
+    #[test]
+    fn indexed_values_trim_go_whitespace_before_rendering() {
+        assert_eq!(
+            extract_value_from_key(b"tag/ \xff/x\xc2\xa0/7/1"),
+            "\u{fffd}/x"
+        );
+        assert_eq!(extract_value_from_key(b"tag/ \t\r\n/7/1"), "");
+        assert_eq!(extract_value_from_key(b"tag//7/1"), "");
+        assert_eq!(extract_value_from_key(b"tag/7/1"), "");
+        assert_eq!(
+            extract_value_from_key(b"tag/ first/second /7/1"),
+            "first/second"
+        );
+    }
 
     fn indexed_event(height: i64) -> abci::Event {
         let mut attributes = vec![abci::EventAttribute {

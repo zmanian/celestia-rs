@@ -10,8 +10,6 @@
 //! `encoding/json` as they are; `sdk.Dec` and `sdk.Int` to their
 //! `UnmarshalJSON`. Errors are Go's texts.
 
-use std::fmt::Write as _;
-
 use legacy_amino::gojson_scalar as gj;
 use math::LegacyDec;
 use x_params::v046::{Object, json_string};
@@ -202,7 +200,7 @@ fn dec(bz: &[u8], ty: Ty, prev: D) -> std::result::Result<R<D>, Panic> {
             match math::parse_big_int_text(s.as_bytes()) {
                 None => Err(format!(
                     "math/big: cannot unmarshal {} into a *big.Int",
-                    go_quote(&s)
+                    gostr::quote_bytes(s.as_bytes())
                 )),
                 Some(i) if i.bits() > 256 => Err(format!("integer out of range: {s}")),
                 Some(i) => Ok(D::Int(Some(i.to_string()))),
@@ -312,26 +310,6 @@ fn raw_items<'a>(bz: &'a [u8], go: &str) -> R<Option<Vec<&'a [u8]>>> {
     }
 }
 
-/// Go `%q` of an ASCII-printable string (others escaped as `\xNN`).
-fn go_quote(s: &str) -> String {
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn is_empty(d: &D) -> bool {
     match d {
         D::Int64(v) => *v == 0,
@@ -392,5 +370,20 @@ pub fn int_field(d: &D, i: usize) -> Option<i128> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Legacy integer errors preserve Go control escapes and non-breaking spaces.
+    #[test]
+    fn go_decoder_quotes_bad_parameter_text_like_math_big() {
+        let raw = br#""\u0007\u00a0\u000b""#;
+        assert_eq!(
+            decode(raw, Ty::Int, zero(Ty::Int)).unwrap().unwrap_err(),
+            r#"math/big: cannot unmarshal "\a\u00a0\v" into a *big.Int"#
+        );
     }
 }

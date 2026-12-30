@@ -1130,10 +1130,6 @@ pub fn send_packet(
     Ok(seq)
 }
 
-fn recv_states_ok(s: i32) -> bool {
-    s == State::Open as i32 || s == State::Flushing as i32 || s == State::Flushcomplete as i32
-}
-
 /// Outcome of a packet-verification step that may be a no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -1164,7 +1160,7 @@ pub fn recv_packet(
 ) -> Result<Outcome> {
     let ch = get_channel(ctx, &p.destination_port, &p.destination_channel)?
         .ok_or_else(|| cherr::channel_not_found(&p.destination_channel))?;
-    if !recv_states_ok(ch.state) {
+    if !host::DEFAULT_HOST.allows_inbound_packet_channel_state(ch.state) {
         return Err(cherr::invalid_channel_state(format!(
             "expected channel state to be one of [STATE_OPEN, STATE_FLUSHING, STATE_FLUSHCOMPLETE], but got {}",
             state_name(ch.state)
@@ -1288,7 +1284,7 @@ pub fn write_acknowledgement(
 ) -> Result<()> {
     let ch = get_channel(ctx, &p.destination_port, &p.destination_channel)?
         .ok_or_else(|| cherr::channel_not_found(&p.destination_channel))?;
-    if !recv_states_ok(ch.state) {
+    if !host::DEFAULT_HOST.allows_inbound_packet_channel_state(ch.state) {
         return Err(cherr::invalid_channel_state(format!(
             "expected one of [STATE_OPEN, STATE_FLUSHING, STATE_FLUSHCOMPLETE], got {}",
             state_name(ch.state)

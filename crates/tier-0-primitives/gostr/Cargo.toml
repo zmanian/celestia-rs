@@ -12,5 +12,8 @@ publish = false
 [lints]
 workspace = true
 
+[dependencies]
+go-compat-strings.workspace = true
+
 [dev-dependencies]
 proptest = "1"
