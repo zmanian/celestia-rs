@@ -5,7 +5,7 @@
 use std::fmt;
 
 use celestia_proto::cosmos::base::v1beta1 as pb;
-pub use cosmos_sdk_coins::CoinTotals;
+pub use cosmos_sdk_coins::{CoinTotals, integer};
 pub use cosmos_sdk_types::coins::find;
 use cosmos_sdk_types::{DenomRules, coins::CoinError};
 
@@ -270,37 +270,14 @@ impl Coins {
 
     /// `Coins.Add` (both sorted): merged, zeros removed.
     pub fn add(&self, other: &Self) -> Result<Self> {
-        let mut out: Vec<Coin> = Vec::new();
-        let (mut i, mut j) = (0, 0);
-        while i < self.0.len() || j < other.0.len() {
-            let next = match (self.0.get(i), other.0.get(j)) {
-                (Some(a), Some(b)) if a.denom == b.denom => {
-                    i += 1;
-                    j += 1;
-                    Coin::with_amount(
-                        a.denom.clone(),
-                        a.amount.checked_add(&b.amount).map_err(add_panic)?,
-                    )
-                }
-                (Some(a), Some(b)) if a.denom < b.denom => {
-                    i += 1;
-                    a.clone()
-                }
-                (Some(_) | None, Some(b)) => {
-                    j += 1;
-                    b.clone()
-                }
-                (Some(a), None) => {
-                    i += 1;
-                    a.clone()
-                }
-                (None, None) => break,
-            };
-            if !next.is_zero() {
-                out.push(next);
-            }
-        }
-        Ok(Self(out))
+        integer::add(
+            &self.0,
+            &other.0,
+            |c| (&c.denom, &c.amount),
+            Coin::with_amount,
+        )
+        .map(Self)
+        .map_err(|err| crate::error::go_panic(err.to_string()))
     }
 }
 
@@ -439,5 +416,26 @@ mod tests {
         ]);
         assert_eq!(raw.amount_of("utia"), middle.amount);
         assert!(raw.amount_of("uatom").is_zero());
+    }
+    // Coins.Add groups repeated denominations and checks the left ordering first.
+    #[test]
+    fn add_groups_repeated_denominations_like_the_sdk() -> Result<()> {
+        let left = Coins(vec![
+            Coin::new("uatom", 1),
+            Coin::new("uatom", 2),
+            Coin::new("utia", 4),
+        ]);
+        let right = Coins(vec![Coin::new("uatom", 3), Coin::new("utia", 5)]);
+        let total = left.add(&right)?;
+        assert_eq!(
+            total,
+            Coins(vec![Coin::new("uatom", 6), Coin::new("utia", 9)])
+        );
+        let descending = Coins(vec![Coin::new("utia", 2), Coin::new("uatom", 1)]);
+        let err = descending.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Coins (self) must be sorted");
+        let err = left.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Wrong argument: coins must be sorted");
+        Ok(())
     }
 }

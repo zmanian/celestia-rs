@@ -147,35 +147,16 @@ impl Coins {
         sdk::coins::find(&self.0, denom, |c| &c.denom).map_or_else(Int::zero, |c| c.amount.clone())
     }
 
-    fn is_sorted(&self) -> bool {
-        self.0.windows(2).all(|w| w[0].denom <= w[1].denom)
-    }
-
-    fn safe_add(&self, other: &Self) -> Result<Self> {
-        if !self.is_sorted() || !other.is_sorted() {
-            return Err(panic_err("Coins must be sorted"));
-        }
-        let mut map: std::collections::BTreeMap<&str, Int> = std::collections::BTreeMap::new();
-        for c in self.0.iter().chain(&other.0) {
-            let e = map.entry(c.denom.as_str()).or_insert_with(Int::zero);
-            *e = e
-                .checked_add(&c.amount)
-                .map_err(|e| panic_err(e.to_string()))?;
-        }
-        Ok(Self(
-            map.into_iter()
-                .filter(|(_, a)| !a.is_zero())
-                .map(|(d, a)| Coin {
-                    denom: d.to_string(),
-                    amount: a,
-                })
-                .collect(),
-        ))
-    }
-
     /// `Add`.
     pub fn add(&self, other: &Self) -> Result<Self> {
-        self.safe_add(other)
+        sdk::coins::integer::add(
+            &self.0,
+            &other.0,
+            |c| (&c.denom, &c.amount),
+            |denom, amount| Coin { denom, amount },
+        )
+        .map(Self)
+        .map_err(|e| panic_err(e.to_string()))
     }
 
     /// `SafeSub`: returns the difference and whether any amount is negative.
@@ -190,7 +171,7 @@ impl Coins {
                 })
                 .collect(),
         );
-        let diff = self.safe_add(&neg)?;
+        let diff = self.add(&neg)?;
         let any_neg = diff.0.iter().any(|c| c.amount.is_negative());
         Ok((diff, any_neg))
     }
@@ -314,5 +295,19 @@ mod tests {
         let raw = Coins(vec![c("utia", 1), middle.clone(), c("utia", 1)]);
         assert_eq!(raw.amount_of("utia"), middle.amount);
         assert!(raw.amount_of("uatom").is_zero());
+    }
+    // Coins.Add groups repeated denominations and checks the left ordering first.
+    #[test]
+    fn add_groups_repeated_denominations_like_the_sdk() -> Result<()> {
+        let left = Coins(vec![c("uatom", 1), c("uatom", 2), c("utia", 4)]);
+        let right = Coins(vec![c("uatom", 3), c("utia", 5)]);
+        let total = left.add(&right)?;
+        assert_eq!(total, Coins(vec![c("uatom", 6), c("utia", 9)]));
+        let descending = Coins(vec![c("utia", 2), c("uatom", 1)]);
+        let err = descending.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Coins (self) must be sorted");
+        let err = left.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Wrong argument: coins must be sorted");
+        Ok(())
     }
 }
