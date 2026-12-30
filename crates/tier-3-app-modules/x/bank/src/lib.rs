@@ -111,11 +111,12 @@ pub fn set_send_enabled(ctx: &mut Context<'_>, denom: &str, enabled: bool) -> Re
 
 /// `GetBalance`.
 pub fn get_balance(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<Coin> {
-    let amount = ctx
-        .get(STORE_KEY, &balance_key(addr, denom))?
-        .map(|b| parse_balance(&b))
-        .transpose()?
-        .unwrap_or_else(Amount::zero);
+    let amount = cosmos_sdk_coins::bank::get_balance(
+        &sdk::codec::length_prefixed(addr),
+        &gostr::to_go_bytes(denom),
+        |key| ctx.get(STORE_KEY, key),
+        parse_balance,
+    )?;
     Ok(Coin::with_amount(denom, amount))
 }
 
@@ -174,11 +175,11 @@ pub fn set_balance(ctx: &mut Context<'_>, addr: &[u8], coin: &Coin) -> Result<()
 
 /// `GetSupply`.
 pub fn get_supply(ctx: &mut Context<'_>, denom: &str) -> Result<Coin> {
-    let amount = ctx
-        .get(STORE_KEY, &denom_key(SUPPLY, denom))?
-        .map(|b| parse_int(&b))
-        .transpose()?
-        .unwrap_or_else(Amount::zero);
+    let amount = cosmos_sdk_coins::bank::get_supply(
+        &gostr::to_go_bytes(denom),
+        |key| ctx.get(STORE_KEY, key),
+        parse_int,
+    )?;
     Ok(Coin::with_amount(denom, amount))
 }
 
@@ -856,6 +857,43 @@ mod tests {
             Some(x_auth::Account::DelayedVesting(_))
         ));
         assert_eq!(get_balance(&mut ctx, &from, "utia")?, Coin::new("utia", 2));
+        Ok(())
+    }
+
+    // The native Go bank keeper bills full keys and stored values. The
+    // first row is a legacy coin, and its seek is charged twice.
+    #[test]
+    fn native_bank_reads_charge_the_stored_bytes() -> Result<()> {
+        for (size, balance_gas, scan_gas) in [(20, 1084, 519), (32, 1120, 663)] {
+            let owner = vec![7; size];
+            let mut stores = MultiStore::new();
+            stores.mount(STORE_KEY, Kind::Iavl)?;
+            let ctx = &mut Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+            let base = ctx.gas.consumed();
+            assert!(get_all_balances(ctx, &owner)?.0.is_empty());
+            assert_eq!(ctx.gas.consumed() - base, 30);
+            let legacy = Coin::new("uabc", 41);
+            ctx.set(
+                STORE_KEY,
+                balance_key(&owner, "uabc"),
+                legacy.to_proto().encode_to_vec(),
+            )?;
+            let short = Coin::new("utest", 7);
+            let last = Coin::new("uzzzz", 100_000);
+            set_balance(ctx, &owner, &short)?;
+            set_balance(ctx, &owner, &last)?;
+            let supply = Coin::new("utest", 103);
+            set_supply(ctx, &supply)?;
+            let base = ctx.gas.consumed();
+            assert_eq!(get_balance(ctx, &owner, "utest")?, short);
+            assert_eq!(ctx.gas.consumed() - base, balance_gas);
+            let base = ctx.gas.consumed();
+            assert_eq!(get_supply(ctx, "utest")?, supply);
+            assert_eq!(ctx.gas.consumed() - base, 1027);
+            let base = ctx.gas.consumed();
+            assert_eq!(get_all_balances(ctx, &owner)?.0, [legacy, short, last]);
+            assert_eq!(ctx.gas.consumed() - base, scan_gas);
+        }
         Ok(())
     }
 
