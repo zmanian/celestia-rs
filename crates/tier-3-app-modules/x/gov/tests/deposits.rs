@@ -4,8 +4,10 @@ use sdk::coins::{Coin, Coins};
 use sdk::version::{CosmosSdk, SdkVersion};
 use x_gov::keeper::{validate_deposit_denom, validate_initial_deposit};
 
+// The two half-unit ties round in opposite directions. A payment that
+// covers both ordinary minima still falls short on an expedited proposal.
 #[test]
-fn collections_keepers_keep_the_threshold_text_and_normal_denom_filter() -> sdk::Result<()> {
+fn proposal_thresholds_round_to_even_and_keep_the_denom_filter() -> sdk::Result<()> {
     let params = Params {
         min_deposit: vec![
             Coin::new("uatom", 3).to_proto(),
@@ -37,6 +39,13 @@ fn collections_keepers_keep_the_threshold_text_and_normal_denom_filter() -> sdk:
         let err = validate_deposit_denom(sdk, &params, &other).unwrap_err();
         assert_eq!(err.code, 23);
         assert!(err.log.contains("[uatom uosmo]"));
+        let separate = Params {
+            expedited_min_deposit: vec![Coin::new("uother", 14).to_proto()],
+            ..params.clone()
+        };
+        validate_initial_deposit(sdk, &separate, &other, true)?;
+        let err = validate_deposit_denom(sdk, &separate, &other).unwrap_err();
+        assert_eq!(err.code, 23);
     }
     Ok(())
 }
