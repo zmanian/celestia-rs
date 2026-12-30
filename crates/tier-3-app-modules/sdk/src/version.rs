@@ -559,6 +559,7 @@ impl Release {
             packet_forward: Some(self.packet_forward),
             evidence: self.evidence,
             wasmd: None,
+            token_factory: None,
         }
     }
 
@@ -1023,6 +1024,7 @@ mod tests {
         for version in 1..=12 {
             let modules = Release::executing(version).modules();
             assert!(modules.wasmd.is_none());
+            assert!(modules.token_factory.is_none());
             let expected = match version {
                 1 => IbcVersion::CelestiaV6_3_0,
                 4 | 5 => IbcVersion::UpstreamV8_7_0,
