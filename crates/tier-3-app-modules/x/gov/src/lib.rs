@@ -29,13 +29,13 @@ pub use keeper::MsgRouter;
 use celestia_proto::cosmos::gov::v1::{
     Deposit, GenesisState, Params, Proposal, ProposalStatus, Vote,
 };
+use cosmos_sdk_store::governance as keys;
 use prost::Message;
 use protobuf_wkt::Timestamp;
 use sdk::address::{acc_from_bech32, undefined};
-use sdk::codec::{length_prefixed, u64_key};
+use sdk::codec::u64_key;
 use sdk::coins::Coins;
 use sdk::error::sdk as sdkerr;
-use sdk::time::format_time_bytes;
 use sdk::{Context, Result};
 
 /// Store key.
@@ -45,21 +45,21 @@ pub const MODULE_NAME: &str = "gov";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
 /// `ProposalsKeyPrefix`.
-pub const PROPOSALS_PREFIX: u8 = 0x00;
+pub const PROPOSALS_PREFIX: u8 = keys::PROPOSALS;
 /// `ActiveProposalQueuePrefix`.
-pub const ACTIVE_QUEUE_PREFIX: u8 = 0x01;
+pub const ACTIVE_QUEUE_PREFIX: u8 = keys::ACTIVE_QUEUE;
 /// `InactiveProposalQueuePrefix`.
-pub const INACTIVE_QUEUE_PREFIX: u8 = 0x02;
+pub const INACTIVE_QUEUE_PREFIX: u8 = keys::INACTIVE_QUEUE;
 /// `ProposalIDKey`.
-pub const PROPOSAL_ID_KEY: u8 = 0x03;
+pub const PROPOSAL_ID_KEY: u8 = keys::PROPOSAL_ID;
 /// `VotingPeriodProposalKeyPrefix`.
-pub const VOTING_PERIOD_PROPOSAL_PREFIX: u8 = 0x04;
+pub const VOTING_PERIOD_PROPOSAL_PREFIX: u8 = keys::VOTING_PERIOD;
 /// `DepositsKeyPrefix`.
-pub const DEPOSITS_PREFIX: u8 = 0x10;
+pub const DEPOSITS_PREFIX: u8 = keys::DEPOSITS;
 /// `VotesKeyPrefix`.
-pub const VOTES_PREFIX: u8 = 0x20;
+pub const VOTES_PREFIX: u8 = keys::VOTES;
 /// `ParamsKey`.
-pub const PARAMS_KEY: u8 = 0x30;
+pub const PARAMS_KEY: u8 = keys::PARAMS;
 /// `ConstitutionKey`.
 pub const CONSTITUTION_KEY: u8 = 0x31;
 
@@ -102,19 +102,12 @@ pub fn set_constitution(ctx: &mut Context<'_>, c: &str) -> Result<()> {
     )
 }
 
-fn pair_addr_key(prefix: u8, id: u64, addr: &[u8]) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&u64_key(id));
-    k.extend_from_slice(&length_prefixed(addr));
-    k
-}
-
 /// `SetDeposit`.
 pub fn set_deposit(ctx: &mut Context<'_>, d: &Deposit) -> Result<()> {
     let addr = acc_from_bech32(&d.depositor)?;
     ctx.set(
         STORE_KEY,
-        pair_addr_key(DEPOSITS_PREFIX, d.proposal_id, &addr),
+        keeper::deposit_key(d.proposal_id, &addr),
         d.encode_to_vec(),
     )
 }
@@ -124,7 +117,7 @@ pub fn set_vote(ctx: &mut Context<'_>, v: &Vote) -> Result<()> {
     let addr = acc_from_bech32(&v.voter)?;
     ctx.set(
         STORE_KEY,
-        pair_addr_key(VOTES_PREFIX, v.proposal_id, &addr),
+        keeper::vote_key(v.proposal_id, &addr),
         v.encode_to_vec(),
     )
 }
@@ -132,10 +125,7 @@ pub fn set_vote(ctx: &mut Context<'_>, v: &Vote) -> Result<()> {
 /// Proposal queue key: `prefix || time(end) || u64(id)`.
 #[must_use]
 pub fn queue_key(prefix: u8, end: &Timestamp, id: u64) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&format_time_bytes(end));
-    k.extend_from_slice(&u64_key(id));
-    k
+    keys::queue_key(prefix, end.seconds, end.nanos, id)
 }
 
 /// `ActiveProposalsQueue.Set` / `InactiveProposalsQueue.Set`.
@@ -145,15 +135,13 @@ pub fn insert_queue(ctx: &mut Context<'_>, prefix: u8, end: &Timestamp, id: u64)
 
 /// `SetProposal` (also maintains the voting-period index).
 pub fn set_proposal(ctx: &mut Context<'_>, p: &Proposal) -> Result<()> {
-    let mut vk = vec![VOTING_PERIOD_PROPOSAL_PREFIX];
-    vk.extend_from_slice(&u64_key(p.id));
+    let vk = keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, p.id);
     if p.status == ProposalStatus::VotingPeriod as i32 {
-        ctx.set(STORE_KEY, vk, vec![1])?;
+        ctx.set(STORE_KEY, vk.to_vec(), vec![1])?;
     } else {
         ctx.delete(STORE_KEY, &vk)?;
     }
-    let mut k = vec![PROPOSALS_PREFIX];
-    k.extend_from_slice(&u64_key(p.id));
+    let k = keys::proposal(p.id).to_vec();
     ctx.set(STORE_KEY, k, p.encode_to_vec())
 }
 
@@ -324,8 +312,7 @@ pub fn init_genesis(ctx: &mut Context<'_>, gs: &GenesisState) -> Result<()> {
         }
         if legacy {
             // v0.46 `SetProposal` has no voting-period index.
-            let mut k = vec![PROPOSALS_PREFIX];
-            k.extend_from_slice(&u64_key(p.id));
+            let k = keys::proposal(p.id).to_vec();
             ctx.set(STORE_KEY, k, p.encode_to_vec())?;
         } else {
             set_proposal(ctx, p)?;
@@ -399,9 +386,7 @@ pub fn expired_queue_entries(
     prefix: u8,
     until: &Timestamp,
 ) -> Result<Vec<(Vec<u8>, u64)>> {
-    let mut upto = vec![prefix];
-    upto.extend_from_slice(&format_time_bytes(until));
-    let end = sdk::context::prefix_end(&upto);
+    let end = keys::queue_end(prefix, until.seconds, until.nanos);
     let mut it = ctx.iterator(STORE_KEY, Some(&[prefix]), end.as_deref())?;
     let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
@@ -433,6 +418,40 @@ mod tests {
         ) -> Result<celestia_proto::Any> {
             Err(sdkerr::unknown_request(""))
         }
+    }
+
+    /// The keeper counts original Go bytes and checks metadata before the
+    /// summary, then the title. A rejected field needs no store reads.
+    #[test]
+    fn proposal_limits_measure_go_bytes_and_preserve_error_order() {
+        let mut stores = MultiStore::new();
+        let mut ctx = Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+        let mut check = |metadata: &str, title: &str, summary: &str| {
+            keeper::submit_proposal(
+                &mut ctx,
+                &NoRouter,
+                &[],
+                metadata,
+                title,
+                summary,
+                &[1; 20],
+                false,
+            )
+            .expect_err("field limit before store access")
+        };
+        let limit = keeper::MAX_METADATA_LEN;
+        let exact = gostr::from_go_vec(vec![0xff; limit]);
+        let over = "m".repeat(limit + 1);
+        let summary = "s".repeat(40 * limit + 1);
+        let err = check(&over, &over, &summary);
+        assert_eq!(err.code, 15);
+        assert_eq!(err.log, "got metadata with length 256: metadata too long");
+        let err = check(&exact, &over, &summary);
+        assert_eq!(err.code, 22);
+        assert_eq!(err.log, "got summary with length 10201: summary too long");
+        let err = check(&exact, &over, &summary[..40 * limit]);
+        assert_eq!(err.code, 15);
+        assert_eq!(err.log, "got metadata with length 256: metadata too long");
     }
 
     fn ms() -> MultiStore {
@@ -618,6 +637,120 @@ mod tests {
         }
     }
 
+    // Cancellation at the deadline charges each deposit separately, including rounding.
+    #[test]
+    fn cancellation_refunds_each_depositor_at_the_voting_deadline() -> Result<()> {
+        let mut ms = ms();
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        init_genesis_json(&mut ctx, &devnet_genesis())?;
+        let recipient = [4; 20];
+        let mut params = get_params(&mut ctx)?;
+        params.proposal_cancel_dest = sdk::address::to_bech32("celestia", &recipient);
+        params.proposal_cancel_ratio = "0.5".to_owned();
+        set_params(&mut ctx, &params)?;
+        let id = 7;
+        let end = Timestamp {
+            seconds: 100,
+            nanos: 3,
+        };
+        let mut proposal = unsupported_proposal(id, end, true);
+        proposal.messages.clear();
+        set_proposal(&mut ctx, &proposal)?;
+        insert_queue(&mut ctx, ACTIVE_QUEUE_PREFIX, &end, id)?;
+        let voter = [9; 20];
+        set_vote(
+            &mut ctx,
+            &Vote {
+                proposal_id: id,
+                voter: sdk::address::to_bech32("celestia", &voter),
+                ..Vote::default()
+            },
+        )?;
+        x_bank::set_balance(&mut ctx, &keeper::module_address(), &Coin::new("utia", 24))?;
+        for (addr, n) in [([8; 20], "11"), (voter, "13")] {
+            set_deposit(
+                &mut ctx,
+                &Deposit {
+                    proposal_id: id,
+                    depositor: sdk::address::to_bech32("celestia", &addr),
+                    amount: vec![celestia_proto::cosmos::base::v1beta1::Coin {
+                        denom: "utia".to_owned(),
+                        amount: n.to_owned(),
+                    }],
+                },
+            )?;
+        }
+        ctx.header.time = Timestamp { nanos: 4, ..end };
+        let proposer = &proposal.proposer;
+        let wrong = sdk::address::to_bech32("celestia", &recipient);
+        let err = keeper::cancel_proposal(&mut ctx, id, &wrong).expect_err("another proposer");
+        assert_eq!(err.code, 18);
+        let err = keeper::cancel_proposal(&mut ctx, id, proposer).expect_err("voting ended");
+        assert_eq!(err.code, 20);
+        assert_eq!(keeper::get_deposits(&mut ctx, id)?.len(), 2);
+        ctx.header.time = end;
+        keeper::cancel_proposal(&mut ctx, id, proposer)?;
+        assert!(keeper::get_proposal(&mut ctx, id)?.is_none());
+        assert!(keeper::get_deposits(&mut ctx, id)?.is_empty());
+        assert!(!ctx.has(STORE_KEY, &keeper::vote_key(id, &voter))?);
+        assert!(!ctx.has(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, &end, id))?);
+        // Two independent half-coin remainders stay with the owners.
+        for (addr, n) in [([8; 20], 6), (voter, 7), (recipient, 11)] {
+            assert_eq!(
+                x_bank::get_balance(&mut ctx, &addr, "utia")?,
+                Coin::new("utia", n)
+            );
+        }
+        Ok(())
+    }
+
+    // A failed expedited tally defers settlement. Count the ordinary
+    // voting period from the original start, including its fractional second.
+    #[test]
+    fn expedited_failure_keeps_the_deposit_and_uses_the_original_start() -> Result<()> {
+        let mut ms = ms();
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        let mut g = devnet_genesis();
+        g["proposals"] = serde_json::json!([{
+            "id": "1", "messages": [], "status": "PROPOSAL_STATUS_VOTING_PERIOD",
+            "voting_start_time": "1970-01-01T00:00:10.123456789Z",
+            "voting_end_time": "1970-01-02T00:00:10.123456789Z",
+            "expedited": true, "total_deposit": [{"denom": "utia", "amount": "17"}]
+        }]);
+        init_genesis_json(&mut ctx, &g)?;
+        let addr = [9u8; 20];
+        set_deposit(
+            &mut ctx,
+            &Deposit {
+                proposal_id: 1,
+                depositor: sdk::address::to_bech32("celestia", &addr),
+                amount: vec![celestia_proto::cosmos::base::v1beta1::Coin {
+                    denom: "utia".to_owned(),
+                    amount: "17".to_owned(),
+                }],
+            },
+        )?;
+        let old = Timestamp {
+            seconds: 86_410,
+            nanos: 123_456_789,
+        };
+        let extended = Timestamp {
+            seconds: 604_810,
+            nanos: 123_456_789,
+        };
+        ctx.header.time = old;
+        end_block(&mut ctx, &NoRouter)?;
+        let proposal = keeper::must_get_proposal(&mut ctx, 1)?;
+        assert_eq!(proposal.status, ProposalStatus::VotingPeriod as i32);
+        assert!(!proposal.expedited);
+        assert_eq!(proposal.voting_end_time, Some(extended));
+        assert_eq!(proposal.final_tally_result, Some(keeper::empty_tally()));
+        assert!(ctx.has(STORE_KEY, &keeper::deposit_key(1, &addr))?);
+        assert!(!ctx.has(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, &old, 1))?);
+        assert!(ctx.has(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, &extended, 1))?);
+        Ok(())
+    }
+
     #[test]
     fn queues_and_end_block() -> Result<()> {
         let mut ms = ms();
@@ -753,7 +886,7 @@ mod tests {
             metadata: String::new(),
         };
         set_vote(&mut ctx, &vote)?;
-        let vote_key = pair_addr_key(VOTES_PREFIX, id, &[9; 20]);
+        let vote_key = keeper::vote_key(id, &[9; 20]);
 
         end_block(&mut ctx, &NoRouter)?;
 

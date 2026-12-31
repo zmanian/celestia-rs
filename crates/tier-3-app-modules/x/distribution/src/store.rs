@@ -2,6 +2,11 @@
 //! collections `Params`/`FeePool`/`UserOutstandingRewards`).
 
 use celestia_proto::cosmos::distribution::v1beta1 as pb;
+use cosmos_sdk_store::distribution as keys;
+pub use cosmos_sdk_store::distribution::{
+    ACCUMULATED_COMMISSION, CURRENT_REWARDS, HISTORICAL_REWARDS, OUTSTANDING_REWARDS, SLASH_EVENT,
+    STARTING_INFO, WITHDRAW_ADDR,
+};
 use math::LegacyDec;
 use prost::Message;
 use sdk::coins::Coins;
@@ -15,20 +20,6 @@ use crate::STORE_KEY;
 pub const FEE_POOL: &[u8] = &[0x00];
 /// Previous proposer.
 pub const PROPOSER: &[u8] = &[0x01];
-/// Validator outstanding rewards.
-pub const OUTSTANDING_REWARDS: u8 = 0x02;
-/// Delegator withdraw address.
-pub const WITHDRAW_ADDR: u8 = 0x03;
-/// Delegator starting info.
-pub const STARTING_INFO: u8 = 0x04;
-/// Validator historical rewards.
-pub const HISTORICAL_REWARDS: u8 = 0x05;
-/// Validator current rewards.
-pub const CURRENT_REWARDS: u8 = 0x06;
-/// Validator accumulated commission.
-pub const ACCUMULATED_COMMISSION: u8 = 0x07;
-/// Validator slash events.
-pub const SLASH_EVENT: u8 = 0x08;
 /// Params (`collections.Item`, prefix 9).
 pub const PARAMS: &[u8] = &[0x09];
 /// User outstanding rewards (`collections.Map`, prefix 10).
@@ -37,9 +28,7 @@ pub const USER_OUTSTANDING_REWARDS: u8 = 0x0a;
 use sdk::codec::length_prefixed as lp;
 
 fn k1(prefix: u8, a: &[u8]) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&lp(a));
-    k
+    cosmos_sdk_store::address_key(prefix, &lp(a))
 }
 
 /// `GetValidatorOutstandingRewardsKey`.
@@ -57,9 +46,7 @@ pub fn withdraw_addr_key(del: &[u8]) -> Vec<u8> {
 /// `GetDelegatorStartingInfoKey`.
 #[must_use]
 pub fn starting_info_key(val: &[u8], del: &[u8]) -> Vec<u8> {
-    let mut k = k1(STARTING_INFO, val);
-    k.extend_from_slice(&lp(del));
-    k
+    keys::starting_info(&lp(val), &lp(del))
 }
 
 /// `GetValidatorHistoricalRewardsPrefix`.
@@ -71,9 +58,7 @@ pub fn historical_prefix(val: &[u8]) -> Vec<u8> {
 /// `GetValidatorHistoricalRewardsKey` (period little-endian).
 #[must_use]
 pub fn historical_key(val: &[u8], period: u64) -> Vec<u8> {
-    let mut k = historical_prefix(val);
-    k.extend_from_slice(&period.to_le_bytes());
-    k
+    keys::historical(&lp(val), period)
 }
 
 /// `GetValidatorCurrentRewardsKey`.
@@ -97,17 +82,13 @@ pub fn slash_event_prefix(val: &[u8]) -> Vec<u8> {
 /// `GetValidatorSlashEventKeyPrefix`.
 #[must_use]
 pub fn slash_event_height_prefix(val: &[u8], height: u64) -> Vec<u8> {
-    let mut k = slash_event_prefix(val);
-    k.extend_from_slice(&height.to_be_bytes());
-    k
+    keys::slash_height(&lp(val), height)
 }
 
 /// `GetValidatorSlashEventKey`.
 #[must_use]
 pub fn slash_event_key(val: &[u8], height: u64, period: u64) -> Vec<u8> {
-    let mut k = slash_event_height_prefix(val, height);
-    k.extend_from_slice(&period.to_be_bytes());
-    k
+    keys::slash_event(&lp(val), height, period)
 }
 
 /// `UserOutstandingRewards` key: `Pair[AccAddress, ValAddress]`.
@@ -344,38 +325,18 @@ pub fn get_previous_proposer(ctx: &mut Context<'_>) -> Result<Vec<u8>> {
     Ok(decode::<protobuf_wkt::BytesValue>(&b)?.value.to_vec())
 }
 
-/// `DelegatorStartingInfo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartingInfo {
-    /// Period before the delegation started.
-    pub previous_period: u64,
-    /// Stake at the start.
-    pub stake: LegacyDec,
-    /// Creation height.
-    pub height: u64,
-}
+pub use cosmos_sdk_coins::distribution::StartingInfo;
 
-impl StartingInfo {
-    fn encode(&self) -> Vec<u8> {
-        pb::DelegatorStartingInfo {
-            previous_period: self.previous_period,
-            stake: dec_str(&self.stake),
-            height: self.height,
-        }
-        .encode_to_vec()
-    }
-
-    fn from_proto(p: &pb::DelegatorStartingInfo, json: bool) -> Result<Self> {
-        Ok(Self {
-            previous_period: p.previous_period,
-            stake: if json {
-                LegacyDec::from_str_go(&p.stake).map_err(|e| errs::json_unmarshal(e.to_string()))?
-            } else {
-                wire_dec(&p.stake)?
-            },
-            height: p.height,
-        })
-    }
+fn decode_starting_info(p: &pb::DelegatorStartingInfo, json: bool) -> Result<StartingInfo> {
+    Ok(StartingInfo {
+        previous_period: p.previous_period,
+        stake: if json {
+            LegacyDec::from_str_go(&p.stake).map_err(|e| errs::json_unmarshal(e.to_string()))?
+        } else {
+            wire_dec(&p.stake)?
+        },
+        height: p.height,
+    })
 }
 
 /// `GetDelegatorStartingInfo` (zero value when missing, like Go).
@@ -383,7 +344,7 @@ pub fn get_starting_info(ctx: &mut Context<'_>, val: &[u8], del: &[u8]) -> Resul
     let b = ctx
         .get(STORE_KEY, &starting_info_key(val, del))?
         .unwrap_or_default();
-    StartingInfo::from_proto(&decode(&b)?, false)
+    decode_starting_info(&decode(&b)?, false)
 }
 
 /// `SetDelegatorStartingInfo`.
@@ -398,7 +359,7 @@ pub fn set_starting_info(
 
 /// Starting info from a genesis JSON proto.
 pub fn starting_info_from_json(p: &pb::DelegatorStartingInfo) -> Result<StartingInfo> {
-    StartingInfo::from_proto(p, true)
+    decode_starting_info(p, true)
 }
 
 /// `HasDelegatorStartingInfo`.
@@ -434,9 +395,34 @@ impl HistoricalRewards {
 
 /// `GetValidatorHistoricalRewards` (zero value when missing).
 pub fn get_historical(ctx: &mut Context<'_>, val: &[u8], period: u64) -> Result<HistoricalRewards> {
-    let b = ctx
-        .get(STORE_KEY, &historical_key(val, period))?
-        .unwrap_or_default();
+    historical(ctx, val, period, false)
+}
+
+/// SDK v0.53.9 uses a strict historical read inside the keeper. The
+/// public getter still decodes a missing record as the default value.
+pub(crate) fn historical_for_keeper(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    period: u64,
+) -> Result<HistoricalRewards> {
+    let required = cosmos_sdk_coins::distribution::requires_history(ctx.sdk_version());
+    historical(ctx, val, period, required)
+}
+
+fn historical(
+    ctx: &mut Context<'_>,
+    val: &[u8],
+    period: u64,
+    required: bool,
+) -> Result<HistoricalRewards> {
+    let record = ctx.get(STORE_KEY, &historical_key(val, period))?;
+    if required && record.is_none() {
+        let address = sdk::address::to_bech32(sdk::address::prefixes().valoper, val);
+        return Err(crate::errors::no_validator_dist_info().wrap(format!(
+            "no historical rewards for validator {address} period {period}"
+        )));
+    }
+    let b = record.unwrap_or_default();
     let p: pb::ValidatorHistoricalRewards = decode(&b)?;
     Ok(HistoricalRewards {
         cumulative_reward_ratio: DecCoins::from_proto(&p.cumulative_reward_ratio)?,
@@ -531,11 +517,7 @@ pub fn set_slash_event(
     period: u64,
     fraction: &LegacyDec,
 ) -> Result<()> {
-    let v = pb::ValidatorSlashEvent {
-        validator_period: period,
-        fraction: dec_str(fraction),
-    }
-    .encode_to_vec();
+    let v = cosmos_sdk_coins::distribution::slash_event_value(period, fraction);
     ctx.set(STORE_KEY, slash_event_key(val, height, period), v)
 }
 

@@ -5,6 +5,9 @@
 use std::fmt;
 
 use celestia_proto::cosmos::base::v1beta1 as pb;
+pub use cosmos_sdk_coins::{CoinTotals, integer};
+pub use cosmos_sdk_types::coins::find;
+use cosmos_sdk_types::{DenomRules, coins::CoinError};
 
 use crate::error::{Result, sdk};
 
@@ -14,14 +17,14 @@ pub type Amount = math::Int;
 /// Maps a math error to an ABCI error.
 #[must_use]
 pub fn math_err(e: math::MathError) -> crate::SdkError {
-    sdk::invalid_coins(e.to_string())
+    sdk::invalid_coins(e.panic_message())
 }
 
 /// Go's panic from `math.Int.Add` (`Coin.Add`, `Coins.Add`) when a sum
 /// exceeds 256 bits.
 #[must_use]
 pub fn add_panic(e: math::MathError) -> crate::SdkError {
-    crate::error::go_panic(e.to_string())
+    crate::error::go_panic(e.panic_message())
 }
 
 /// One coin.
@@ -33,15 +36,14 @@ pub struct Coin {
     pub amount: Amount,
 }
 
-/// `sdk.ValidateDenom`: `[a-zA-Z][a-zA-Z0-9/:._-]{2,127}`.
+// All supported Celestia and upstream SDK releases use the standard
+// pattern. This check also runs before any application has been selected.
+const DENOMS: DenomRules = DenomRules::Standard;
+
+/// `sdk.ValidateDenom`.
 #[must_use]
 pub fn is_valid_denom(d: &str) -> bool {
-    let b = d.as_bytes();
-    (3..=128).contains(&b.len())
-        && b[0].is_ascii_alphabetic()
-        && b[1..]
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || b"/:._-".contains(c))
+    DENOMS.validate(d).is_ok()
 }
 
 /// Go's recovered nil-pointer panic: a method of a nil `math.Int` (a coin
@@ -68,59 +70,33 @@ pub fn raw_is_negative(c: &pb::Coin) -> Result<bool> {
     Ok(Amount::parse(&c.amount).is_ok_and(|a| a.is_negative()))
 }
 
-/// `sdk.Coins.Validate()` of coins as Go decoded them: the inner `Err` is
-/// Go's error text, the outer one the panic Go raises on a nil amount it
-/// reaches.
-pub fn raw_coins_validate(coins: &[pb::Coin]) -> Result<std::result::Result<(), String>> {
-    let Some((first, rest)) = coins.split_first() else {
-        return Ok(Ok(()));
-    };
-    if !is_valid_denom(&first.denom) {
-        return Ok(Err(format!("invalid denom: {}", first.denom)));
-    }
-    if !raw_is_positive(first)? {
-        return Ok(Err(format!(
-            "coin {} amount is not positive",
-            raw_coins_string(std::slice::from_ref(first))
-        )));
-    }
-    let mut low = first.denom.as_str();
-    for c in rest {
-        if !is_valid_denom(&c.denom) {
-            return Ok(Err(format!("invalid denom: {}", c.denom)));
-        }
-        if c.denom.as_str() < low {
-            return Ok(Err(format!("denomination {} is not sorted", c.denom)));
-        }
-        if c.denom == low {
-            return Ok(Err(format!("duplicate denomination {}", c.denom)));
-        }
-        if !raw_is_positive(c)? {
-            return Ok(Err(format!("coin {} amount is not positive", c.denom)));
-        }
-        low = &c.denom;
-    }
-    Ok(Ok(()))
+fn check_raw_coins(coins: &[pb::Coin]) -> std::result::Result<(), CoinError<'_, crate::SdkError>> {
+    cosmos_sdk_types::coins::validate(
+        crate::version::sdk_version(0),
+        coins,
+        |coin| &coin.denom,
+        raw_is_positive,
+    )
 }
 
-/// `sdk.Coins.IsValid()` of coins as Go decoded them (unsanitized, a nil
-/// amount for an empty `amount`): `Err` is the panic Go raises on a nil
-/// amount it reaches.
+/// `sdk.Coins.Validate()` on raw messages. The outer error preserves
+/// the recovered panic of a nil amount reached by the SDK.
+pub fn raw_coins_validate(coins: &[pb::Coin]) -> Result<std::result::Result<(), String>> {
+    match check_raw_coins(coins) {
+        Ok(()) => Ok(Ok(())),
+        Err(error) => error
+            .into_message(|| raw_coins_string(&coins[..1]))
+            .map(Err),
+    }
+}
+
+/// `sdk.Coins.IsValid()` skips building the diagnostic string.
 pub fn raw_coins_is_valid(coins: &[pb::Coin]) -> Result<bool> {
-    let Some((first, rest)) = coins.split_first() else {
-        return Ok(true);
-    };
-    if !is_valid_denom(&first.denom) || !raw_is_positive(first)? {
-        return Ok(false);
+    match check_raw_coins(coins) {
+        Ok(()) => Ok(true),
+        Err(CoinError::Amount(e)) => Err(e),
+        Err(_) => Ok(false),
     }
-    let mut low = first.denom.as_str();
-    for c in rest {
-        if !is_valid_denom(&c.denom) || c.denom.as_str() <= low || !raw_is_positive(c)? {
-            return Ok(false);
-        }
-        low = &c.denom;
-    }
-    Ok(true)
 }
 
 /// `sdk.Coins.String()` of coins as Go decoded them (`<nil>` for a nil
@@ -200,6 +176,17 @@ impl fmt::Display for Coin {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct Coins(pub Vec<Coin>);
 
+impl From<CoinTotals> for Coins {
+    fn from(totals: CoinTotals) -> Self {
+        Self(
+            totals
+                .into_iter()
+                .map(|(denom, amount)| Coin::with_amount(denom, amount))
+                .collect(),
+        )
+    }
+}
+
 /// `sdk.NewCoins`: removes zero amounts, sorts, then panics on invalid
 /// denominations, duplicates or non-positive amounts. This differs from
 /// [`Coins::sanitized`], which returns an ordinary validation error.
@@ -207,15 +194,12 @@ pub fn new_coins_go(raw: &[pb::Coin]) -> Result<Coins> {
     if raw.iter().any(|c| c.amount.is_empty()) {
         return Err(nil_amount_panic());
     }
-    let mut coins = Coins::from_proto(raw).map_err(|e| crate::error::go_panic(e.log))?;
-    coins.0.retain(|c| !c.is_zero());
-    coins.0.sort_by(|a, b| a.denom.cmp(&b.denom));
-    if let Err(error) = raw_coins_validate(&coins.to_proto())? {
-        return Err(crate::error::go_panic(format!(
-            "invalid coin set {coins}: {error}"
-        )));
-    }
-    Ok(coins)
+    let coins = Coins::from_proto(raw).map_err(|e| crate::error::go_panic(e.log))?;
+    integer::new_coins(crate::version::sdk_version(0), coins.0, |c| {
+        (&c.denom, &c.amount)
+    })
+    .map(Coins)
+    .map_err(|e| crate::error::go_panic(e.to_string()))
 }
 
 impl Coins {
@@ -233,14 +217,10 @@ impl Coins {
     }
 
     /// `sdk.NewCoins`: sanitizes (drops zeros, sorts) and validates.
-    pub fn sanitized(mut v: Vec<Coin>) -> Result<Self> {
-        v.retain(|c| !c.is_zero());
-        v.sort_by(|a, b| a.denom.cmp(&b.denom));
-        let c = Self(v);
-        if !c.is_valid() {
-            return Err(sdk::invalid_coins(c.to_string()));
-        }
-        Ok(c)
+    pub fn sanitized(v: Vec<Coin>) -> Result<Self> {
+        integer::new_coins(crate::version::sdk_version(0), v, |c| (&c.denom, &c.amount))
+            .map(Self)
+            .map_err(|e| sdk::invalid_coins(e.coins))
     }
 
     /// To proto.
@@ -267,10 +247,7 @@ impl Coins {
     /// Amount of `denom` (zero if absent).
     #[must_use]
     pub fn amount_of(&self, denom: &str) -> Amount {
-        self.0
-            .iter()
-            .find(|c| c.denom == denom)
-            .map_or_else(Amount::zero, |c| c.amount.clone())
+        find(&self.0, denom, |c| &c.denom).map_or_else(Amount::zero, |c| c.amount.clone())
     }
 
     /// True when empty.
@@ -286,37 +263,27 @@ impl Coins {
 
     /// `Coins.Add` (both sorted): merged, zeros removed.
     pub fn add(&self, other: &Self) -> Result<Self> {
-        let mut out: Vec<Coin> = Vec::new();
-        let (mut i, mut j) = (0, 0);
-        while i < self.0.len() || j < other.0.len() {
-            let next = match (self.0.get(i), other.0.get(j)) {
-                (Some(a), Some(b)) if a.denom == b.denom => {
-                    i += 1;
-                    j += 1;
-                    Coin::with_amount(
-                        a.denom.clone(),
-                        a.amount.checked_add(&b.amount).map_err(add_panic)?,
-                    )
-                }
-                (Some(a), Some(b)) if a.denom < b.denom => {
-                    i += 1;
-                    a.clone()
-                }
-                (Some(_) | None, Some(b)) => {
-                    j += 1;
-                    b.clone()
-                }
-                (Some(a), None) => {
-                    i += 1;
-                    a.clone()
-                }
-                (None, None) => break,
-            };
-            if !next.is_zero() {
-                out.push(next);
-            }
-        }
-        Ok(Self(out))
+        integer::add(
+            &self.0,
+            &other.0,
+            |c| (&c.denom, &c.amount),
+            Coin::with_amount,
+        )
+        .map(Self)
+        .map_err(|err| crate::error::go_panic(err.to_string()))
+    }
+
+    /// `Coins.SafeSub` normalizes the payment before subtracting it.
+    pub fn safe_sub(&self, payment: &Self) -> Result<(Self, bool)> {
+        integer::safe_sub(
+            crate::version::sdk_version(0),
+            &self.0,
+            &payment.0,
+            |c| (&c.denom, &c.amount),
+            Coin::with_amount,
+        )
+        .map(|(diff, negative)| (Self(diff), negative))
+        .map_err(|e| crate::error::go_panic(e.to_string()))
     }
 }
 
@@ -372,6 +339,30 @@ mod tests {
 
     /// Found by the execution differential (`fuzz-diff exec`): Go validates
     /// the decoded coins as they are, and a nil amount panics once reached.
+    // The legacy duplicate diagnostic applies only inside the v0.46 scope.
+    #[test]
+    fn nonadjacent_duplicates_follow_the_executing_sdk() -> Result<()> {
+        let coin = |denom: &str, amount: &str| pb::Coin {
+            denom: denom.into(),
+            amount: amount.into(),
+        };
+        // A nil last amount would panic if reached. The earlier occurrence
+        // changes v0.46's error text, while later SDKs compare neighbors.
+        let list = [coin("atom", "1"), coin("utia", "2"), coin("atom", "")];
+        let check = |expected: &str| -> Result<()> {
+            assert_eq!(raw_coins_validate(&list)?, Err(expected.into()));
+            assert!(!raw_coins_is_valid(&list)?);
+            Ok(())
+        };
+        check("denomination atom is not sorted")?;
+        {
+            let _legacy = crate::version::SdkV046Scope::enter(2);
+            check("duplicate denomination atom")?;
+        }
+        check("denomination atom is not sorted")
+    }
+
+    // An earlier invalid denomination prevents a nil-amount panic.
     #[test]
     fn raw_coins_like_go() {
         let c = |d: &str, a: &str| pb::Coin {
@@ -399,6 +390,7 @@ mod tests {
         );
     }
 
+    // Adding lists merges matching denominations and preserves SDK order.
     #[test]
     fn display_and_add() {
         let a = Coins(vec![Coin::new("atom", 1), Coin::new("utia", 5)]);
@@ -409,6 +401,7 @@ mod tests {
         assert_eq!(Coins::new().to_string(), "");
     }
 
+    // An IBC path is valid while short and digit-led denominations fail.
     #[test]
     fn denoms() {
         assert!(is_valid_denom("utia"));
@@ -417,5 +410,38 @@ mod tests {
         ));
         assert!(!is_valid_denom("u"));
         assert!(!is_valid_denom("1abc"));
+    }
+    // A duplicate on either side of the midpoint exposes which match Go returns.
+    #[test]
+    fn amount_of_selects_the_sdk_midpoint() {
+        let middle = Coin::new("utia", 2);
+        let raw = Coins(vec![
+            Coin::new("utia", 1),
+            middle.clone(),
+            Coin::new("utia", 1),
+        ]);
+        assert_eq!(raw.amount_of("utia"), middle.amount);
+        assert!(raw.amount_of("uatom").is_zero());
+    }
+    // Coins.Add groups repeated denominations and checks the left ordering first.
+    #[test]
+    fn add_groups_repeated_denominations_like_the_sdk() -> Result<()> {
+        let left = Coins(vec![
+            Coin::new("uatom", 1),
+            Coin::new("uatom", 2),
+            Coin::new("utia", 4),
+        ]);
+        let right = Coins(vec![Coin::new("uatom", 3), Coin::new("utia", 5)]);
+        let total = left.add(&right)?;
+        assert_eq!(
+            total,
+            Coins(vec![Coin::new("uatom", 6), Coin::new("utia", 9)])
+        );
+        let descending = Coins(vec![Coin::new("utia", 2), Coin::new("uatom", 1)]);
+        let err = descending.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Coins (self) must be sorted");
+        let err = left.add(&descending).unwrap_err();
+        assert_eq!(err.log, "Wrong argument: coins must be sorted");
+        Ok(())
     }
 }

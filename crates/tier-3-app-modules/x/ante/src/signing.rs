@@ -7,8 +7,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use celestia_proto::Any;
-use celestia_proto::cosmos::tx::v1beta1::{SignDoc, SignDocDirectAux};
-use prost::Message;
+use cosmos_sdk_signing::Direct;
 use prost_reflect::{DescriptorPool, Value};
 use sdk::tx::Tx;
 use sdk::{Context, SdkError};
@@ -172,28 +171,26 @@ pub struct SignerData {
 /// (mainnet block 713,480); a nil bit array fails verification. Neither has
 /// upstream's v0.53.
 pub fn check_signing_tx_data(tx: &Tx, sdk_v046: bool) -> R<()> {
-    fn adapt(mi: &celestia_proto::cosmos::tx::v1beta1::ModeInfo, sdk_v046: bool) -> R<()> {
-        use celestia_proto::cosmos::tx::v1beta1::mode_info::Sum;
-        if let Some(Sum::Multi(m)) = &mi.sum {
-            for inner in &m.mode_infos {
-                adapt(inner, sdk_v046)?;
-            }
-            // v0.46 has no adapter: its `CompactBitArray.Count()` of nil
-            // is 0, so `VerifyMultisignature` fails instead.
-            if m.bitarray.is_none() && !sdk_v046 {
-                return panic("runtime error: invalid memory address or nil pointer dereference");
-            }
-        }
-        Ok(())
-    }
-    if crate::is_sdk_v053() {
+    use celestia_proto::cosmos::tx::v1beta1::mode_info::Sum;
+    // v0.46 has no adapter: its `CompactBitArray.Count()` of nil
+    // is 0, so `VerifyMultisignature` fails instead.
+    if sdk_v046 || crate::is_sdk_v053() {
         return Ok(());
     }
+    let mut pending = Vec::new();
     for si in &tx.auth_info.signer_infos {
-        if let Some(mi) = &si.mode_info {
-            adapt(mi, sdk_v046)?;
+        pending.extend(si.mode_info.as_ref());
+        while let Some(mi) = pending.pop() {
+            if let Some(Sum::Multi(m)) = &mi.sum {
+                if m.bitarray.is_none() {
+                    return panic(
+                        "runtime error: invalid memory address or nil pointer dereference",
+                    );
+                }
+                pending.extend(&m.mode_infos);
+            }
         }
-        if si.public_key.is_none() && !sdk_v046 {
+        if si.public_key.is_none() {
             return panic("signerInfo.PublicKey cannot be nil");
         }
     }
@@ -217,14 +214,18 @@ pub fn get_sign_bytes_in(
 /// `HandlerMap.GetSignBytes`.
 pub fn get_sign_bytes(mode: i32, sd: &SignerData, tx: &Tx) -> R<Result<Vec<u8>, String>> {
     match mode {
-        SIGN_MODE_DIRECT => Ok(Ok(SignDoc {
-            body_bytes: tx.body_bytes.clone(),
-            auth_info_bytes: tx.auth_info_bytes.clone(),
-            chain_id: sd.chain_id.clone(),
-            account_number: sd.account_number,
+        SIGN_MODE_DIRECT | SIGN_MODE_DIRECT_AUX => {
+            let chain_id = gostr::to_go_bytes(&sd.chain_id);
+            let doc = Direct {
+                body: &tx.body_bytes,
+                chain_id: &chain_id,
+                account_number: sd.account_number,
+            };
+            if mode == SIGN_MODE_DIRECT {
+                return Ok(Ok(doc.encode(&tx.auth_info_bytes)));
+            }
+            direct_aux_sign_bytes(doc, sd, tx)
         }
-        .encode_to_vec())),
-        SIGN_MODE_DIRECT_AUX => direct_aux_sign_bytes(sd, tx),
         SIGN_MODE_LEGACY_AMINO_JSON => match crate::aminojson::sign_bytes(sd, tx) {
             Err(e) if crate::aminojson::is_v046_panic(&e) => panic(e),
             r => Ok(r),
@@ -242,7 +243,7 @@ fn sign_mode_name(m: i32) -> String {
     }
 }
 
-fn direct_aux_sign_bytes(sd: &SignerData, tx: &Tx) -> R<Result<Vec<u8>, String>> {
+fn direct_aux_sign_bytes(doc: Direct<'_>, sd: &SignerData, tx: &Tx) -> R<Result<Vec<u8>, String>> {
     let fee = txview::fee(tx)?;
     let fee_payer = if fee.payer.is_empty() {
         if tx.body.messages.is_empty() {
@@ -261,22 +262,17 @@ fn direct_aux_sign_bytes(sd: &SignerData, tx: &Tx) -> R<Result<Vec<u8>, String>>
             "fee payer {fee_payer} cannot sign with SIGN_MODE_DIRECT_AUX: unauthorized"
         )));
     }
-    Ok(Ok(SignDocDirectAux {
-        body_bytes: tx.body_bytes.clone(),
-        public_key: Some(sd.pub_key.clone()),
-        chain_id: sd.chain_id.clone(),
-        account_number: sd.account_number,
-        sequence: sd.sequence,
-        // cosmos-sdk v0.46 (app versions 1 to 3) signs over the tip
-        // (`x/auth/tx/direct_aux.go`); v0.50's `x/tx` handler does not.
-        #[expect(deprecated, reason = "v0.46 signs over the deprecated AuthInfo.tip")]
-        tip: if sdk::version::is_sdk_v046(0) {
-            tx.auth_info.tip.clone()
-        } else {
-            None
-        },
-    }
-    .encode_to_vec()))
+    #[expect(
+        deprecated,
+        reason = "SDK v0.46 includes the deprecated tip in auxiliary sign bytes"
+    )]
+    let tip = tx.auth_info.tip.as_ref();
+    Ok(Ok(doc.encode_aux(
+        sdk::version::sdk_version(0),
+        &sd.pub_key,
+        sd.sequence,
+        tip,
+    )))
 }
 
 /// `internalSignModeToAPI`.

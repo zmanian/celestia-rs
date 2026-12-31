@@ -3,8 +3,6 @@
 //! params (`jsonParamsToArgs`), both ending in cmtjson decoding of the Go
 //! argument type, with Go's error messages.
 
-use base64::Engine as _;
-
 use crate::json::{self, Node, Val};
 
 /// The Go type of a route argument.
@@ -141,28 +139,7 @@ impl Arg {
 }
 
 fn go_quote(s: &str) -> String {
-    // Go %q of a string (strconv.Quote); JSON quoting is close enough for
-    // the ASCII inputs this is used with, but escape like Go.
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{7}' => out.push_str("\\a"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            '\u{b}' => out.push_str("\\v"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    gostr::quote_bytes(s.as_bytes())
 }
 
 /// Go `encoding/json` integer decoding of a number literal into `ty`.
@@ -196,73 +173,9 @@ fn unmarshal_int(num_text: &str, ty: ArgType) -> Result<i128, String> {
 /// Go `base64.StdEncoding.DecodeString` with its `CorruptInputError`
 /// offsets (`\r`/`\n` ignored).
 pub fn go_base64(s: &str) -> Result<Vec<u8>, String> {
-    let raw: Vec<u8> = s.bytes().collect();
-    let filtered: Vec<u8> = raw
-        .iter()
-        .copied()
-        .filter(|&b| b != b'\r' && b != b'\n')
-        .collect();
-    if let Ok(v) = base64::engine::general_purpose::STANDARD.decode(&filtered) {
-        return Ok(v);
-    }
-    // Locate the offending input byte like Go's decodeQuantum.
-    let is_b64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
-    let mut si = 0usize;
-    loop {
-        // One quantum of up to 4 significant characters.
-        let mut j = 0;
-        while j < 4 {
-            while si < raw.len() && (raw[si] == b'\n' || raw[si] == b'\r') {
-                si += 1;
-            }
-            if si == raw.len() {
-                if j == 0 {
-                    return Ok(Vec::new());
-                }
-                if j == 1 {
-                    return Err(format!("illegal base64 data at input byte {}", si - j));
-                }
-                return Err(format!("illegal base64 data at input byte {si}"));
-            }
-            let c = raw[si];
-            si += 1;
-            if c == b'=' {
-                if j < 2 {
-                    return Err(format!("illegal base64 data at input byte {}", si - 1));
-                }
-                // Padding: must complete the quantum then end.
-                if j == 2 {
-                    while si < raw.len() && (raw[si] == b'\n' || raw[si] == b'\r') {
-                        si += 1;
-                    }
-                    if si == raw.len() {
-                        return Err(format!("illegal base64 data at input byte {}", raw.len()));
-                    }
-                    if raw[si] != b'=' {
-                        return Err(format!("illegal base64 data at input byte {}", si - 1));
-                    }
-                    si += 1;
-                }
-                while si < raw.len() && (raw[si] == b'\n' || raw[si] == b'\r') {
-                    si += 1;
-                }
-                if si < raw.len() {
-                    return Err(format!("illegal base64 data at input byte {si}"));
-                }
-                return Err(format!(
-                    "illegal base64 data at input byte {}",
-                    si.saturating_sub(1)
-                ));
-            }
-            if !is_b64(c) {
-                return Err(format!("illegal base64 data at input byte {}", si - 1));
-            }
-            j += 1;
-        }
-        if si >= raw.len() {
-            return Err(format!("illegal base64 data at input byte {}", raw.len()));
-        }
-    }
+    go_compat_base64::STD
+        .decode(s.as_bytes())
+        .map_err(|failure| failure.to_string())
 }
 
 /// cmtjson `Unmarshal(bz, *T)`.
@@ -316,10 +229,9 @@ pub fn cmtjson_decode(bz: &str, ty: ArgType) -> Result<Arg, String> {
             if b.len() < 2 || b[0] != b'"' || b[b.len() - 1] != b'"' {
                 return Err(format!("invalid hex string: {bz}"));
             }
-            let inner = &bz[1..bz.len() - 1];
-            hex::decode(inner)
+            go_compat_hex::decode(&b[1..b.len() - 1])
                 .map(Arg::Bytes)
-                .map_err(|e| crate::indexer::go_hex_error(inner, &e))
+                .map_err(|error| error.to_string())
         }
         ArgType::Bytes => decode_bytes(bz).map(|b| {
             if b.is_empty() {
@@ -395,7 +307,7 @@ pub fn uri_arg(ty: ArgType, arg: &str) -> Result<Arg, String> {
                 ty.go_kind()
             ));
         }
-        let v = hex::decode(&arg[2..]).map_err(|e| crate::indexer::go_hex_error(&arg[2..], &e))?;
+        let v = go_compat_hex::decode(&arg.as_bytes()[2..]).map_err(|error| error.to_string())?;
         if ty == ArgType::Str {
             return Ok(Arg::Str(String::from_utf8_lossy(&v).into_owned()));
         }
@@ -660,6 +572,54 @@ mod tests {
         assert_eq!(
             uri_arg(ArgType::Str, "0x6869").ok(),
             Some(Arg::Str("hi".into()))
+        );
+    }
+
+    #[test]
+    fn go_hex_decoders_use_the_first_invalid_byte() {
+        // Go's encoding/hex quotes printable byte values with %#U.
+        for (suffix, expected) in [
+            ("Ω", "invalid byte: U+00CE 'Î'"),
+            ("'A", "invalid byte: U+0027 '''"),
+            ("z", "invalid byte: U+007A 'z'"),
+            ("a", "odd length hex string"),
+        ] {
+            let error = format!("encoding/hex: {expected}");
+            let uri = format!("0x00{suffix}");
+            assert_eq!(uri_arg(ArgType::Bytes, &uri).unwrap_err(), error);
+            let json = format!(r#""00{suffix}""#);
+            assert_eq!(cmtjson_decode(&json, ArgType::HexBytes).unwrap_err(), error);
+        }
+        assert_eq!(
+            uri_arg(ArgType::Bytes, "0x00\t").unwrap_err(),
+            "encoding/hex: invalid byte: U+0009"
+        );
+        assert_eq!(
+            uri_arg(ArgType::Bytes, "0x00fF").unwrap().bytes(),
+            &[0, 255]
+        );
+    }
+
+    // Comet reports offsets in the original text and ignores unused padding bits.
+    #[test]
+    fn go_decoders_preserve_offsets_and_unused_bits() {
+        assert_eq!(go_base64("Z\rh=\n="), Ok(b"f".to_vec()));
+        assert_eq!(go_base64("Zm9="), Ok(b"fo".to_vec()));
+        for (text, offset) in [
+            ("Zg", 0),
+            ("-_8=", 0),
+            ("Zm9vZg", 4),
+            ("Zg=\n!", 3),
+            ("Zg==\r\n!", 6),
+        ] {
+            assert_eq!(
+                go_base64(text),
+                Err(format!("illegal base64 data at input byte {offset}"))
+            );
+        }
+        assert_eq!(
+            cmtjson_decode("1\u{a0}", ArgType::I64).unwrap_err(),
+            r#"invalid 64-bit integer encoding "1\u00a0", expected string"#
         );
     }
 

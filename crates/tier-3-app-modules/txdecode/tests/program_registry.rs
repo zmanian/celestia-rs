@@ -50,6 +50,7 @@ fn decode(message: Any) -> Result<(), String> {
     decoded.map(|_| ()).map_err(|e| e.log)
 }
 
+/// A replacement registry governs nested messages as well as the top level.
 #[test]
 fn a_program_can_replace_the_registry() {
     let types = vec![
@@ -112,6 +113,10 @@ fn a_program_can_replace_the_registry() {
     txdecode::unpack_cosmos_tx_msgs(&[exec(stub.clone())]).unwrap();
     txdecode::unpack_cosmos_tx_msgs(&[stub]).unwrap();
 
+    check_empty_proof_encoding();
+}
+
+fn check_empty_proof_encoding() {
     // Go tells empty bytes from none. Handlers see that, but nothing stores it.
     let empty_proof = [0x32, 0x00];
     let has_empty_proof = |any: &Any| any.value.windows(2).any(|part| part == empty_proof);

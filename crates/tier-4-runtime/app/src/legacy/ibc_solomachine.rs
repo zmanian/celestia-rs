@@ -14,6 +14,7 @@ use celestia_proto::Any;
 use celestia_proto::ibc::core::client::v1::{self as clpb, Height};
 use celestia_proto::ibc::lightclients::solomachine::v2 as sm;
 use celestia_proto::ibc::lightclients::tendermint::v1 as tmpb;
+use go_compat_url::path_escape;
 use prost::{Message, Name};
 use sdk::error::sdk as errs;
 use sdk::event::event;
@@ -209,20 +210,6 @@ pub(super) fn create_client(ctx: &mut Context<'_>, m: &clpb::MsgCreateClient) ->
     ctx.events
         .emit(event("message", [("module", "ibc_client")]));
     Ok(Any::pack(&clpb::MsgCreateClientResponse {}))
-}
-
-/// Go `url.PathEscape` of a byte string.
-fn path_escape(b: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(b.len());
-    for &c in b {
-        if c.is_ascii_alphanumeric() || b"-_.~$&+=:@".contains(&c) {
-            out.push(char::from(c));
-        } else {
-            let _ = write!(out, "%{c:02X}");
-        }
-    }
-    out
 }
 
 /// The 06-solomachine v6 `VerifyX` of `value` at `path` (a key under the

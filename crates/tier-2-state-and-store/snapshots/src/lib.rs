@@ -20,9 +20,21 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod reader;
+
+pub use cosmos_sdk_snapshots::wire::{
+    COMPRESSION_LEVEL, CURRENT_FORMAT, DUMP_DESCRIPTOR_FILE, Error as WireError, FORMAT_V046,
+    MAX_ITEM_SIZE, Snapshot, SnapshotItems, proto,
+};
+use cosmos_sdk_snapshots::wire::{
+    ItemStream, METADATA_BYTES_MAX, check_format, read_item, read_item_buffered, write_item,
+};
+pub use cosmos_sdk_snapshots::{CHUNK_SIZE, decode_gzip_extension, read_snapshot_file};
+use proto::snapshot_item::Item;
+
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,130 +44,10 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use prost::Message;
 
-/// Snapshot format produced and accepted (Go `types.CurrentFormat`).
-pub const CURRENT_FORMAT: u32 = 3;
-/// Snapshot format of cosmos-sdk v0.46 (celestia-app v1 to v3): accepted
-/// for restore only. Its item stream is format 3's (store items, then each
-/// store's IAVL export nodes, through zlib in 10 MB chunks); the nodes are
-/// iavl v0.19's, whose versions the restore keeps, so the store roots are
-/// the exporter's.
-pub const FORMAT_V046: u32 = 2;
-/// Chunk size in bytes (Go `snapshotChunkSize`).
-pub const CHUNK_SIZE: usize = 10_000_000;
-/// zlib level (Go `snapshotCompressionLevel`).
-pub const COMPRESSION_LEVEL: u32 = 7;
-/// Largest accepted item (Go `snapshotMaxItemSize = int(64e6)`: 64 MB, not
-/// 64 MiB).
-pub const MAX_ITEM_SIZE: usize = 64_000_000;
 /// Maximum compressed bytes accepted for one network snapshot.
 pub const NETWORK_SNAPSHOT_BYTES_MAX: u64 = 16 << 30;
 /// Maximum decompressed bytes accepted for one network snapshot.
 const NETWORK_DECODED_BYTES_MAX: u64 = 64 << 30;
-
-/// Protobuf types of `cosmos.store.snapshots.v1`.
-pub mod proto {
-    /// `Snapshot`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct Snapshot {
-        /// Height.
-        #[prost(uint64, tag = "1")]
-        pub height: u64,
-        /// Format.
-        #[prost(uint32, tag = "2")]
-        pub format: u32,
-        /// Number of chunks.
-        #[prost(uint32, tag = "3")]
-        pub chunks: u32,
-        /// SHA-256 of all chunks.
-        #[prost(bytes = "vec", tag = "4")]
-        pub hash: Vec<u8>,
-        /// Chunk hashes.
-        #[prost(message, optional, tag = "5")]
-        pub metadata: Option<Metadata>,
-    }
-
-    /// `Metadata`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct Metadata {
-        /// SHA-256 of each chunk.
-        #[prost(bytes = "vec", repeated, tag = "1")]
-        pub chunk_hashes: Vec<Vec<u8>>,
-    }
-
-    /// `SnapshotItem`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SnapshotItem {
-        /// The item.
-        #[prost(oneof = "snapshot_item::Item", tags = "1, 2, 3, 4")]
-        pub item: Option<snapshot_item::Item>,
-    }
-
-    /// Nested types of [`SnapshotItem`].
-    pub mod snapshot_item {
-        /// `SnapshotItem.item`.
-        #[derive(Clone, PartialEq, ::prost::Oneof)]
-        pub enum Item {
-            /// Store header.
-            #[prost(message, tag = "1")]
-            Store(super::SnapshotStoreItem),
-            /// IAVL export node.
-            #[prost(message, tag = "2")]
-            Iavl(super::SnapshotIavlItem),
-            /// Extension header.
-            #[prost(message, tag = "3")]
-            Extension(super::SnapshotExtensionMeta),
-            /// Extension payload.
-            #[prost(message, tag = "4")]
-            ExtensionPayload(super::SnapshotExtensionPayload),
-        }
-    }
-
-    /// `SnapshotStoreItem`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SnapshotStoreItem {
-        /// Store name.
-        #[prost(string, tag = "1")]
-        pub name: String,
-    }
-
-    /// `SnapshotIAVLItem`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SnapshotIavlItem {
-        /// Key.
-        #[prost(bytes = "vec", tag = "1")]
-        pub key: Vec<u8>,
-        /// Value (leaves only).
-        #[prost(bytes = "vec", tag = "2")]
-        pub value: Vec<u8>,
-        /// Node version.
-        #[prost(int64, tag = "3")]
-        pub version: i64,
-        /// Node height.
-        #[prost(int32, tag = "4")]
-        pub height: i32,
-    }
-
-    /// `SnapshotExtensionMeta`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SnapshotExtensionMeta {
-        /// Extension name.
-        #[prost(string, tag = "1")]
-        pub name: String,
-        /// Extension format.
-        #[prost(uint32, tag = "2")]
-        pub format: u32,
-    }
-
-    /// `SnapshotExtensionPayload`.
-    #[derive(Clone, PartialEq, ::prost::Message)]
-    pub struct SnapshotExtensionPayload {
-        /// Payload.
-        #[prost(bytes = "vec", tag = "1")]
-        pub payload: Vec<u8>,
-    }
-}
-
-use proto::snapshot_item::Item;
 
 /// Snapshot errors, mapped to ABCI results by the application.
 #[derive(Debug)]
@@ -220,123 +112,6 @@ impl From<iavl::Error> for Error {
 /// Result alias.
 pub type Result<T> = core::result::Result<T, Error>;
 
-/// Snapshot descriptor (Go `types.Snapshot`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Snapshot {
-    /// Height.
-    pub height: u64,
-    /// Format.
-    pub format: u32,
-    /// Number of chunks.
-    pub chunks: u32,
-    /// SHA-256 over all chunk bytes.
-    pub hash: Vec<u8>,
-    /// SHA-256 of each chunk.
-    pub chunk_hashes: Vec<Vec<u8>>,
-}
-
-impl Snapshot {
-    /// ABCI `Snapshot.metadata`: the protobuf `Metadata`.
-    #[must_use]
-    pub fn metadata_bytes(&self) -> Vec<u8> {
-        proto::Metadata {
-            chunk_hashes: self.chunk_hashes.clone(),
-        }
-        .encode_to_vec()
-    }
-
-    /// From the ABCI snapshot fields (Go `SnapshotFromABCI`).
-    pub fn from_abci(
-        height: u64,
-        format: u32,
-        chunks: u32,
-        hash: Vec<u8>,
-        metadata: &[u8],
-    ) -> Result<Self> {
-        let metadata =
-            proto::Metadata::decode(metadata).map_err(|e| Error::InvalidMetadata(e.to_string()))?;
-        Ok(Self {
-            height,
-            format,
-            chunks,
-            hash,
-            chunk_hashes: metadata.chunk_hashes,
-        })
-    }
-
-    fn to_proto(&self) -> proto::Snapshot {
-        proto::Snapshot {
-            height: self.height,
-            format: self.format,
-            chunks: self.chunks,
-            hash: self.hash.clone(),
-            metadata: Some(proto::Metadata {
-                chunk_hashes: self.chunk_hashes.clone(),
-            }),
-        }
-    }
-
-    fn from_proto(p: proto::Snapshot) -> Self {
-        Self {
-            height: p.height,
-            format: p.format,
-            chunks: p.chunks,
-            hash: p.hash,
-            chunk_hashes: p.metadata.map(|m| m.chunk_hashes).unwrap_or_default(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Stream encoding
-// ---------------------------------------------------------------------------
-
-fn write_item(out: &mut impl Write, item: Item) -> io::Result<()> {
-    let bytes = proto::SnapshotItem { item: Some(item) }.encode_to_vec();
-    let mut len = Vec::with_capacity(10);
-    let mut n = bytes.len() as u64;
-    while n >= 0x80 {
-        len.push(u8::try_from(n & 0x7f).unwrap_or(0) | 0x80);
-        n >>= 7;
-    }
-    len.push(u8::try_from(n).unwrap_or(0));
-    out.write_all(&len)?;
-    out.write_all(&bytes)
-}
-
-/// Reads one length-delimited item; `None` at a clean end of stream.
-fn read_item(input: &mut impl Read) -> Result<Option<proto::SnapshotItem>> {
-    let mut len = 0u64;
-    let mut shift = 0;
-    loop {
-        let mut b = [0u8; 1];
-        let n = input.read(&mut b)?;
-        if n == 0 {
-            if shift == 0 {
-                return Ok(None);
-            }
-            return Err(Error::Decode("truncated length prefix".into()));
-        }
-        len |= u64::from(b[0] & 0x7f) << shift;
-        if b[0] < 0x80 {
-            break;
-        }
-        shift += 7;
-        if shift > 63 {
-            return Err(Error::Decode("length prefix overflow".into()));
-        }
-    }
-    let len = usize::try_from(len).map_err(|_| Error::Decode("item too large".into()))?;
-    if len > MAX_ITEM_SIZE {
-        return Err(Error::Decode(format!("item of {len} bytes exceeds limit")));
-    }
-    let mut buf = vec![0u8; len];
-    input.read_exact(&mut buf)?;
-    proto::SnapshotItem::decode(buf.as_slice())
-        .map(Some)
-        .map_err(|e| Error::Decode(e.to_string()))
-}
-
 /// Writes the uncompressed item stream of `store` at `height` (Go
 /// `rootmulti.Store.Snapshot`). Returns the number of IAVL nodes written.
 pub fn write_items(store: &multistore::Store, height: u64, out: &mut impl Write) -> Result<u64> {
@@ -368,20 +143,28 @@ pub fn read_items(
     height: u64,
     input: &mut impl Read,
 ) -> Result<multistore::CommitId> {
-    Ok(read_restore_items(store, height, input)?.finish()?)
+    let mut buffer = Vec::new();
+    restore_items(store, height, || {
+        let Some(item) = read_item_buffered(input, &mut buffer)? else {
+            return Ok(None);
+        };
+        item.item
+            .map(Some)
+            .ok_or_else(|| Error::Decode("unexpected snapshot item".into()))
+    })
 }
 
-fn read_restore_items<'a>(
-    store: &'a mut multistore::Store,
+fn restore_items(
+    store: &mut multistore::Store,
     height: u64,
-    input: &mut impl Read,
-) -> Result<multistore::Restorer<'a>> {
+    mut next: impl FnMut() -> Result<Option<Item>>,
+) -> Result<multistore::CommitId> {
     let version = i64::try_from(height).map_err(|_| Error::InvalidMetadata("height".into()))?;
     let mut restorer = store.restore(version)?;
-    while let Some(item) = read_item(input)? {
-        match item.item {
-            Some(Item::Store(s)) => restorer.start_store(&s.name)?,
-            Some(Item::Iavl(node)) => {
+    while let Some(item) = next()? {
+        match item {
+            Item::Store(s) => restorer.start_store(&s.name)?,
+            Item::Iavl(node) => {
                 let height = i8::try_from(node.height)
                     .map_err(|_| Error::Decode(format!("node height {} too large", node.height)))?;
                 if node.version < 0 {
@@ -397,281 +180,18 @@ fn read_restore_items<'a>(
                     height,
                 })?;
             }
-            Some(Item::Extension(ext)) => {
+            Item::Extension(ext) => {
                 return Err(Error::Decode(format!(
                     "unknown extension snapshotter {}",
                     ext.name
                 )));
             }
-            Some(Item::ExtensionPayload(_)) | None => {
+            Item::ExtensionPayload(_) => {
                 return Err(Error::Decode("unexpected snapshot item".into()));
             }
         }
     }
-    Ok(restorer)
-}
-
-/// `io::Write` that cuts its input into chunk files, hashing as it goes.
-struct ChunkWriter {
-    dir: PathBuf,
-    chunk_size: usize,
-    current: Option<(BufWriter<fs::File>, hash::Sha256Hasher)>,
-    written: usize,
-    chunk_hashes: Vec<Vec<u8>>,
-    total: hash::Sha256Hasher,
-    cancel: Arc<AtomicBool>,
-}
-
-impl ChunkWriter {
-    fn new(dir: PathBuf, chunk_size: usize, cancel: Arc<AtomicBool>) -> Self {
-        Self {
-            dir,
-            chunk_size: chunk_size.max(1),
-            current: None,
-            written: 0,
-            chunk_hashes: Vec::new(),
-            total: hash::Sha256Hasher::new(),
-            cancel,
-        }
-    }
-
-    fn close_chunk(&mut self) -> io::Result<()> {
-        if let Some((mut file, hasher)) = self.current.take() {
-            file.flush()?;
-            self.chunk_hashes.push(hasher.finalize().to_vec());
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> io::Result<(Vec<Vec<u8>>, Vec<u8>)> {
-        self.close_chunk()?;
-        Ok((self.chunk_hashes, self.total.finalize().to_vec()))
-    }
-}
-
-impl Write for ChunkWriter {
-    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        if data.is_empty() {
-            return Ok(0);
-        }
-        if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::other("snapshot cancelled"));
-        }
-        if self.current.is_none() || self.written >= self.chunk_size {
-            self.close_chunk()?;
-            let path = self.dir.join(self.chunk_hashes.len().to_string());
-            self.current = Some((
-                BufWriter::new(fs::File::create(path)?),
-                hash::Sha256Hasher::new(),
-            ));
-            self.written = 0;
-        }
-        let n = data.len().min(self.chunk_size - self.written);
-        if let Some((file, hasher)) = &mut self.current {
-            file.write_all(&data[..n])?;
-            hasher.update(&data[..n]);
-        }
-        self.total.update(&data[..n]);
-        self.written += n;
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        if let Some((file, _)) = &mut self.current {
-            file.flush()?;
-        }
-        Ok(())
-    }
-}
-
-/// `io::Read` over chunk files in order.
-struct ChunkReader {
-    decoded_limit: Option<u64>,
-    paths: std::vec::IntoIter<PathBuf>,
-    current: Option<BufReader<fs::File>>,
-}
-
-impl Read for ChunkReader {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.current.is_none() {
-                match self.paths.next() {
-                    Some(path) => self.current = Some(BufReader::new(fs::File::open(path)?)),
-                    None => return Ok(0),
-                }
-            }
-            if let Some(reader) = &mut self.current {
-                let n = reader.read(buf)?;
-                if n > 0 || buf.is_empty() {
-                    return Ok(n);
-                }
-                self.current = None;
-            }
-        }
-    }
-}
-
-/// Adler-32 of everything read through it (the zlib trailer's checksum).
-struct Adler32<R> {
-    inner: R,
-    a: u32,
-    b: u32,
-}
-
-impl<R: Read> Read for Adler32<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        const MOD: u32 = 65_521;
-        let n = self.inner.read(buf)?;
-        for block in buf[..n].chunks(5552) {
-            for &x in block {
-                self.a += u32::from(x);
-                self.b += self.a;
-            }
-            self.a %= MOD;
-            self.b %= MOD;
-        }
-        Ok(n)
-    }
-}
-
-/// Inflates a zlib stream and, unlike `flate2`'s readers, refuses one
-/// that ends early. Go's `compress/zlib` reports `unexpected EOF` when
-/// the deflate data or the Adler-32 trailer is cut short; `flate2`
-/// reports a clean end of file, so a snapshot without its last bytes
-/// would restore.
-struct Inflate<R> {
-    input: R,
-    state: flate2::Decompress,
-    done: bool,
-}
-
-impl<R: BufRead> Inflate<R> {
-    fn new(input: R) -> Self {
-        Self {
-            input,
-            state: flate2::Decompress::new(true),
-            done: false,
-        }
-    }
-
-    /// The reader, positioned after the bytes the zlib stream used.
-    fn into_inner(self) -> R {
-        self.input
-    }
-}
-
-impl<R: BufRead> Read for Inflate<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.done || buf.is_empty() {
-            return Ok(0);
-        }
-        loop {
-            let input = self.input.fill_buf()?;
-            let end_of_input = input.is_empty();
-            let (used_before, made_before) = (self.state.total_in(), self.state.total_out());
-            let status = self
-                .state
-                .decompress(input, buf, flate2::FlushDecompress::None)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-            let used = usize::try_from(self.state.total_in() - used_before).unwrap_or(0);
-            let made = usize::try_from(self.state.total_out() - made_before).unwrap_or(0);
-            self.input.consume(used);
-            if status == flate2::Status::StreamEnd {
-                self.done = true;
-                return Ok(made);
-            }
-            if made > 0 {
-                return Ok(made);
-            }
-            if end_of_input {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "unexpected EOF in the zlib stream",
-                ));
-            }
-        }
-    }
-}
-
-/// The decompressed item stream of a snapshot's chunks. After the zlib
-/// stream only Go's duplicated Adler-32 trailer may follow: cosmos-sdk
-/// `StreamWriter.Close` closes its zlib writer twice (the delimited
-/// writer closes it, then `Close` closes it again), so every Go snapshot
-/// ends with the 4 trailer bytes written a second time. Go's reader stops
-/// at the end of the zlib stream; any other trailing bytes are refused. A
-/// zlib stream that ends early is refused too ([`Inflate`]).
-struct ItemStream<R: Read> {
-    decoder: BufReader<Adler32<Inflate<BufReader<R>>>>,
-    remaining: Option<u64>,
-}
-
-impl<R: Read> ItemStream<R> {
-    fn new(chunks: R) -> Self {
-        Self::with_limit(None, chunks)
-    }
-
-    fn with_limit(remaining: Option<u64>, chunks: R) -> Self {
-        Self {
-            decoder: BufReader::new(Adler32 {
-                inner: Inflate::new(BufReader::new(chunks)),
-                a: 1,
-                b: 0,
-            }),
-            remaining,
-        }
-    }
-
-    /// Checks what follows the zlib stream, once every item was read.
-    fn finish(self) -> Result<()> {
-        let adler = self.decoder.into_inner();
-        let checksum = (adler.b << 16) | adler.a;
-        let mut rest = Vec::new();
-        adler.inner.into_inner().take(5).read_to_end(&mut rest)?;
-        if rest.is_empty() || rest == checksum.to_be_bytes() {
-            Ok(())
-        } else {
-            Err(Error::Decode(format!(
-                "{} trailing bytes after the zlib stream (only Go's duplicated Adler-32 trailer {checksum:08x} is accepted)",
-                if rest.len() > 4 {
-                    "more than 4".to_string()
-                } else {
-                    rest.len().to_string()
-                }
-            )))
-        }
-    }
-}
-
-impl ItemStream<ChunkReader> {
-    fn restore(chunks: ChunkReader) -> Self {
-        Self::with_limit(chunks.decoded_limit, chunks)
-    }
-}
-
-impl<R: Read> Read for ItemStream<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let Some(remaining) = self.remaining.as_mut() else {
-            return self.decoder.read(buf);
-        };
-        if buf.is_empty() {
-            return Ok(0);
-        }
-        if *remaining == 0 {
-            return if self.decoder.read(&mut [0])? == 0 {
-                Ok(0)
-            } else {
-                Err(io::Error::other(
-                    "snapshot exceeds the decompressed byte budget",
-                ))
-            };
-        }
-        let len = buf
-            .len()
-            .min(usize::try_from(*remaining).unwrap_or(usize::MAX));
-        let read = self.decoder.read(&mut buf[..len])?;
-        *remaining -= read as u64;
-        Ok(read)
-    }
+    Ok(restorer.finish()?)
 }
 
 // ---------------------------------------------------------------------------
@@ -721,6 +241,35 @@ impl std::fmt::Debug for InFlight {
         f.debug_struct("InFlight")
             .field("height", &self.height)
             .finish_non_exhaustive()
+    }
+}
+
+/// Read-only access to published snapshots. Pruning may remove a chunk
+/// between discovery and the read, just as for a remote peer.
+#[derive(Debug)]
+pub struct Reader {
+    dir: PathBuf,
+}
+
+impl Reader {
+    /// Complete snapshots, newest first.
+    pub fn list(&self) -> Result<Vec<Snapshot>> {
+        list_dir(&self.dir)
+    }
+
+    /// Chunk bytes, or `None` when the snapshot/chunk does not exist.
+    pub fn load_chunk(&self, height: u64, format: u32, chunk: u32) -> Result<Option<Vec<u8>>> {
+        let dir = self.dir.join(height.to_string()).join(format.to_string());
+        let path = dir.join(METADATA_FILE);
+        let snapshot = match reader::read_descriptor(&path) {
+            Ok(snapshot) => snapshot,
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if snapshot.height != height || snapshot.format != format {
+            return Err(Error::InvalidMetadata("snapshot directory mismatch".into()));
+        }
+        Ok(snapshot.read_chunk(&dir, chunk)?)
     }
 }
 
@@ -778,7 +327,7 @@ impl Manager {
 
     /// Overrides the chunk size (tests; Go always uses [`CHUNK_SIZE`]).
     pub fn set_chunk_size(&mut self, chunk_size: usize) {
-        self.chunk_size = chunk_size;
+        self.chunk_size = chunk_size.clamp(1, CHUNK_SIZE);
     }
 
     /// The policy.
@@ -940,6 +489,14 @@ impl Manager {
         }
     }
 
+    /// Read handle independent of the manager's mutable snapshot state.
+    #[must_use]
+    pub fn reader(&self) -> Reader {
+        Reader {
+            dir: self.dir.clone(),
+        }
+    }
+
     /// Complete snapshots, newest first.
     pub fn list(&self) -> Result<Vec<Snapshot>> {
         list_dir(&self.dir)
@@ -947,15 +504,7 @@ impl Manager {
 
     /// Chunk bytes, or `None` when the snapshot/chunk does not exist.
     pub fn load_chunk(&self, height: u64, format: u32, chunk: u32) -> Result<Option<Vec<u8>>> {
-        let dir = self.snapshot_dir(height, format);
-        if !dir.join(METADATA_FILE).exists() {
-            return Ok(None);
-        }
-        match fs::read(dir.join(chunk.to_string())) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+        self.reader().load_chunk(height, format, chunk)
     }
 
     /// Deletes all but the `retain` newest snapshots; returns how many were
@@ -967,19 +516,7 @@ impl Manager {
     /// Starts restoring `snapshot` (ABCI `OfferSnapshot`). Replaces any
     /// restore in progress.
     pub fn begin_restore(&mut self, snapshot: Snapshot) -> Result<()> {
-        if snapshot.format != CURRENT_FORMAT && snapshot.format != FORMAT_V046 {
-            return Err(Error::UnknownFormat(snapshot.format));
-        }
-        if snapshot.chunks == 0 {
-            return Err(Error::InvalidMetadata("no chunks".into()));
-        }
-        if usize::try_from(snapshot.chunks).ok() != Some(snapshot.chunk_hashes.len()) {
-            return Err(Error::InvalidMetadata(format!(
-                "snapshot has {} chunk hashes, but {} chunks",
-                snapshot.chunk_hashes.len(),
-                snapshot.chunks
-            )));
-        }
+        snapshot.validate()?;
         let dir = self.dir.join("restore");
         if dir.exists() {
             fs::remove_dir_all(&dir)?;
@@ -1032,13 +569,7 @@ impl Manager {
     ) -> Result<Option<multistore::CommitId>> {
         let restore = self.restore.as_mut().ok_or(Error::NoRestore)?;
         let index = restore.next_chunk;
-        let expected = usize::try_from(index)
-            .ok()
-            .and_then(|i| restore.snapshot.chunk_hashes.get(i))
-            .ok_or(Error::NoRestore)?;
-        if hash::sha256(chunk).as_slice() != expected.as_slice() {
-            return Err(Error::ChunkHashMismatch(index));
-        }
+        restore.snapshot.verify_chunk(index, chunk)?;
         let bytes = restore.bytes.saturating_add(chunk.len() as u64);
         if bytes > NETWORK_SNAPSHOT_BYTES_MAX {
             return Err(Error::InvalidMetadata(
@@ -1054,12 +585,9 @@ impl Manager {
         let Some(restore) = self.restore.take() else {
             return Err(Error::NoRestore);
         };
-        let paths: Vec<PathBuf> = (0..restore.snapshot.chunks)
-            .map(|i| restore.dir.join(i.to_string()))
-            .collect();
         let result = (|| {
             if !optional.is_empty() {
-                let names = snapshot_store_names(paths.clone())?;
+                let names = snapshot_store_names(&restore.dir, restore.snapshot.clone())?;
                 for name in optional {
                     let mounted = store.get_store(name).is_ok();
                     if names.contains(*name) && !mounted {
@@ -1069,7 +597,7 @@ impl Manager {
                     }
                 }
             }
-            restore_from(store, restore.snapshot.height, paths, true)
+            restore_from(store, &restore.dir, restore.snapshot, true)
         })();
         fs::remove_dir_all(&restore.dir)?;
         result.map(Some)
@@ -1088,10 +616,7 @@ impl Manager {
             .find(|s| s.height == height && s.format == format)
             .ok_or_else(|| Error::InvalidMetadata(format!("no snapshot {height}/{format}")))?;
         let dir = self.snapshot_dir(height, format);
-        let paths = (0..snapshot.chunks)
-            .map(|i| dir.join(i.to_string()))
-            .collect();
-        restore_from(store, height, paths, false)
+        restore_from(store, &dir, snapshot, false)
     }
 
     /// Snapshot directory.
@@ -1103,29 +628,21 @@ impl Manager {
 
 fn restore_from(
     store: &mut multistore::Store,
-    height: u64,
-    paths: Vec<PathBuf>,
+    dir: &Path,
+    snapshot: Snapshot,
     network: bool,
 ) -> Result<multistore::CommitId> {
-    let mut stream = ItemStream::restore(ChunkReader {
-        decoded_limit: network.then_some(NETWORK_DECODED_BYTES_MAX),
-        paths: paths.into_iter(),
-        current: None,
-    });
-    let restorer = read_restore_items(store, height, &mut stream)?;
-    stream.finish()?;
-    Ok(restorer.finish()?)
+    let height = snapshot.height;
+    let mut items =
+        SnapshotItems::from_chunks(dir, snapshot, network.then_some(NETWORK_DECODED_BYTES_MAX))?;
+    restore_items(store, height, || Ok(items.next_item()?))
 }
 
-fn snapshot_store_names(paths: Vec<PathBuf>) -> Result<BTreeSet<String>> {
-    let mut decoder = ItemStream::restore(ChunkReader {
-        decoded_limit: Some(NETWORK_DECODED_BYTES_MAX),
-        paths: paths.into_iter(),
-        current: None,
-    });
+fn snapshot_store_names(dir: &Path, snapshot: Snapshot) -> Result<BTreeSet<String>> {
+    let mut items = SnapshotItems::from_chunks(dir, snapshot, Some(NETWORK_DECODED_BYTES_MAX))?;
     let mut names = BTreeSet::new();
-    while let Some(item) = read_item(&mut decoder)? {
-        if let Some(Item::Store(store)) = item.item
+    while let Some(item) = items.next_item()? {
+        if let Item::Store(store) = item
             && !names.insert(store.name.clone())
         {
             return Err(Error::Decode(format!(
@@ -1134,7 +651,6 @@ fn snapshot_store_names(paths: Vec<PathBuf>) -> Result<BTreeSet<String>> {
             )));
         }
     }
-    decoder.finish()?;
     Ok(names)
 }
 
@@ -1161,11 +677,28 @@ fn list_dir(root: &Path) -> Result<Vec<Snapshot>> {
             let Ok(format_dir) = format_dir else {
                 continue;
             };
-            if let Ok(bytes) = fs::read(format_dir.path().join(METADATA_FILE)) {
-                let snapshot = proto::Snapshot::decode(bytes.as_slice())
-                    .map_err(|e| Error::InvalidMetadata(e.to_string()))?;
-                out.push(Snapshot::from_proto(snapshot));
+            if format_dir
+                .file_name()
+                .to_string_lossy()
+                .parse::<u32>()
+                .is_err()
+            {
+                continue;
             }
+            let path = format_dir.path().join(METADATA_FILE);
+            let snapshot = match reader::read_descriptor(&path) {
+                Ok(snapshot) => snapshot,
+                Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if height_dir.file_name() != snapshot.height.to_string().as_str()
+                || format_dir.file_name() != snapshot.format.to_string().as_str()
+            {
+                return Err(Error::InvalidMetadata(
+                    "snapshot directory does not match its metadata".into(),
+                ));
+            }
+            out.push(snapshot);
         }
     }
     out.sort_by(|a, b| b.height.cmp(&a.height).then(b.format.cmp(&a.format)));
@@ -1215,14 +748,6 @@ fn remove_incomplete(root: &Path) -> Result<()> {
         }
     }
     Ok(())
-}
-
-fn check_format(format: u32) -> Result<()> {
-    if format == CURRENT_FORMAT || format == FORMAT_V046 {
-        Ok(())
-    } else {
-        Err(Error::UnknownFormat(format))
-    }
 }
 
 /// The result of [`compare_dirs`].
@@ -1415,11 +940,12 @@ fn write_snapshot(
         fs::create_dir_all(dir)?;
         fs::write(dir.join(WRITING_FILE), [])?;
         let mut encoder = ZlibEncoder::new(
-            ChunkWriter::new(dir.to_path_buf(), chunk_size, Arc::clone(cancel)),
+            cosmos_sdk_snapshots::ChunkWriter::new(dir, chunk_size, cancel),
             Compression::new(COMPRESSION_LEVEL),
         );
         write_items(store, height, &mut encoder)?;
-        let (chunk_hashes, hash) = encoder.finish()?.finish()?;
+        let cosmos_sdk_snapshots::ChunkHashes { chunk_hashes, hash } =
+            encoder.finish()?.finish()?;
         let snapshot = Snapshot {
             height,
             format,
@@ -1429,7 +955,14 @@ fn write_snapshot(
             chunk_hashes,
         };
         let tmp = dir.join(format!("{METADATA_FILE}.tmp"));
-        fs::write(&tmp, snapshot.to_proto().encode_to_vec())?;
+        snapshot.validate()?;
+        let bytes = snapshot.to_proto().encode_to_vec();
+        if bytes.len() > METADATA_BYTES_MAX {
+            return Err(Error::InvalidMetadata(
+                "snapshot metadata exceeds limit".into(),
+            ));
+        }
+        fs::write(&tmp, bytes)?;
         fs::rename(tmp, dir.join(METADATA_FILE))?;
         fs::remove_file(dir.join(WRITING_FILE))?;
         Ok(snapshot)
@@ -1585,6 +1118,7 @@ mod tests {
         }
     }
 
+    /// Local and ABCI restores reach the same commit, including after a retry.
     #[test]
     fn create_list_load_and_restore_round_trip() {
         let src_db: Arc<dyn kvdb::KvBackend> = Arc::new(kvdb::MemBackend::new());
@@ -1648,6 +1182,60 @@ mod tests {
         );
     }
 
+    /// Per-chunk hashes alone cannot authorize a different aggregate digest.
+    #[test]
+    fn restore_checks_the_aggregate_before_commit_and_caps_served_files() {
+        let mut src = store(Arc::new(kvdb::MemBackend::new()));
+        fill(&mut src, 1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut manager = Manager::new(dir.path(), SnapshotOptions::default()).unwrap();
+        manager.set_chunk_size(256);
+        let mut snapshot = manager.create(&src, 1).unwrap();
+        assert!(snapshot.chunks > 1);
+        let mut dst = store(Arc::new(kvdb::MemBackend::new()));
+        snapshot.hash[0] ^= 1;
+        manager.begin_restore(snapshot.clone()).unwrap();
+        for index in 0..snapshot.chunks {
+            let chunk = manager
+                .load_chunk(1, CURRENT_FORMAT, index)
+                .unwrap()
+                .unwrap();
+            let result = manager.restore_chunk(&mut dst, &chunk);
+            if index + 1 == snapshot.chunks {
+                assert!(result.unwrap_err().to_string().contains("snapshot hash"));
+            } else {
+                assert!(result.unwrap().is_none());
+            }
+        }
+        assert_eq!(dst.version(), 0);
+        assert!(!manager.restoring());
+
+        let path = manager.snapshot_dir(1, CURRENT_FORMAT);
+        fs::write(
+            path.join(METADATA_FILE),
+            snapshot.to_proto().encode_to_vec(),
+        )
+        .unwrap();
+        let error = manager
+            .restore_local(&mut dst, 1, CURRENT_FORMAT)
+            .unwrap_err();
+        assert!(error.to_string().contains("snapshot hash"));
+        assert_eq!(dst.version(), 0);
+
+        let file = fs::File::create(path.join("0")).unwrap();
+        file.set_len(u64::try_from(CHUNK_SIZE).unwrap() + 1)
+            .unwrap();
+        assert!(manager.reader().load_chunk(1, CURRENT_FORMAT, 0).is_err());
+        assert!(
+            manager
+                .reader()
+                .load_chunk(1, CURRENT_FORMAT, snapshot.chunks)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// An upgrade can add or remove a store without changing the app version.
     #[test]
     fn restore_selects_optional_stores_from_the_snapshot_stream() {
         fn restore(
@@ -1698,6 +1286,7 @@ mod tests {
         assert!(destination.get_store("zempty").is_err());
     }
 
+    /// A multichunk stream round trips and only supported offers start a restore.
     #[test]
     fn multi_chunk_streams_and_metadata_validation() {
         // Incompressible values force several chunks.
@@ -1851,6 +1440,17 @@ mod tests {
         let with = |extra: &[u8]| {
             let mut bytes = original.clone();
             bytes.extend_from_slice(extra);
+            // Keep the descriptor consistent so this test exercises the
+            // trailer check independently of file integrity checks.
+            assert_eq!(snap.chunks, 1);
+            let mut updated = snap.clone();
+            updated.hash = hash::sha256(&bytes).to_vec();
+            updated.chunk_hashes[0].clone_from(&updated.hash);
+            fs::write(
+                chunk_dir.join(METADATA_FILE),
+                updated.to_proto().encode_to_vec(),
+            )
+            .unwrap();
             std::fs::write(&last, bytes).unwrap();
         };
         let restore = |m: &Manager| {

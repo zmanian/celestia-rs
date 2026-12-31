@@ -149,20 +149,7 @@ fn is_tag_rune(c: char) -> bool {
 }
 
 fn is_first_tag_rune(c: char) -> bool {
-    if c.is_ascii() {
-        return c == '_' || c.is_ascii_alphanumeric();
-    }
-    // Go accepts Unicode Letter and Decimal_Number. An odd count of range
-    // boundaries at or below the code point places it inside a member range.
-    let boundaries = crate::query_tag_ranges::BOUNDARIES;
-    boundaries.partition_point(|&boundary| boundary <= u32::from(c)) % 2 == 1
-}
-
-fn is_go_space(c: char) -> bool {
-    matches!(
-        c,
-        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{85}' | '\u{a0}'
-    ) || (!c.is_ascii() && c.is_whitespace())
+    c == '_' || gostr::is_letter(c) || gostr::is_digit(c)
 }
 
 impl<'a> Scanner<'a> {
@@ -208,7 +195,7 @@ impl<'a> Scanner<'a> {
             let Some(ch) = self.rune() else {
                 return Ok(false);
             };
-            if is_go_space(ch) {
+            if gostr::is_space(ch) {
                 self.pos = self.end;
                 continue;
             }
@@ -871,7 +858,7 @@ fn digits_n(s: &[u8], i: usize, n: usize) -> Option<i64> {
 }
 
 fn quote_go(s: &str) -> String {
-    crate::json::quote(s)
+    go_compat_time::quote_parse_input(s.as_bytes())
 }
 
 /// `time.Parse("2006-01-02", s)`; returns (year, unix nanos) or Go's error
@@ -1053,6 +1040,15 @@ mod tests {
         );
     }
 
+    // The Go time parser escapes every non-ASCII byte, even in valid UTF-8.
+    #[test]
+    fn go_decoder_time_error_quotes_each_input_byte() {
+        assert_eq!(
+            parse_date_detailed("<é>\n").unwrap_err(),
+            r#"parsing time "<\xc3\xa9>\x0a" as "2006-01-02": cannot parse "<\xc3\xa9>\x0a" as "2006""#
+        );
+    }
+
     #[test]
     fn event_tags_follow_go_unicode_categories() {
         // Devanagari decimal digit one, then Roman numeral one (category Nl)
@@ -1061,6 +1057,12 @@ mod tests {
         assert!(Query::new("tx.height१ EXISTS").is_ok());
         assert!(Query::new("tx.heightⅠ EXISTS").is_err());
         assert!(Query::new("tx.heightा EXISTS").is_err());
+        // The pinned Go tables include Kawi digits but exclude Unicode 16
+        // additions. Whitespace separates a tag from its operator.
+        assert!(Query::new("\u{11f50}.amount\u{00a0}EXISTS").is_ok());
+        assert!(Query::new("tx.\u{1c89} EXISTS").is_err());
+        assert!(Query::new("tx.\u{10d40} EXISTS").is_err());
+        assert!(Query::new("tx.height\u{200b}EXISTS").is_err());
     }
 
     #[test]

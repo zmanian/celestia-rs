@@ -182,39 +182,14 @@ fn hex_plain(s: &str) -> QResult<HexAddress> {
 
 /// Go `strconv.Quote` (`%q`) for the strings these handlers echo.
 fn go_quote(s: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::from("\"");
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\t' => out.push_str("\\t"),
-            '\r' => out.push_str("\\r"),
-            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                let _ = write!(out, "\\x{:02x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
+    gostr::quote(s)
 }
 
 /// `strconv.ParseUint(s, 10, 32)` with Go's error string.
 fn parse_u32(s: &str) -> QResult<u32> {
-    let reason = if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        "invalid syntax"
-    } else {
-        match s.parse::<u64>() {
-            Ok(v) if u32::try_from(v).is_ok() => return Ok(u32::try_from(v).unwrap_or_default()),
-            _ => "value out of range",
-        }
-    };
-    Err(QueryError::Plain(format!(
-        "strconv.ParseUint: parsing {}: {reason}",
-        go_quote(s)
-    )))
+    let number = go_compat_strconv::parse_uint(&gostr::to_go_bytes(s), 10, 32)
+        .map_err(|error| QueryError::Plain(error.to_string()))?;
+    u32::try_from(number).map_err(|error| QueryError::Plain(error.to_string()))
 }
 
 fn u64_be(v: u64) -> [u8; 8] {
@@ -1067,6 +1042,40 @@ mod tests {
     }
 
     #[test]
+    fn hex_address_error_omits_nonprintable_byte() {
+        // The pinned hyperlane-cosmos v1.3.3 util.DecodeHexAddress checks
+        // the byte length first, then returns encoding/hex.DecodeString's error.
+        let address = format!("0x{}\n", "0".repeat(63));
+        assert_eq!(
+            hex_plain(&address).map_err(|err| err.go_error_string()),
+            Err("encoding/hex: invalid byte: U+000A".into())
+        );
+        assert_eq!(
+            hex_plain("0x\n").map_err(|err| err.go_error_string()),
+            Err("invalid hex address length".into())
+        );
+    }
+
+    /// The generated request uses prost-gostr. Its carrier distinguishes a
+    /// reserved Unicode scalar from an invalid byte with the same marker.
+    #[test]
+    fn query_diagnostics_preserve_wire_bytes() {
+        for (wire, quoted) in [
+            (&b"\x22\x01\xff"[..], r#""\xff""#),
+            (&b"\x22\x04\xf4\x8f\xbf\xbf"[..], r#""\U0010ffff""#),
+        ] {
+            let req: corepb::QueryVerifyDryRunRequest = crate::decode_request(wire).unwrap();
+            assert_eq!(go_quote(&req.gas_limit), quoted);
+            assert_eq!(
+                parse_u32(&req.gas_limit).map_err(|e| e.go_error_string()),
+                Err(format!(
+                    "strconv.ParseUint: parsing {quoted}: invalid syntax"
+                ))
+            );
+        }
+    }
+
+    #[test]
     fn go_strings() {
         assert_eq!(go_quote("a\"b"), "\"a\\\"b\"");
         assert_eq!(
@@ -1074,6 +1083,12 @@ mod tests {
             Err("strconv.ParseUint: parsing \"x\": invalid syntax".into())
         );
         assert_eq!(parse_u32("7").ok(), Some(7));
+        assert_eq!(parse_u32("4294967295").ok(), Some(u32::MAX));
+        assert_eq!(
+            parse_u32("4294967296x").map_err(|e| e.go_error_string()),
+            Err(r#"strconv.ParseUint: parsing "4294967296x": value out of range"#.into())
+        );
+        assert_eq!(go_quote("\u{7}"), r#""\a""#);
         assert!(decode_hex_address("0x00").is_err());
     }
 

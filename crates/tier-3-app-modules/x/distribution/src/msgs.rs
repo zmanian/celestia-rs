@@ -170,7 +170,7 @@ pub fn handle_deposit_validator_rewards_pool(
     keeper::allocate_tokens_to_validator(ctx, &v, &reward)?;
     if !v.tokens.is_zero() {
         let cur = store::get_current(ctx, &val)?;
-        let hist = store::get_historical(ctx, &val, cur.period.wrapping_sub(1))?;
+        let hist = store::historical_for_keeper(ctx, &val, cur.period.wrapping_sub(1))?;
         if !hist.cumulative_reward_ratio.is_zero() {
             sdk::error::recover(|| hist.cumulative_reward_ratio.add(&cur.rewards)).map_err(
                 |e| {

@@ -3,30 +3,39 @@
 use celestia_proto::cosmos::bank::v1beta1::{
     Input, MsgMultiSend, MsgMultiSendResponse, MsgSend, MsgSendResponse, Output,
 };
-use sdk::coins::Coins;
+use sdk::coins::{CoinTotals, Coins};
 use sdk::error::sdk as errs;
 use sdk::event::event;
+use sdk::version::SdkVersion;
 use sdk::{Context, Result, SdkError};
 
 use crate::{STORE_KEY, add_coins, get_params, is_blocked, send_coins, sub_unlocked_coins};
 
 /// `x/bank` codespace errors.
 pub mod errors {
+    use cosmos_sdk_coins::bank::MultiSendError;
     use sdk::SdkError;
+
+    pub(super) fn multi_send(error: MultiSendError) -> SdkError {
+        match error.code() {
+            Some(code) => SdkError::new("bank", code, error.to_string()),
+            None => sdk::error::go_panic(error.to_string()),
+        }
+    }
     /// `ErrNoInputs`.
     #[must_use]
     pub fn no_inputs() -> SdkError {
-        SdkError::new("bank", 2, "no inputs to send transaction")
+        multi_send(MultiSendError::NoInputs)
     }
     /// `ErrNoOutputs`.
     #[must_use]
     pub fn no_outputs() -> SdkError {
-        SdkError::new("bank", 3, "no outputs to send transaction")
+        multi_send(MultiSendError::NoOutputs)
     }
     /// `ErrInputOutputMismatch`.
     #[must_use]
     pub fn input_output_mismatch() -> SdkError {
-        SdkError::new("bank", 4, "sum inputs != sum outputs")
+        multi_send(MultiSendError::Mismatch)
     }
     /// `ErrSendDisabled`.
     #[must_use]
@@ -40,7 +49,7 @@ pub mod errors {
     /// `ErrMultipleSenders`.
     #[must_use]
     pub fn multiple_senders() -> SdkError {
-        SdkError::new("bank", 9, "multiple senders not allowed")
+        multi_send(MultiSendError::MultipleSenders)
     }
 }
 
@@ -55,24 +64,37 @@ fn all_positive(c: &Coins) -> bool {
     !c.is_empty() && c.iter().all(|c| c.amount.is_positive())
 }
 
-/// `IsSendEnabledCoins`.
+/// `IsSendEnabledCoins`. Version 0.46 reads each denomination from the
+/// parameter list. Later releases read a default and individual overrides.
 pub fn is_send_enabled_coins(ctx: &mut Context<'_>, coins: &Coins) -> Result<()> {
-    if coins.is_empty() {
-        return Ok(());
-    }
-    let default = get_params(ctx)?.default_send_enabled;
-    for c in coins {
-        let key = sdk::codec::key(&[&[0x04], &gostr::to_go_bytes(&c.denom)]);
-        let enabled = if ctx.has(STORE_KEY, &key)? {
-            // BoolValue proto: empty = false.
-            ctx.get(STORE_KEY, &key)?
-                .is_some_and(|v| v.last() == Some(&1))
-        } else {
-            default
-        };
-        if !enabled {
-            return Err(errors::send_disabled(&c.denom));
-        }
+    let disabled = cosmos_sdk_coins::bank::first_disabled_for(
+        ctx.sdk_version(),
+        ctx,
+        coins.iter().map(|c| c.denom.as_str()),
+        |ctx, lookup| {
+            let params = get_params(ctx)?;
+            #[expect(deprecated, reason = "v0.46 uses the per-denomination parameter list")]
+            let entries = params
+                .send_enabled
+                .iter()
+                .map(|entry| (entry.denom.as_str(), entry.enabled));
+            Ok::<_, sdk::SdkError>(lookup.resolve(params.default_send_enabled, entries))
+        },
+        |ctx, denom| {
+            let key = crate::denom_key(crate::SEND_ENABLED, denom);
+            // Go charges Has even on a miss. Get is only metered for a
+            // present entry, including the empty encoding of false.
+            if !ctx.has(STORE_KEY, &key)? {
+                return Ok(None);
+            }
+            let enabled = ctx
+                .get(STORE_KEY, &key)?
+                .is_some_and(|v| v.last() == Some(&1));
+            Ok(Some(enabled))
+        },
+    )?;
+    if let Some(denom) = disabled {
+        return Err(errors::send_disabled(denom));
     }
     Ok(())
 }
@@ -96,9 +118,7 @@ pub fn handle_send(ctx: &mut Context<'_>, msg: &MsgSend) -> Result<MsgSendRespon
 /// `if !coins.IsValid() || !coins.IsAllPositive()` on the coins as Go
 /// decoded them: a nil amount `Validate` reaches panics (`Sign` of a nil
 /// `big.Int`), the error carries `Coins.String()` of the raw coins.
-pub(crate) fn valid_raw_coins(
-    coins: &[celestia_proto::cosmos::base::v1beta1::Coin],
-) -> Result<Coins> {
+pub fn valid_raw_coins(coins: &[celestia_proto::cosmos::base::v1beta1::Coin]) -> Result<Coins> {
     if !sdk::coins::raw_coins_is_valid(coins)? || coins.is_empty() {
         return Err(errs::invalid_coins("").wrap(sdk::coins::raw_coins_string(coins)));
     }
@@ -121,45 +141,102 @@ fn validate_output(o: &Output) -> Result<Coins> {
     valid_raw_coins(&o.coins)
 }
 
+/// Check the message shape before decoding any address or amount.
+/// The v0.46 keeper accepts more than one sender.
+pub fn validate_multi_send_counts(sdk: SdkVersion, msg: &MsgMultiSend) -> Result<()> {
+    cosmos_sdk_coins::bank::check_multi_send_counts(sdk, msg.inputs.len(), msg.outputs.len())
+        .map_err(errors::multi_send)
+}
+
+/// Accumulate a side in message order. An overflow must surface before
+/// the validation error of any later party.
+fn sum_parties(parties: impl Iterator<Item = Result<Coins>>) -> Result<CoinTotals> {
+    let mut sum = CoinTotals::default();
+    for party in parties {
+        for coin in party?.0 {
+            sum.add(coin.denom, coin.amount)
+                .map_err(sdk::coins::add_panic)?;
+        }
+    }
+    Ok(sum)
+}
+
+/// Check party addresses, raw coin lists and total conservation. The
+/// keeper can run this without repeating message-level count checks.
+pub fn validate_multi_send_totals(
+    sdk: SdkVersion,
+    inputs: &[Input],
+    outputs: &[Output],
+) -> Result<()> {
+    let sent = sum_parties(inputs.iter().map(validate_input))?;
+    let received = sum_parties(outputs.iter().map(validate_output))?;
+    cosmos_sdk_coins::bank::check_multi_send_totals(sdk, sent, received).map_err(errors::multi_send)
+}
+
 /// `types.ValidateInputOutputs`.
 pub fn validate_input_outputs(input: &Input, outputs: &[Output]) -> Result<()> {
-    let total_in = validate_input(input)?;
-    let mut total_out = Coins::new();
-    for o in outputs {
-        total_out = total_out.add(&validate_output(o)?)?;
-    }
-    if total_in != total_out {
-        return Err(errors::input_output_mismatch());
-    }
-    Ok(())
+    validate_multi_send_totals(
+        sdk::version::sdk_version(0),
+        std::slice::from_ref(input),
+        outputs,
+    )
 }
 
 /// `InputOutputCoins`.
 pub fn input_output_coins(ctx: &mut Context<'_>, input: &Input, outputs: &[Output]) -> Result<()> {
-    validate_input_outputs(input, outputs)?;
-    let in_addr = x_auth::parse_bech32(&input.address)?;
-    sub_unlocked_coins(ctx, &in_addr, &Coins::from_proto(&input.coins)?)?;
-    ctx.events
-        .emit(event("message", [("sender", input.address.clone())]));
-    for out in outputs {
-        let out_addr = x_auth::parse_bech32(&out.address)?;
-        sdk::frozen::check_send(ctx, &in_addr, &out_addr)?;
-        let coins = Coins::from_proto(&out.coins)?;
-        add_coins(ctx, &out_addr, &coins)?;
-        ctx.events.emit(event(
-            "transfer",
-            [
-                ("recipient", x_auth::bech32(&out_addr)?),
-                ("sender", input.address.clone()),
-                ("amount", coins.to_string()),
-            ],
-        ));
-        if !x_auth::has_account(ctx, &out_addr)? {
-            let acc = x_auth::new_account_with_address(ctx, &out_addr)?;
-            x_auth::set_account(ctx, &acc)?;
+    validate_multi_send_totals(ctx.sdk_version(), std::slice::from_ref(input), outputs)?;
+    send_validated(ctx, input, outputs)
+}
+
+/// Validation and send flags precede all keeper mutations. The SDK
+/// determines whether recipient accounts are created before the debit.
+fn send_validated(ctx: &mut Context<'_>, input: &Input, outputs: &[Output]) -> Result<()> {
+    use cosmos_sdk_coins::bank::{MultiSendStep, RecipientText, multi_send};
+
+    let sender = x_auth::parse_bech32(&input.address)?;
+    let sdk = ctx.sdk_version();
+    multi_send(sdk, outputs, |step| {
+        match step {
+            MultiSendStep::BeforeSend(_) => {
+                // This adapter only supports the Celestia and upstream keepers.
+                return Err(errs::logic("Osmosis bank hooks unavailable"));
+            }
+            MultiSendStep::Debit => {
+                sub_unlocked_coins(ctx, &sender, &Coins::from_proto(&input.coins)?)?;
+            }
+            MultiSendStep::Message => {
+                ctx.events
+                    .emit(event("message", [("sender", input.address.clone())]));
+            }
+            MultiSendStep::Restrict(out) => {
+                if matches!(sdk, SdkVersion::Celestia(_)) && sdk::frozen::active(ctx) {
+                    sdk::frozen::check_send(ctx, &sender, &x_auth::parse_bech32(&out.address)?)?;
+                }
+            }
+            MultiSendStep::EnsureAccount(out) => {
+                let addr = x_auth::parse_bech32(&out.address)?;
+                crate::ensure_account(ctx, &addr)?;
+            }
+            MultiSendStep::Transfer(out, spelling) => {
+                let addr = x_auth::parse_bech32(&out.address)?;
+                let coins = Coins::from_proto(&out.coins)?;
+                add_coins(ctx, &addr, &coins)?;
+                let recipient = match spelling {
+                    RecipientText::Original => out.address.clone(),
+                    RecipientText::Canonical => x_auth::bech32(&addr)?,
+                };
+                ctx.events.emit(event(
+                    "transfer",
+                    [
+                        ("recipient", recipient),
+                        ("sender", input.address.clone()),
+                        ("amount", coins.to_string()),
+                    ],
+                ));
+            }
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// `MsgMultiSend`.
@@ -167,19 +244,15 @@ pub fn handle_multi_send(
     ctx: &mut Context<'_>,
     msg: &MsgMultiSend,
 ) -> Result<MsgMultiSendResponse> {
-    if msg.inputs.is_empty() {
-        return Err(errors::no_inputs());
-    }
-    if msg.inputs.len() != 1 {
+    let sdk = ctx.sdk_version();
+    validate_multi_send_counts(sdk, msg)?;
+    // The v0.46 handler debits each input in the legacy router. Never
+    // pass multiple senders to the single-debit keeper.
+    let [input] = msg.inputs.as_slice() else {
         return Err(errors::multiple_senders());
-    }
-    if msg.outputs.is_empty() {
-        return Err(errors::no_outputs());
-    }
-    validate_input_outputs(&msg.inputs[0], &msg.outputs)?;
-    for i in &msg.inputs {
-        is_send_enabled_coins(ctx, &Coins::from_proto(&i.coins)?)?;
-    }
+    };
+    validate_multi_send_totals(sdk, &msg.inputs, &msg.outputs)?;
+    is_send_enabled_coins(ctx, &Coins::from_proto(&input.coins)?)?;
     for o in &msg.outputs {
         let a = x_auth::parse_bech32(&o.address)?;
         if is_blocked(&a) {
@@ -189,7 +262,7 @@ pub fn handle_multi_send(
             )));
         }
     }
-    input_output_coins(ctx, &msg.inputs[0], &msg.outputs)?;
+    send_validated(ctx, input, &msg.outputs)?;
     Ok(MsgMultiSendResponse {})
 }
 
@@ -269,10 +342,7 @@ pub fn handle_set_send_enabled(
         crate::set_send_enabled(ctx, &se.denom, se.enabled)?;
     }
     for denom in &msg.use_default_for {
-        ctx.delete(
-            STORE_KEY,
-            &sdk::codec::key(&[&[0x04], &gostr::to_go_bytes(denom)]),
-        )?;
+        ctx.delete(STORE_KEY, &crate::denom_key(crate::SEND_ENABLED, denom))?;
     }
     Ok(celestia_proto::cosmos::bank::v1beta1::MsgSetSendEnabledResponse {})
 }
@@ -282,6 +352,52 @@ mod tests {
     use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
 
     use super::*;
+
+    /// The Celestia keeper spends once, emits the sender and keeps
+    /// both transfer events when two outputs name the same account.
+    #[test]
+    fn multisend_keeps_debit_first_and_canonical_recipient_text() -> Result<()> {
+        use sdk::coins::Coin;
+        use sdk::{ExecMode, Header, Kind, MultiStore};
+
+        let mut stores = MultiStore::new();
+        stores.mount(STORE_KEY, Kind::Iavl)?;
+        stores.mount(x_auth::STORE_KEY, Kind::Iavl)?;
+        let ctx = &mut Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+        let from = [1; 20];
+        let to = [2; 20];
+        let address = x_auth::bech32(&to)?;
+        let input = Input {
+            address: x_auth::bech32(&from)?,
+            coins: vec![Coin::new("utia", 4).to_proto()],
+        };
+        let output = Output {
+            address: address.to_ascii_uppercase(),
+            coins: vec![Coin::new("utia", 2).to_proto()],
+        };
+        crate::set_balance(ctx, &from, &Coin::new("utia", 4))?;
+        ctx.events.take();
+        input_output_coins(ctx, &input, &[output.clone(), output])?;
+        let events = ctx.events.take();
+        let kinds: Vec<_> = events.iter().map(|event| event.r#type.as_str()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "coin_spent",
+                "message",
+                "coin_received",
+                "transfer",
+                "coin_received",
+                "transfer"
+            ]
+        );
+        for index in [3, 5] {
+            assert_eq!(events[index].attributes[0].value, address);
+        }
+        assert!(x_auth::has_account(ctx, &to)?);
+        assert_eq!(crate::get_balance(ctx, &to, "utia")?, Coin::new("utia", 4));
+        Ok(())
+    }
 
     /// cosmos-sdk v0.46 and v0.50 register `ErrSendDisabled` as `send
     /// transactions are disabled`; a passed proposal's bank send stores the
@@ -321,5 +437,6 @@ mod tests {
         ];
         let e = validate_input_outputs(&input, &outputs).unwrap_err();
         assert!(e.is_panic(), "{e:?}");
+        assert_eq!(e.log, "integer overflow");
     }
 }

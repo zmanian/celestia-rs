@@ -1,6 +1,7 @@
 //! Signature decorators (cosmos-sdk `x/auth/ante/sigverify.go`).
 
 use base64::Engine as _;
+use cosmos_sdk_gas::ante::{Key, SignatureCosts, SignatureError, charge_signature};
 use prost::Message;
 use sdk::Context;
 use sdk::error::sdk as errs;
@@ -234,24 +235,25 @@ fn consume_sig_gas(
     data: Option<&SigData>,
     params: &celestia_proto::cosmos::auth::v1beta1::Params,
 ) -> R<()> {
-    match pk {
-        Some(PubKey::Ed25519(_)) => {
-            consume_gas(ctx, params.sig_verify_cost_ed25519, "ante verify: ed25519")?;
-            if crate::is_sdk_v053() {
-                return Ok(());
+    let mut charge = |key| {
+        let costs = SignatureCosts {
+            ed25519: params.sig_verify_cost_ed25519,
+            secp256k1: params.sig_verify_cost_secp256k1,
+        };
+        charge_signature(ctx.sdk_version(), key, costs, |gas, label| {
+            consume_gas(ctx, gas, label)
+        })
+        .map_err(|error| match error {
+            SignatureError::Charge(error) => error,
+            SignatureError::UnsupportedEd25519 => {
+                errs::invalid_pub_key("ED25519 public keys are unsupported").into()
             }
-            Err(errs::invalid_pub_key("ED25519 public keys are unsupported").into())
-        }
-        Some(PubKey::Secp256k1(_)) => consume_gas(
-            ctx,
-            params.sig_verify_cost_secp256k1,
-            "ante verify: secp256k1",
-        ),
-        Some(PubKey::Secp256r1(_)) => consume_gas(
-            ctx,
-            params.sig_verify_cost_secp256k1 / 2,
-            "ante verify: secp256r1",
-        ),
+        })
+    };
+    match pk {
+        Some(PubKey::Ed25519(_)) => charge(Key::Ed25519),
+        Some(PubKey::Secp256k1(_)) => charge(Key::Secp256k1),
+        Some(PubKey::Secp256r1(_)) => charge(Key::Secp256r1),
         Some(PubKey::Multisig { keys, .. }) => {
             let Some(SigData::Multi {
                 bitarray,
@@ -284,9 +286,11 @@ fn consume_sig_gas(
                     let log = format!("signature size is incorrect {}", signatures.len());
                     return Err(internal(log).into());
                 }
-                let sub_pk = idx(keys, usize::try_from(i).unwrap_or(usize::MAX))?.clone();
-                let sub_sig = idx(signatures, sig_index)?.clone();
-                consume_sig_gas(ctx, Some(&sub_pk), sub_sig.as_ref(), params)?;
+                // The signature subtree may be deeper than the key subtree.
+                // Never recurse into it via a derived Clone.
+                let sub_pk = idx(keys, usize::try_from(i).unwrap_or(usize::MAX))?;
+                let sub_sig = idx(signatures, sig_index)?;
+                consume_sig_gas(ctx, Some(sub_pk), sub_sig.as_ref(), params)?;
                 sig_index += 1;
             }
             Ok(())
@@ -313,13 +317,11 @@ pub fn sig_gas_consume(ctx: &mut Context<'_>, tx: &Tx, simulate: bool) -> R<()> 
 
 /// `OnlyLegacyAminoSigners`.
 fn only_legacy_amino_signers(data: Option<&SigData>) -> bool {
-    match data {
+    txview::signature_nodes(data).all(|node| match node {
         Some(SigData::Single { mode, .. }) => *mode == signing::SIGN_MODE_LEGACY_AMINO_JSON,
-        Some(SigData::Multi { signatures, .. }) => signatures
-            .iter()
-            .all(|s| only_legacy_amino_signers(s.as_ref())),
+        Some(SigData::Multi { .. }) => true,
         None => false,
-    }
+    })
 }
 
 /// `SigVerificationDecorator` (no verification on ReCheckTx or simulation).

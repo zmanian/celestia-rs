@@ -1,6 +1,7 @@
 //! go-amino binary: port of `binary-decode.go` / `binary-encode.go`
 //! (including the consumed-byte counts its error messages report).
 
+use go_compat_binary::encoded_uvarint_len as uvarint_size;
 use num_bigint::BigInt;
 
 use crate::schema::{Kind, Schema, Special};
@@ -26,22 +27,13 @@ fn go_err(s: impl Into<String>) -> Error {
 
 /// Go `binary.Uvarint`: value and byte count (0: too short, <0: overflow).
 fn uvarint(buf: &[u8]) -> (u64, isize) {
-    let mut x = 0u64;
-    let mut s = 0u32;
-    for (i, &b) in buf.iter().enumerate() {
-        if i == 10 {
-            return (0, -11);
+    match go_compat_binary::uvarint(buf) {
+        Ok((value, len)) => (value, isize::try_from(len).unwrap_or(0)),
+        Err(go_compat_binary::DecodeError::Incomplete) => (0, 0),
+        Err(go_compat_binary::DecodeError::Overflow { bytes_read }) => {
+            (0, -isize::try_from(bytes_read).unwrap_or(0))
         }
-        if b < 0x80 {
-            if i == 9 && b > 1 {
-                return (0, -10);
-            }
-            return (x | u64::from(b) << s, isize::try_from(i + 1).unwrap_or(0));
-        }
-        x |= u64::from(b & 0x7f) << s;
-        s += 7;
     }
-    (0, 0)
 }
 
 /// go-amino `DecodeUvarint`.
@@ -54,24 +46,8 @@ fn decode_uvarint(bz: &[u8]) -> (u64, usize, Option<Error>) {
     }
 }
 
-fn uvarint_size(u: u64) -> usize {
-    if u == 0 {
-        1
-    } else {
-        (64 - u.leading_zeros() as usize).div_ceil(7)
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "keeps the low byte of each group, as Go's byte(x) in binary.PutUvarint"
-)]
-pub(crate) fn put_uvarint(out: &mut Vec<u8>, mut u: u64) {
-    while u >= 0x80 {
-        out.push((u as u8) | 0x80);
-        u >>= 7;
-    }
-    out.push(u as u8);
+pub(crate) fn put_uvarint(out: &mut Vec<u8>, value: u64) {
+    out.extend(go_compat_binary::uvarint_bytes(value));
 }
 
 fn put_bytes(out: &mut Vec<u8>, b: &[u8]) {

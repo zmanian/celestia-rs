@@ -6,20 +6,24 @@ use celestia_proto::Any;
 use celestia_proto::cosmos::gov::v1::{
     Deposit, Params, Proposal, ProposalStatus, TallyResult, Vote, WeightedVoteOption,
 };
+use cosmos_sdk_coins::governance::{self, CancelError, ChargeDestination, DepositRule};
+use cosmos_sdk_store::governance as keys;
+use cosmos_sdk_types::governance::{LengthError, Limits};
 use math::LegacyDec;
 use prost::Message;
 use sdk::address::undefined;
-use sdk::coins::{Coin, Coins, math_err};
+use sdk::coins::{Coin, CoinTotals, Coins, add_panic, math_err};
 use sdk::error::sdk as sdkerr;
 use sdk::event::event;
 use sdk::time::add_duration;
+use sdk::version::SdkVersion;
 use sdk::{Context, Result};
 
 use crate::errors;
 use crate::{
-    ACTIVE_QUEUE_PREFIX, DEPOSITS_PREFIX, INACTIVE_QUEUE_PREFIX, MODULE_NAME, PROPOSALS_PREFIX,
-    STORE_KEY, VOTES_PREFIX, VOTING_PERIOD_PROPOSAL_PREFIX, get_params, insert_queue,
-    peek_proposal_id, queue_key, set_proposal, set_proposal_id,
+    ACTIVE_QUEUE_PREFIX, INACTIVE_QUEUE_PREFIX, MODULE_NAME, STORE_KEY,
+    VOTING_PERIOD_PROPOSAL_PREFIX, get_params, insert_queue, peek_proposal_id, queue_key,
+    set_proposal, set_proposal_id,
 };
 
 /// `types.DefaultConfig().MaxMetadataLen`.
@@ -43,24 +47,8 @@ fn max_metadata_len() -> usize {
     *METADATA_LIMIT.get_or_init(|| MAX_METADATA_LEN)
 }
 
-static KEEPS_ERROR_TEXTS: OnceLock<bool> = OnceLock::new();
-
-/// Sets whether proposals of this process that fail are stored with the whole
-/// text of the error, as in cosmos-sdk, at any app version. For programs that
-/// run another chain with this crate; call it at startup.
-///
-/// # Errors
-///
-/// Returns the value in force if it is already set, or already used, and
-/// different.
-pub fn set_keeps_error_texts(new: bool) -> std::result::Result<(), bool> {
-    let current = *KEEPS_ERROR_TEXTS.get_or_init(|| new);
-    if current == new { Ok(()) } else { Err(current) }
-}
-
-pub(crate) fn keeps_error_texts() -> bool {
-    *KEEPS_ERROR_TEXTS.get_or_init(|| false)
-}
+pub(crate) use sdk::version::is_sdk_v053 as keeps_error_texts;
+pub use sdk::version::set_sdk_v053 as set_keeps_error_texts;
 
 pub use sdk::router::MsgRouter;
 
@@ -68,15 +56,9 @@ pub(crate) fn decode<M: Message + Default>(bz: &[u8]) -> Result<M> {
     M::decode(bz).map_err(|e| undefined(e.to_string()))
 }
 
-fn id_key(prefix: u8, id: u64) -> Vec<u8> {
-    let mut k = vec![prefix];
-    k.extend_from_slice(&id.to_be_bytes());
-    k
-}
-
 /// `Proposals.Get` (`Ok(None)` is `collections.ErrNotFound`).
 pub fn get_proposal(ctx: &mut Context<'_>, id: u64) -> Result<Option<Proposal>> {
-    ctx.get(STORE_KEY, &id_key(PROPOSALS_PREFIX, id))?
+    ctx.get(STORE_KEY, &keys::proposal(id))?
         .map(|b| decode(&b))
         .transpose()
 }
@@ -103,20 +85,19 @@ pub fn module_address() -> Vec<u8> {
     x_auth::module_address(MODULE_NAME)
 }
 
-fn assert_metadata_length(metadata: &str) -> Result<()> {
-    let len = gostr::go_len(metadata);
-    if !metadata.is_empty() && len > max_metadata_len() {
-        return Err(errors::metadata_too_long().wrap(format!("got metadata with length {len}")));
-    }
-    Ok(())
+fn limits(ctx: &Context<'_>) -> Limits {
+    Limits::new(ctx.sdk_version(), max_metadata_len())
 }
 
-fn assert_summary_length(summary: &str) -> Result<()> {
-    let len = gostr::go_len(summary);
-    if !summary.is_empty() && len > 40 * max_metadata_len() {
-        return Err(errors::summary_too_long().wrap(format!("got summary with length {len}")));
+fn length_error(error: LengthError) -> sdk::SdkError {
+    match error {
+        LengthError::Metadata(len) => {
+            errors::metadata_too_long().wrap(format!("got metadata with length {len}"))
+        }
+        LengthError::Summary(len) => {
+            errors::summary_too_long().wrap(format!("got summary with length {len}"))
+        }
     }
-    Ok(())
 }
 
 /// Signer address bytes of a message (`GetMsgV1Signers`).
@@ -150,9 +131,13 @@ pub fn submit_proposal(
     proposer: &[u8],
     expedited: bool,
 ) -> Result<Proposal> {
-    assert_metadata_length(metadata)?;
-    assert_summary_length(summary)?;
-    assert_metadata_length(title)?;
+    limits(ctx)
+        .check_proposal(
+            gostr::go_len(metadata),
+            gostr::go_len(title),
+            gostr::go_len(summary),
+        )
+        .map_err(length_error)?;
 
     let mut msgs_str = String::new();
     for msg in messages {
@@ -244,20 +229,22 @@ pub fn min_deposit(p: &Proposal, params: &Params) -> Result<Coins> {
     })
 }
 
+fn parts(coins: &Coins) -> impl Iterator<Item = (&str, &math::Int)> {
+    coins.iter().map(|c| (c.denom.as_str(), &c.amount))
+}
+
 /// `validateDepositDenom`.
-pub fn validate_deposit_denom(params: &Params, amount: &Coins) -> Result<()> {
-    let denoms: Vec<&str> = params
-        .min_deposit
-        .iter()
-        .map(|c| c.denom.as_str())
-        .collect();
-    for c in amount {
-        if !denoms.contains(&c.denom.as_str()) {
-            return Err(errors::invalid_deposit_denom().wrap(format!(
-                "deposited {amount}, but gov accepts only the following denom(s): [{}]",
-                denoms.join(" ")
-            )));
-        }
+pub fn validate_deposit_denom(sdk: SdkVersion, params: &Params, amount: &Coins) -> Result<()> {
+    let allowed = params.min_deposit.iter().map(|c| c.denom.as_str());
+    if !governance::deposit_denoms_allowed(
+        sdk,
+        allowed.clone(),
+        amount.iter().map(|c| c.denom.as_str()),
+    ) {
+        return Err(errors::invalid_deposit_denom().wrap(format!(
+            "deposited {amount}, but gov accepts only the following denom(s): [{}]",
+            allowed.collect::<Vec<_>>().join(" ")
+        )));
     }
     Ok(())
 }
@@ -265,13 +252,16 @@ pub fn validate_deposit_denom(params: &Params, amount: &Coins) -> Result<()> {
 /// Go `Coins.IsAllGTE`.
 #[must_use]
 pub fn is_all_gte(a: &Coins, b: &Coins) -> bool {
-    if b.is_empty() {
-        return true;
-    }
-    if a.is_empty() {
-        return false;
-    }
-    b.iter().all(|c| c.amount <= a.amount_of(&c.denom))
+    governance::is_all_gte(parts(a), parts(b))
+}
+
+fn thresholds(required: Vec<(&str, math::Int)>) -> Coins {
+    Coins(
+        required
+            .into_iter()
+            .map(|(d, n)| Coin::with_amount(d, n))
+            .collect(),
+    )
 }
 
 /// Parses a `LegacyDec` param string (`LegacyNewDecFromStr`).
@@ -280,7 +270,12 @@ pub fn parse_dec(s: &str) -> Result<LegacyDec> {
 }
 
 /// `validateInitialDeposit`.
-pub fn validate_initial_deposit(params: &Params, initial: &Coins, expedited: bool) -> Result<()> {
+pub fn validate_initial_deposit(
+    sdk: SdkVersion,
+    params: &Params,
+    initial: &Coins,
+    expedited: bool,
+) -> Result<()> {
     if !initial.is_valid() || initial.iter().any(|c| c.amount.is_negative()) {
         return Err(sdkerr::invalid_coins(initial.to_string()));
     }
@@ -293,33 +288,29 @@ pub fn validate_initial_deposit(params: &Params, initial: &Coins, expedited: boo
     } else {
         &params.min_deposit
     })?;
-    let mut min = Vec::new();
-    for c in &base {
-        let amt = c
-            .amount
-            .to_legacy_dec()
-            .checked_mul(&ratio)
-            .and_then(|d| d.round_int())
-            .map_err(math_err)?;
-        min.push(Coin::with_amount(c.denom.clone(), amt));
-    }
-    let min = Coins(min);
-    if !is_all_gte(initial, &min) {
+    if let Some(required) = governance::deposit_shortfall(
+        sdk,
+        DepositRule::Initial,
+        parts(initial),
+        parts(&base),
+        &ratio,
+    )
+    .map_err(math_err)?
+    {
+        let min = thresholds(required);
         return Err(errors::min_deposit_too_small().wrap(format!("was ({initial}), need ({min})")));
     }
     Ok(())
 }
 
-fn deposit_key(id: u64, depositor: &[u8]) -> Vec<u8> {
-    let mut k = id_key(DEPOSITS_PREFIX, id);
-    k.extend_from_slice(&sdk::codec::length_prefixed(depositor));
-    k
+pub(super) fn deposit_key(id: u64, depositor: &[u8]) -> Vec<u8> {
+    keys::deposit(id, &sdk::codec::length_prefixed(depositor))
 }
 
-fn vote_key(id: u64, voter: &[u8]) -> Vec<u8> {
-    let mut k = id_key(VOTES_PREFIX, id);
-    k.extend_from_slice(&sdk::codec::length_prefixed(voter));
-    k
+/// The same proposal and voter identify a replacement vote on every SDK.
+#[must_use]
+pub fn vote_key(id: u64, voter: &[u8]) -> Vec<u8> {
+    keys::vote(id, &sdk::codec::length_prefixed(voter))
 }
 
 /// `ActivateVotingPeriod`.
@@ -361,32 +352,16 @@ pub fn add_deposit(
     let params = get_params(ctx)?;
     let min = min_deposit(&proposal, &params)?;
     let ratio = parse_dec(&params.min_deposit_ratio)?;
-    validate_deposit_denom(&params, amount)?;
-    if !ratio.is_zero() {
-        let mut met = false;
-        let mut thresholds = Vec::new();
-        for m in &min {
-            let t = m
-                .amount
-                .to_legacy_dec()
-                .checked_mul(&ratio)
-                .map_err(math_err)?
-                .truncate_int();
-            thresholds.push(Coin::with_amount(m.denom.clone(), t.clone()).to_string());
-            let Some(dep) = amount.iter().find(|c| c.denom == m.denom) else {
-                continue;
-            };
-            if dep.amount >= t {
-                met = true;
-                break;
-            }
-        }
-        if !met {
-            return Err(errors::min_deposit_too_small().wrap(format!(
-                "received {amount} but need at least one of the following: {}",
-                thresholds.join(",")
-            )));
-        }
+    let sdk = ctx.sdk_version();
+    validate_deposit_denom(sdk, &params, amount)?;
+    if let Some(required) =
+        governance::deposit_shortfall(sdk, DepositRule::Each, parts(amount), parts(&min), &ratio)
+            .map_err(math_err)?
+    {
+        return Err(errors::min_deposit_too_small().wrap(format!(
+            "received {amount} but need at least one of the following: {}",
+            thresholds(required)
+        )));
     }
     x_bank::send_from_account_to_module(ctx, depositor, MODULE_NAME, amount)?;
     let total = Coins::sanitized(Coins::from_proto(&proposal.total_deposit)?.0)?.add(amount)?;
@@ -427,7 +402,7 @@ pub fn add_deposit(
 
 /// Deposits of a proposal in store order (`IterateDeposits`).
 pub fn get_deposits(ctx: &mut Context<'_>, id: u64) -> Result<Vec<(Vec<u8>, Deposit)>> {
-    let prefix = id_key(DEPOSITS_PREFIX, id);
+    let prefix = keys::deposits(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
@@ -442,7 +417,7 @@ fn depositor_from_key(prefix_len: usize, key: &[u8]) -> Vec<u8> {
 
 /// `RefundAndDeleteDeposits` (refund and delete inside one walk).
 pub fn refund_and_delete_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
-    let prefix = id_key(DEPOSITS_PREFIX, id);
+    let prefix = keys::deposits(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     while let Some((k, v)) = it.next(ctx)? {
         let d: Deposit = decode(&v)?;
@@ -460,7 +435,7 @@ pub fn refund_and_delete_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> 
 
 /// `DeleteAndBurnDeposits`.
 pub fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
-    let prefix = id_key(DEPOSITS_PREFIX, id);
+    let prefix = keys::deposits(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut burn = Coins::new();
     while let Some((k, v)) = it.next(ctx)? {
@@ -475,35 +450,37 @@ pub fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
 /// refunds the rest.
 pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) -> Result<()> {
     let rate = parse_dec(rate).map_err(|e| sdk::error::go_panic(e.log))?;
-    let mut charges = Coins::new();
+    let mut charges = CoinTotals::default();
     for (_, d) in get_deposits(ctx, id)? {
         let depositor = sdk::address::acc_from_bech32(&d.depositor)?;
-        let mut remaining = Coins::new();
+        let mut remaining = CoinTotals::default();
         for c in &Coins::from_proto(&d.amount)? {
-            let burn = c
-                .amount
-                .to_legacy_dec()
-                .checked_mul(&rate)
-                .map_err(math_err)?
-                .truncate_int();
-            let rest = c.amount.checked_sub(&burn).map_err(math_err)?;
-            remaining = remaining.add(&Coins(vec![Coin::with_amount(c.denom.clone(), rest)]))?;
-            charges = charges.add(&Coins(vec![Coin::with_amount(c.denom.clone(), burn)]))?;
+            let split = governance::cancellation_payment(&c.amount, &rate).map_err(math_err)?;
+            remaining
+                .add(c.denom.clone(), split.refund)
+                .map_err(add_panic)?;
+            charges
+                .add(c.denom.clone(), split.charge)
+                .map_err(add_panic)?;
         }
+        let remaining = Coins::from(remaining);
         if !remaining.is_empty() {
             x_bank::send_from_module_to_account(ctx, MODULE_NAME, &depositor, &remaining)?;
         }
         ctx.delete(STORE_KEY, &deposit_key(d.proposal_id, &depositor))?;
     }
+    let charges = Coins::from(charges);
     if !charges.is_empty() {
         let distr = x_auth::bech32(&x_auth::module_address("distribution"))?;
-        if dest.is_empty() {
-            x_bank::burn_coins(ctx, MODULE_NAME, &charges)?;
-        } else if dest == distr {
-            x_distribution::keeper::fund_community_pool(ctx, &charges, &module_address())?;
-        } else {
-            let to = sdk::address::acc_from_bech32(dest)?;
-            x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, &charges)?;
+        match ChargeDestination::resolve(dest, &distr) {
+            ChargeDestination::Burn => x_bank::burn_coins(ctx, MODULE_NAME, &charges)?,
+            ChargeDestination::CommunityPool => {
+                x_distribution::keeper::fund_community_pool(ctx, &charges, &module_address())?;
+            }
+            ChargeDestination::Account(address) => {
+                let to = sdk::address::acc_from_bech32(address)?;
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &to, &charges)?;
+            }
         }
     }
     Ok(())
@@ -511,7 +488,7 @@ pub fn charge_deposit(ctx: &mut Context<'_>, id: u64, dest: &str, rate: &str) ->
 
 /// `deleteVotes` (`Votes.Clear`: collect keys, then delete).
 pub fn delete_votes(ctx: &mut Context<'_>, id: u64) -> Result<()> {
-    let prefix = id_key(VOTES_PREFIX, id);
+    let prefix = cosmos_sdk_store::governance::votes(id);
     let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut keys = Vec::new();
     while let Some((k, _)) = it.next(ctx)? {
@@ -531,36 +508,31 @@ pub fn delete_proposal(ctx: &mut Context<'_>, id: u64) -> Result<()> {
     }
     if let Some(t) = &p.voting_end_time {
         ctx.delete(STORE_KEY, &queue_key(ACTIVE_QUEUE_PREFIX, t, id))?;
-        ctx.delete(STORE_KEY, &id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))?;
+        ctx.delete(STORE_KEY, &keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))?;
     }
-    ctx.delete(STORE_KEY, &id_key(PROPOSALS_PREFIX, id))
+    ctx.delete(STORE_KEY, &keys::proposal(id))
 }
 
 /// `CancelProposal`.
 pub fn cancel_proposal(ctx: &mut Context<'_>, id: u64, proposer: &str) -> Result<()> {
     let p = must_get_proposal(ctx, id)?;
-    if p.proposer.is_empty() {
-        return Err(errors::invalid_proposal().wrap(format!(
-            "proposal {id} doesn't have proposer {proposer}, so cannot be canceled"
-        )));
-    }
-    if p.proposer != proposer {
-        return Err(errors::invalid_proposer().wrap(format!("invalid proposer {proposer}")));
-    }
-    if p.status != ProposalStatus::DepositPeriod as i32
-        && p.status != ProposalStatus::VotingPeriod as i32
-    {
-        return Err(
-            errors::invalid_proposal().wrap("proposal should be in the deposit or voting period")
-        );
-    }
-    if let Some(end) = &p.voting_end_time
-        && sdk::time::before(end, &ctx.header.time)
-    {
-        return Err(errors::voting_period_ended().wrap(format!(
-            "voting period is already ended for this proposal {id}"
-        )));
-    }
+    let now = ctx.header.time;
+    let end = p.voting_end_time.map(|t| (t.seconds, t.nanos));
+    governance::check_cancellation(
+        &p.proposer,
+        proposer,
+        p.status,
+        end,
+        (now.seconds, now.nanos),
+    )
+    .map_err(|error| {
+        let sdk_error = match error {
+            CancelError::MissingProposer | CancelError::Inactive => errors::invalid_proposal(),
+            CancelError::WrongProposer => errors::invalid_proposer(),
+            CancelError::VotingEnded => errors::voting_period_ended(),
+        };
+        sdk_error.wrap(error.detail(id, proposer))
+    })?;
     let params = get_params(ctx)?;
     charge_deposit(
         ctx,
@@ -577,16 +549,13 @@ pub fn cancel_proposal(ctx: &mut Context<'_>, id: u64, proposer: &str) -> Result
 /// `v1.ValidVoteOption`.
 #[must_use]
 pub fn valid_vote_option(o: i32) -> bool {
-    (1..=4).contains(&o)
+    cosmos_sdk_coins::governance::valid_option(o)
 }
 
 /// `ValidWeightedVoteOption`.
 #[must_use]
 pub fn valid_weighted_option(o: &WeightedVoteOption) -> bool {
-    match LegacyDec::from_str_go(&o.weight) {
-        Ok(w) => w.is_positive() && w <= LegacyDec::one() && valid_vote_option(o.option),
-        Err(_) => false,
-    }
+    cosmos_sdk_coins::governance::valid_weighted_option(o.option, &o.weight)
 }
 
 /// `VoteOption.String()`.
@@ -649,10 +618,12 @@ pub fn add_vote(
     options: &[WeightedVoteOption],
     metadata: &str,
 ) -> Result<()> {
-    if !ctx.has(STORE_KEY, &id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))? {
+    if !ctx.has(STORE_KEY, &keys::id_key(VOTING_PERIOD_PROPOSAL_PREFIX, id))? {
         return Err(errors::inactive_proposal().wrap(id.to_string()));
     }
-    assert_metadata_length(metadata)?;
+    limits(ctx)
+        .check_metadata(gostr::go_len(metadata))
+        .map_err(length_error)?;
     for o in options {
         if !valid_weighted_option(o) {
             return Err(errors::invalid_vote().wrap(weighted_option_string(o)));

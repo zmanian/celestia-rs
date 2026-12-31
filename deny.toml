@@ -37,17 +37,18 @@ wildcards = "deny"
 allow-wildcard-paths = true
 deny = []
 
-# Every crate comes from crates.io, from this repository (`vendor/`,
-# workspace paths), or from one of the two git repositories below, pinned
-# by commit (`rev`): the optional DA bridge features use both, and the
-# fibre-server crate always uses lumina's `rsema1d`. A dependency from
-# another registry or git URL fails the check instead of entering the
-# lockfile unnoticed.
+# Crates come from the workspace, vendor/, crates.io or the Git
+# repositories below. Pin each Git source by commit. The bridge uses
+# lumina and tobi-quic, and fibre-server also uses lumina's rsema1d.
+# The SDK and Go compatibility crates participate in state transitions.
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+required-git-spec = "rev"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
     "https://github.com/celestiaorg/lumina",
+    "https://github.com/iqlusioninc/cosmos-sdk-rs",
+    "https://github.com/iqlusioninc/go-compat-rs",
     "https://github.com/shiguredo/tobi-quic",
 ]

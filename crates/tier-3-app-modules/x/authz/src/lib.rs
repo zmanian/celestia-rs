@@ -18,6 +18,7 @@ use celestia_proto::cosmos::authz::v1beta1::{
     MsgExecResponse, MsgGrant, MsgGrantResponse, MsgPruneExpiredGrants,
     MsgPruneExpiredGrantsResponse, MsgRevoke, MsgRevokeResponse,
 };
+use cosmos_sdk_store::grants::{self, Expiry};
 use prost::Message;
 use protobuf_wkt::Timestamp;
 use sdk::address::{acc_from_bech32, undefined};
@@ -34,11 +35,11 @@ pub const STORE_KEY: &str = "authz";
 /// Module name.
 pub const MODULE_NAME: &str = "authz";
 /// Grant prefix.
-pub const GRANT_PREFIX: u8 = 0x01;
+pub const GRANT_PREFIX: u8 = grants::AUTHORIZATION;
 /// Grant queue prefix.
-pub const GRANT_QUEUE_PREFIX: u8 = 0x02;
+pub const GRANT_QUEUE_PREFIX: u8 = Expiry::Authz.prefix();
 /// Gas per grant-queue iteration (`gasCostPerIteration`).
-pub const QUEUE_GAS_PER_ITERATION: u64 = 20;
+pub const QUEUE_GAS_PER_ITERATION: u64 = grants::QUEUE_GAS_PER_ITERATION;
 
 /// `x/authz` errors (codespace `authz`).
 pub mod errors {
@@ -87,21 +88,21 @@ fn must_length_prefix(addr: &[u8]) -> Vec<u8> {
 /// `grantStoreKey`.
 #[must_use]
 pub fn grant_key(grantee: &[u8], granter: &[u8], msg_type: &str) -> Vec<u8> {
-    let mut k = vec![GRANT_PREFIX];
-    k.extend_from_slice(&must_length_prefix(granter));
-    k.extend_from_slice(&must_length_prefix(grantee));
-    k.extend_from_slice(&gostr::to_go_bytes(msg_type));
-    k
+    grants::authorization(
+        &must_length_prefix(granter),
+        &must_length_prefix(grantee),
+        &gostr::to_go_bytes(msg_type),
+    )
 }
 
 /// `GrantQueueKey`.
 #[must_use]
 pub fn grant_queue_key(exp: &Timestamp, granter: &[u8], grantee: &[u8]) -> Vec<u8> {
-    let mut k = vec![GRANT_QUEUE_PREFIX];
-    k.extend_from_slice(&format_time_bytes(exp));
-    k.extend_from_slice(&must_length_prefix(granter));
-    k.extend_from_slice(&must_length_prefix(grantee));
-    k
+    grants::authorization_expiry(
+        &format_time_bytes(exp),
+        &must_length_prefix(granter),
+        &must_length_prefix(grantee),
+    )
 }
 
 /// `parseGrantStoreKey`: `(granter, grantee, msgType)`.
@@ -118,20 +119,6 @@ pub fn parse_grant_key(key: &[u8]) -> (Vec<u8>, Vec<u8>, String) {
     let grantee = take(&mut i);
     let msg = gostr::from_go_bytes(key.get(i..).unwrap_or_default()).into_owned();
     (granter, grantee, msg)
-}
-
-/// `parseGrantQueueKey`: `(granter, grantee)`.
-fn parse_queue_key(key: &[u8]) -> (Vec<u8>, Vec<u8>) {
-    let mut i = 1 + sdk::time::SORTABLE_TIME_LEN;
-    let take = |i: &mut usize| -> Vec<u8> {
-        let n = key.get(*i).copied().unwrap_or(0) as usize;
-        let v = key.get(*i + 1..*i + 1 + n).unwrap_or_default().to_vec();
-        *i += 1 + n;
-        v
-    };
-    let granter = take(&mut i);
-    let grantee = take(&mut i);
-    (granter, grantee)
 }
 
 /// `getGrant`.
@@ -182,24 +169,14 @@ fn remove_from_grant_queue(
         return Err(errors::no_grant_key_found()
             .wrap("can't remove grant from the expire queue, grant key not found"));
     };
-    let item: GrantQueueItem = decode(&bz)?;
+    let mut item: GrantQueueItem = decode(&bz)?;
     let (_, _, msg_type) = parse_grant_key(grant_key);
-    let mut urls = item.msg_type_urls;
-    for i in 0..urls.len() {
+    if grants::remove_from_queue(&mut item.msg_type_urls, &msg_type, |cost| {
         ctx.gas
-            .consume(QUEUE_GAS_PER_ITERATION, "grant queue")
-            .map_err(|_| sdkerr::out_of_gas(""))?;
-        if urls[i] == msg_type {
-            let last = urls.len() - 1;
-            urls.swap(i, last);
-            urls.truncate(last);
-            let v = GrantQueueItem {
-                msg_type_urls: urls,
-            }
-            .encode_to_vec();
-            ctx.set(STORE_KEY, key, v)?;
-            break;
-        }
+            .consume(cost, "grant queue")
+            .map_err(|_| sdkerr::out_of_gas(""))
+    })? {
+        ctx.set(STORE_KEY, key, item.encode_to_vec())?;
     }
     Ok(())
 }
@@ -478,18 +455,15 @@ pub fn handle_exec(
 
 /// `DequeueAndDeleteExpiredGrants`.
 pub fn dequeue_and_delete_expired_grants(ctx: &mut Context<'_>, limit: usize) -> Result<()> {
-    let mut end = vec![GRANT_QUEUE_PREFIX];
-    end.extend_from_slice(&format_time_bytes(&ctx.header.time));
-    end.push(0); // InclusiveEndBytes
+    let end = Expiry::Authz.scan_end(&format_time_bytes(&ctx.header.time));
     let mut it = ctx.iterator(STORE_KEY, Some(&[GRANT_QUEUE_PREFIX]), Some(&end))?;
     let mut count = 0;
     while let Some((k, v)) = it.next(ctx)? {
         let item: GrantQueueItem = decode(&v).map_err(|e| undefined(e.log))?;
-        let (granter, grantee) = parse_queue_key(&k);
-        ctx.delete(STORE_KEY, &k)?;
-        for url in &item.msg_type_urls {
-            ctx.delete(STORE_KEY, &grant_key(&grantee, &granter, url))?;
-        }
+        let row = grants::ExpiredAuthorization::parse(&k)
+            .ok_or_else(|| undefined("invalid authorization expiration key"))?;
+        let urls = item.msg_type_urls.iter().map(|url| gostr::to_go_bytes(url));
+        row.delete(urls, |key| ctx.delete(STORE_KEY, key))?;
         count += 1;
         if count == limit {
             return Ok(());
@@ -515,7 +489,8 @@ pub fn handle_prune_expired_grants(
 
 /// `BeginBlocker`.
 pub fn begin_block(ctx: &mut Context<'_>) -> Result<()> {
-    dequeue_and_delete_expired_grants(ctx, 200)
+    let limit = grants::begin_block_limit(ctx.sdk_version()).unwrap_or(usize::MAX);
+    dequeue_and_delete_expired_grants(ctx, limit)
 }
 
 /// `InitGenesis`.

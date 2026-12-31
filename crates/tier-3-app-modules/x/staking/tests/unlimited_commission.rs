@@ -8,6 +8,7 @@ use sdk::store::{Kind, MultiStore};
 use sdk::{Context, ExecMode, Header};
 use x_staking::msgs::set_unlimited_commission;
 
+/// The commission policy follows the setting supplied by the chain.
 #[test]
 fn a_chain_can_allow_any_commission() {
     set_unlimited_commission(true).unwrap();

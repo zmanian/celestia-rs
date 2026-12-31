@@ -15,7 +15,11 @@ use crate::pubkey::PubKey;
 use crate::{Fail, R, idx, internal, panic};
 
 /// `address.MaxAddrLen`.
-pub const MAX_ADDR_LEN: usize = 255;
+pub use cosmos_sdk_types::address::bech32::MAX_ADDRESS_LEN as MAX_ADDR_LEN;
+pub use sdk::address::{
+    acc_from_bech32 as acc_address_from_bech32, codec_to_bytes as bech32_to_bytes,
+    verify_address_format,
+};
 
 /// `tx.AuthInfo.Fee` (a nil pointer dereference in Go when absent).
 pub fn fee(tx: &Tx) -> R<&Fee> {
@@ -30,58 +34,17 @@ pub fn gas(tx: &Tx) -> R<u64> {
     Ok(fee(tx)?.gas_limit)
 }
 
-/// `address.Bech32Codec.StringToBytes`.
-pub fn bech32_to_bytes(text: &str, prefix: &str) -> Result<Vec<u8>, SdkError> {
-    if text.trim().is_empty() {
-        return Err(internal("empty address string is not allowed"));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(text).map_err(internal)?;
-    if hrp != prefix {
-        return Err(errs::logic(format!(
-            "hrp does not match bech32 prefix: expected '{prefix}' got '{hrp}'"
-        )));
-    }
-    verify_address_format(&bz)?;
-    Ok(bz)
-}
-
-/// `sdk.VerifyAddressFormat`.
-pub fn verify_address_format(bz: &[u8]) -> Result<(), SdkError> {
-    if bz.is_empty() {
-        return Err(errs::unknown_address("addresses cannot be empty"));
-    }
-    if bz.len() > MAX_ADDR_LEN {
-        return Err(errs::unknown_address(format!(
-            "address max length is {MAX_ADDR_LEN}, got {}",
-            bz.len()
-        )));
-    }
-    Ok(())
-}
-
-/// `sdk.AccAddressFromBech32`.
-pub fn acc_address_from_bech32(text: &str) -> Result<Vec<u8>, SdkError> {
-    if text.trim().is_empty() {
-        return Err(internal("empty address string is not allowed"));
-    }
-    let (hrp, bz) = encoding::bech32::decode_and_convert(text).map_err(internal)?;
-    let prefix = prefixes().acc;
-    if hrp != prefix {
-        return Err(internal(format!(
-            "invalid Bech32 prefix; expected {prefix}, got {hrp}"
-        )));
-    }
-    verify_address_format(&bz)?;
-    Ok(bz)
+/// The SDK account codec has a distinct representation for empty input.
+fn encode_account(bytes: &[u8]) -> Result<String, SdkError> {
+    cosmos_sdk_types::address::bech32::Codec::Auth(prefixes().acc)
+        .encode(bytes)
+        .map_err(|e| errs::invalid_address(e.to_string()))
 }
 
 /// `Bech32Codec.BytesToString` for account addresses.
 #[must_use]
 pub fn bytes_to_bech32(bz: &[u8]) -> String {
-    if bz.is_empty() {
-        return String::new();
-    }
-    encoding::bech32::encode(prefixes().acc, bz).unwrap_or_default()
+    encode_account(bz).unwrap_or_default()
 }
 
 /// Signers of one message (`codec.GetMsgAnySigners` via `x/tx` signing
@@ -176,22 +139,14 @@ pub fn tx_msg_signers(tx: &Tx, i: usize) -> Result<Vec<Vec<u8>>, SdkError> {
 
 /// `Tx.GetSigners`: unique message signers in order, then the fee payer.
 pub fn signers(tx: &Tx) -> Result<Vec<Vec<u8>>, SdkError> {
-    let mut out: Vec<Vec<u8>> = Vec::new();
-    for i in 0..tx.msgs().len() {
-        for s in tx_msg_signers(tx, i)? {
-            if !out.contains(&s) {
-                out.push(s);
-            }
-        }
-    }
     let payer = tx.auth_info.fee.as_ref().map_or("", |f| f.payer.as_str());
-    if !payer.is_empty() {
-        let addr = bech32_to_bytes(payer, prefixes().acc)?;
-        if !out.contains(&addr) {
-            out.push(addr);
-        }
-    }
-    Ok(out)
+    cosmos_sdk_signing::transaction_signers(
+        sdk::version::sdk_version(0),
+        (0..tx.msgs().len()).map(|i| tx_msg_signers(tx, i)),
+        payer,
+        encode_account,
+        |text| bech32_to_bytes(text, prefixes().acc),
+    )
 }
 
 /// `wrapper.FeePayer`.
@@ -267,6 +222,30 @@ impl Drop for SigData {
     }
 }
 
+/// Visit each node, including Go's nil entries, with a heap stack. A
+/// multisig can be much deeper than the public key supplied alongside it.
+pub(crate) fn signature_nodes(data: Option<&SigData>) -> impl Iterator<Item = Option<&SigData>> {
+    let mut pending = vec![data];
+    std::iter::from_fn(move || {
+        let node = pending.pop()?;
+        if let Some(SigData::Multi { signatures, .. }) = node {
+            pending.extend(signatures.iter().rev().map(Option::as_ref));
+        }
+        Some(node)
+    })
+}
+
+/// Whether the size decorator should simulate a signature. Inspect each
+/// multisig child, including nil entries, using the iterative traversal.
+#[must_use]
+pub fn is_incomplete(data: Option<&SigData>) -> bool {
+    signature_nodes(data).any(|node| match node {
+        None => true,
+        Some(SigData::Single { signature, .. }) => signature.is_empty(),
+        Some(SigData::Multi { signatures, .. }) => signatures.is_empty(),
+    })
+}
+
 /// `signing.SignatureV2`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignatureV2 {
@@ -279,7 +258,8 @@ pub struct SignatureV2 {
 }
 
 /// `decodeMultisignatures`: a `MultiSignature` with no unknown fields.
-pub fn decode_multisignatures(bz: &[u8]) -> Result<Vec<Vec<u8>>, SdkError> {
+/// Borrow each child from the original wire bytes until we reach a leaf.
+pub fn decode_multisignatures(bz: &[u8]) -> Result<Vec<&[u8]>, SdkError> {
     let mut out = Vec::new();
     let mut buf = bz;
     let mut unknown = false;
@@ -317,7 +297,7 @@ pub fn decode_multisignatures(bz: &[u8]) -> Result<Vec<Vec<u8>>, SdkError> {
             if len > buf.len() {
                 return Err(internal("unexpected EOF"));
             }
-            out.push(buf[..len].to_vec());
+            out.push(&buf[..len]);
             buf = &buf[len..];
         } else {
             unknown = true;
@@ -361,36 +341,68 @@ fn skip_field(buf: &[u8], wire: u64) -> Result<&[u8], SdkError> {
     }
 }
 
-/// `ModeInfoAndSigToSignatureData`.
+/// `ModeInfoAndSigToSignatureData`. Before app version 12 the mode tree can
+/// be thousands of levels deep. Keep one frame per open multisig on the heap.
 pub fn mode_info_to_sig_data(mi: &ModeInfo, sig: &[u8]) -> R<SigData> {
-    match &mi.sum {
-        Some(mode_info::Sum::Single(s)) => Ok(SigData::Single {
-            mode: s.mode,
-            signature: sig.to_vec(),
-        }),
-        Some(mode_info::Sum::Multi(m)) => {
-            let sigs = decode_multisignatures(sig)?;
-            if crate::is_sdk_v053() && m.mode_infos.len() != sigs.len() {
-                return Err(internal(format!(
-                    "expected {} multisig signatures, got {}",
-                    m.mode_infos.len(),
-                    sigs.len()
-                ))
-                .into());
+    struct Frame<'m, 's> {
+        multi: &'m mode_info::Multi,
+        bytes: Vec<&'s [u8]>,
+        children: Vec<Option<SigData>>,
+    }
+
+    let mut pending = Vec::new();
+    let mut next = (mi, sig);
+    'visit: loop {
+        let (mode, bytes) = next;
+        let mut completed = match &mode.sum {
+            Some(mode_info::Sum::Single(s)) => SigData::Single {
+                mode: s.mode,
+                signature: bytes.to_vec(),
+            },
+            Some(mode_info::Sum::Multi(multi)) => {
+                let bytes = decode_multisignatures(bytes)?;
+                if crate::is_sdk_v053() && multi.mode_infos.len() != bytes.len() {
+                    return Err(internal(format!(
+                        "expected {} multisig signatures, got {}",
+                        multi.mode_infos.len(),
+                        bytes.len()
+                    ))
+                    .into());
+                }
+                if let Some(first) = multi.mode_infos.first() {
+                    next = (first, *idx(&bytes, 0)?);
+                    pending.push(Frame {
+                        multi,
+                        children: Vec::with_capacity(bytes.len()),
+                        bytes,
+                    });
+                    continue;
+                }
+                SigData::Multi {
+                    bitarray: multi.bitarray.clone(),
+                    signatures: vec![None; bytes.len()],
+                }
             }
-            // `make([]signing.SignatureData, len(sigs))`, filled for the
-            // mode infos (more mode infos than signatures: index panic).
-            let mut out = vec![None; sigs.len()];
-            for (i, mi) in m.mode_infos.iter().enumerate() {
-                let d = mode_info_to_sig_data(mi, idx(&sigs, i)?)?;
-                out[i] = Some(d);
+            None => return panic("unexpected ModeInfo data type <nil>"),
+        };
+        // Finish children left-to-right. Go only checks a child's index after
+        // converting earlier siblings, whose errors take precedence.
+        while let Some(mut frame) = pending.pop() {
+            frame.children.push(Some(completed));
+            let i = frame.children.len();
+            if let Some(child) = frame.multi.mode_infos.get(i) {
+                next = (child, *idx(&frame.bytes, i)?);
+                pending.push(frame);
+                continue 'visit;
             }
-            Ok(SigData::Multi {
-                bitarray: m.bitarray.clone(),
-                signatures: out,
-            })
+            // Go leaves entries past the mode infos nil.
+            frame.children.resize_with(frame.bytes.len(), || None);
+            completed = SigData::Multi {
+                bitarray: frame.multi.bitarray.clone(),
+                signatures: frame.children,
+            };
         }
-        None => panic("unexpected ModeInfo data type <nil>"),
+        return Ok(completed);
     }
 }
 
@@ -545,6 +557,66 @@ mod tests {
         // More mode infos than signatures: index out of range.
         let r = mode_info_to_sig_data(&multi(vec![single(), single(), single()]), &sig);
         assert!(matches!(r, Err(Fail::Panic(_))));
+    }
+
+    // Each decoded entry points inside the original wire buffer.
+    #[test]
+    fn multisig_signatures_borrow_their_payloads() {
+        let wire = [10, 2, 1, 2, 10, 1, 3];
+        let parts = decode_multisignatures(&wire).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].as_ptr_range(), wire[2..4].as_ptr_range());
+        assert_eq!(parts[1].as_ptr_range(), wire[6..].as_ptr_range());
+    }
+
+    // Go visits earlier children before indexing any missing later signature.
+    #[test]
+    fn nested_mode_errors_precede_missing_siblings() {
+        let modes = multi(vec![multi(vec![ModeInfo::default()]), single()]);
+        let wire = MultiSignature {
+            signatures: vec![
+                MultiSignature {
+                    signatures: vec![vec![]],
+                }
+                .encode_to_vec(),
+            ],
+        }
+        .encode_to_vec();
+        assert!(matches!(
+            mode_info_to_sig_data(&modes, &wire),
+            Err(Fail::Panic(message)) if message == "unexpected ModeInfo data type <nil>"
+        ));
+    }
+
+    // A completed inner multisig is followed by the correct outer sibling.
+    // Conversion, simulation and drop must work beyond the v12 depth limit.
+    #[test]
+    fn legacy_nested_modes_preserve_sibling_order() {
+        let mut modes = single();
+        let mut wire = vec![7];
+        for _ in 0..256 {
+            modes = multi(vec![modes]);
+            wire = MultiSignature {
+                signatures: vec![wire],
+            }
+            .encode_to_vec();
+        }
+        let modes = multi(vec![modes, single()]);
+        let wire = MultiSignature {
+            signatures: vec![wire, vec![9]],
+        }
+        .encode_to_vec();
+        let data = mode_info_to_sig_data(&modes, &wire).unwrap();
+        assert!(!is_incomplete(Some(&data)));
+        let leaves = signature_nodes(Some(&data))
+            .filter_map(|node| match node {
+                Some(SigData::Single { signature, .. }) => Some(signature.as_slice()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(leaves, [&[7][..], &[9][..]]);
+        let missing = mode_info_to_sig_data(&multi(Vec::new()), &wire).unwrap();
+        assert!(is_incomplete(Some(&missing)));
     }
 
     /// Key 17179869176: gogoproto's field `int32(key >> 3)` is 2^31 - 1, an

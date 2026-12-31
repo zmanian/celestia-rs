@@ -62,31 +62,7 @@ pub fn remove_protocol(addr: &str) -> &str {
 
 /// Go's `net.SplitHostPort`.
 pub fn split_host_port(s: &str) -> Result<(&str, &str), String> {
-    if let Some(rest) = s.strip_prefix('[') {
-        let end = rest
-            .find(']')
-            .ok_or_else(|| format!("address {s}: missing ']' in address"))?;
-        let host = &rest[..end];
-        let after = &rest[end + 1..];
-        let port = after
-            .strip_prefix(':')
-            .ok_or_else(|| format!("address {s}: missing port in address"))?;
-        if port.contains('[') || port.contains(']') {
-            return Err(format!("address {s}: unexpected bracket"));
-        }
-        return Ok((host, port));
-    }
-    let i = s
-        .rfind(':')
-        .ok_or_else(|| format!("address {s}: missing port in address"))?;
-    let (host, port) = (&s[..i], &s[i + 1..]);
-    if host.contains(':') {
-        return Err(format!("address {s}: too many colons in address"));
-    }
-    if host.contains('[') || host.contains(']') || port.contains('[') || port.contains(']') {
-        return Err(format!("address {s}: unexpected bracket"));
-    }
-    Ok((host, port))
+    go_compat_net::split_host_port(s).map_err(|error| error.to_string())
 }
 
 fn canonical(ip: IpAddr) -> IpAddr {
@@ -97,11 +73,9 @@ fn canonical(ip: IpAddr) -> IpAddr {
 }
 
 fn parse_port(s: &str) -> Result<u16, String> {
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("strconv.ParseUint: parsing {s:?}: invalid syntax"));
-    }
-    s.parse::<u16>()
-        .map_err(|_| format!("strconv.ParseUint: parsing {s:?}: value out of range"))
+    let n =
+        go_compat_strconv::parse_uint(s.as_bytes(), 10, 16).map_err(|error| error.to_string())?;
+    u16::try_from(n).map_err(|error| error.to_string())
 }
 
 /// The blocking system lookup of a host name (libc `getaddrinfo`).
@@ -605,6 +579,20 @@ mod tests {
         assert_eq!(split_host_port("[::1]:5").unwrap(), ("::1", "5"));
         assert!(split_host_port("1.2.3.4").is_err());
         assert!(split_host_port("::1:5").is_err());
+        assert_eq!(split_host_port(""), Err("missing port in address".into()));
+        assert_eq!(
+            split_host_port("[h]:1:2"),
+            Err("address [h]:1:2: too many colons in address".into())
+        );
+        assert_eq!(
+            split_host_port("[[h]:1"),
+            Err("address [[h]:1: unexpected '[' in address".into())
+        );
+        assert_eq!(parse_port("65535"), Ok(u16::MAX));
+        assert_eq!(
+            parse_port("65536x"),
+            Err(r#"strconv.ParseUint: parsing "65536x": value out of range"#.into())
+        );
     }
 
     #[test]

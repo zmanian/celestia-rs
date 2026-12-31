@@ -150,11 +150,7 @@ pub fn has_inflight_packets(ctx: &mut Context<'_>, port: &str, chan: &str) -> Re
 }
 
 fn set_recv_start_sequence(ctx: &mut Context<'_>, port: &str, chan: &str, seq: u64) -> Result<()> {
-    channel::put_u64(
-        ctx,
-        format!("recvStartSequence/ports/{port}/channels/{chan}").into_bytes(),
-        seq,
-    )
+    channel::put_u64(ctx, host::recv_start_sequence_key(port, chan), seq)
 }
 
 fn pruning_start_key(port: &str, chan: &str) -> Vec<u8> {

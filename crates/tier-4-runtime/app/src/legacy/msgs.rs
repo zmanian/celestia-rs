@@ -12,7 +12,11 @@ use prost::{Message, Name};
 use sdk::coins::Coins;
 use sdk::error::sdk as errs;
 use sdk::event::event;
+use sdk::version::{CosmosSdk, SdkVersion};
 use sdk::{Context, Result};
+pub(super) use x_bank::msgs::{is_send_enabled_coins, valid_raw_coins as valid_positive_coins};
+
+const LEGACY_SDK: SdkVersion = SdkVersion::Celestia(CosmosSdk::V0_46);
 
 fn decode<M: Message + Default>(msg: &Any) -> Result<M> {
     M::decode(msg.value.as_slice()).map_err(|e| errs::tx_decode(e.to_string()))
@@ -22,60 +26,6 @@ fn decode<M: Message + Default>(msg: &Any) -> Result<M> {
 pub(super) fn acc_address(s: &str, what: &str) -> Result<Vec<u8>> {
     sdk::address::acc_from_bech32_go(s)
         .map_err(|e| errs::invalid_address(format!("invalid {what} address: {e}")))
-}
-
-/// `Coins.IsValid() && Coins.IsAllPositive()` of decoded coins, failing
-/// with `ErrInvalidCoins` wrapping their string.
-pub(super) fn valid_positive_coins(
-    coins: &[celestia_proto::cosmos::base::v1beta1::Coin],
-) -> Result<Coins> {
-    let invalid = || errs::invalid_coins("").wrap(sdk::coins::raw_coins_string(coins));
-    if !sdk::coins::raw_coins_is_valid(coins)? {
-        return Err(invalid());
-    }
-    let c = Coins::from_proto(coins)?;
-    // `IsAllPositive` is false for empty coins.
-    if c.is_empty() || !c.iter().all(|c| c.amount.is_positive()) {
-        return Err(invalid());
-    }
-    Ok(c)
-}
-
-/// v0.46 `Coins.IsEqual`: different lengths are unequal; otherwise the
-/// sorted coins are compared pairwise and a denom mismatch is a Go panic.
-fn coins_is_equal(a: &Coins, b: &Coins) -> Result<bool> {
-    if a.0.len() != b.0.len() {
-        return Ok(false);
-    }
-    for (x, y) in a.iter().zip(b.iter()) {
-        if x.denom != y.denom {
-            return Err(sdk::error::go_panic(format!(
-                "invalid coin denominations; {x}, {y}"
-            )));
-        }
-        if x.amount != y.amount {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-/// bank `ValidateInputsOutputs` (v0.46: any number of inputs).
-fn validate_inputs_outputs(inputs: &[bank::Input], outputs: &[bank::Output]) -> Result<()> {
-    let mut total_in = Coins::new();
-    for i in inputs {
-        acc_address(&i.address, "input")?;
-        total_in = total_in.add(&valid_positive_coins(&i.coins)?)?;
-    }
-    let mut total_out = Coins::new();
-    for o in outputs {
-        acc_address(&o.address, "output")?;
-        total_out = total_out.add(&valid_positive_coins(&o.coins)?)?;
-    }
-    if !coins_is_equal(&total_in, &total_out)? {
-        return Err(x_bank::msgs::errors::input_output_mismatch());
-    }
-    Ok(())
 }
 
 /// `sdk.ValAddressFromBech32`, failing with `invalid <what> address`.
@@ -107,95 +57,33 @@ fn valid_shares_amount(
     Ok(coin)
 }
 
-/// staking `MsgCreateValidator.ValidateBasic` (v0.46): returns the
-/// validated commission rates (at a zero update time) and minimum self
-/// delegation. (v0.46 still uses the delegator address.)
+/// v0.46 checks that both signers have the same address before
+/// checking the fields shared with later staking messages.
 #[expect(
     deprecated,
     reason = "v0.46 still reads the deprecated delegator_address"
 )]
 fn validate_create_validator(
     m: &staking::MsgCreateValidator,
-) -> Result<(x_staking::types::Commission, math::Int)> {
+) -> Result<x_staking::msgs::CreateFields<'_>> {
     let del = acc_address(&m.delegator_address, "delegator")?;
     let val = val_address(&m.validator_address, "validator")?;
     if val != del {
         return Err(errs::invalid_request("validator address is invalid"));
     }
-    if m.pubkey.is_none() {
-        return Err(x_staking::errors::empty_validator_pub_key());
-    }
-    let value = valid_positive_coin(m.value.as_ref())?;
-    if m.description.clone().unwrap_or_default() == staking::Description::default() {
-        return Err(errs::invalid_request("empty description"));
-    }
-    let rates = m.commission.clone().unwrap_or_default();
-    if rates == staking::CommissionRates::default() {
-        return Err(errs::invalid_request("empty commission"));
-    }
-    let commission = x_staking::msgs::commission_rates(&rates, protobuf_wkt::Timestamp::default())?;
-    // A nil `MinSelfDelegation` panics in `IsPositive`.
-    if m.min_self_delegation.is_empty() {
-        return Err(x_staking::msgs::nil_deref());
-    }
-    let min_self = x_staking::msgs::wire_int(&m.min_self_delegation)?;
-    if !min_self.is_positive() {
-        return Err(errs::invalid_request(
-            "minimum self delegation must be a positive integer",
-        ));
-    }
-    if value.amount < min_self {
-        return Err(x_staking::errors::self_delegation_below_minimum());
-    }
-    Ok((commission, min_self))
+    x_staking::msgs::check_create_fields(m)
 }
 
-/// The optional fields of a `MsgEditValidator` after its v0.46
-/// `ValidateBasic`.
-struct EditFields {
-    min_self: Option<math::Int>,
-    rate: Option<math::LegacyDec>,
-}
+/// `MsgEditValidator.ValidateBasic` in v0.46. The commission parameter
+/// is first read in the keeper after validating the proposed rate.
+fn validate_edit_validator<'a>(
+    m: &'a staking::MsgEditValidator,
+    raw: &[u8],
+) -> Result<x_staking::msgs::EditFields<'a>> {
+    use x_staking::msgs::{check_edit_fields, empty_field};
 
-/// staking `MsgEditValidator.ValidateBasic` (v0.46). `raw` is the
-/// message's wire form: a present but empty `min_self_delegation` or
-/// `commission_rate` is a non-nil pointer to a nil value, whose method
-/// call panics (recovered by `runTx`).
-fn validate_edit_validator(m: &staking::MsgEditValidator, raw: &[u8]) -> Result<EditFields> {
     val_address(&m.validator_address, "validator")?;
-    if m.description.clone().unwrap_or_default() == staking::Description::default() {
-        return Err(errs::invalid_request("empty description"));
-    }
-    if x_staking::msgs::empty_field(raw, 4) {
-        return Err(x_staking::msgs::nil_deref());
-    }
-    let min_self = if m.min_self_delegation.is_empty() {
-        None
-    } else {
-        Some(x_staking::msgs::wire_int(&m.min_self_delegation)?)
-    };
-    if min_self.as_ref().is_some_and(|v| !v.is_positive()) {
-        return Err(errs::invalid_request(
-            "minimum self delegation must be a positive integer",
-        ));
-    }
-    if x_staking::msgs::empty_field(raw, 3) {
-        return Err(x_staking::msgs::nil_deref());
-    }
-    let rate = if m.commission_rate.is_empty() {
-        None
-    } else {
-        Some(x_staking::msgs::wire_dec(&m.commission_rate)?)
-    };
-    if rate
-        .as_ref()
-        .is_some_and(|r| *r > math::LegacyDec::one() || r.is_negative())
-    {
-        return Err(errs::invalid_request(
-            "commission rate must be between 0 and 1 (inclusive)",
-        ));
-    }
-    Ok(EditFields { min_self, rate })
+    check_edit_fields(m, (empty_field(raw, 4), empty_field(raw, 3)))
 }
 
 /// v0.46 `Commission.String()`: YAML of its JSON form (keys sorted, the
@@ -261,13 +149,8 @@ pub fn validate_basic(msg: &Any) -> Result<()> {
         valid_positive_coins(&m.amount)?;
     } else if msg.type_url == bank::MsgMultiSend::type_url() {
         let m: bank::MsgMultiSend = decode(msg)?;
-        if m.inputs.is_empty() {
-            return Err(x_bank::msgs::errors::no_inputs());
-        }
-        if m.outputs.is_empty() {
-            return Err(x_bank::msgs::errors::no_outputs());
-        }
-        validate_inputs_outputs(&m.inputs, &m.outputs)?;
+        x_bank::msgs::validate_multi_send_counts(LEGACY_SDK, &m)?;
+        x_bank::msgs::validate_multi_send_totals(LEGACY_SDK, &m.inputs, &m.outputs)?;
     } else if msg.type_url == staking::MsgDelegate::type_url() {
         let m: staking::MsgDelegate = decode(msg)?;
         acc_address(&m.delegator_address, "delegator")?;
@@ -425,27 +308,6 @@ pub fn route(ctx: &mut Context<'_>, msg: &Any) -> Result<Any> {
     ))))
 }
 
-/// v0.46 bank `IsSendEnabledCoins`: each coin reads the params
-/// (`SendEnabledDenom`: the denom's entry, else the default).
-pub(super) fn is_send_enabled_coins(ctx: &mut Context<'_>, coins: &Coins) -> Result<()> {
-    for c in coins {
-        let p = x_bank::get_params(ctx)?;
-        #[expect(
-            deprecated,
-            reason = "v0.46 reads the deprecated per-denom send_enabled list"
-        )]
-        let enabled = p
-            .send_enabled
-            .iter()
-            .find(|e| e.denom == c.denom)
-            .map_or(p.default_send_enabled, |e| e.enabled);
-        if !enabled {
-            return Err(x_bank::msgs::errors::send_disabled(&c.denom));
-        }
-    }
-    Ok(())
-}
-
 fn module_event(ctx: &mut Context<'_>, module: &str) {
     ctx.events.emit(event("message", [("module", module)]));
 }
@@ -484,7 +346,7 @@ fn multi_send(
             )));
         }
     }
-    validate_inputs_outputs(&msg.inputs, &msg.outputs)?;
+    x_bank::msgs::validate_multi_send_totals(LEGACY_SDK, &msg.inputs, &msg.outputs)?;
     for i in &msg.inputs {
         let addr = acc_address(&i.address, "input")?;
         x_bank::sub_unlocked_coins(ctx, &addr, &Coins::from_proto(&i.coins)?)?;
@@ -608,31 +470,18 @@ fn create_validator(
     msg: &staking::MsgCreateValidator,
 ) -> Result<staking::MsgCreateValidatorResponse> {
     use x_staking::store;
-    let (mut commission, min_self) = validate_create_validator(msg)?;
+    let fields = validate_create_validator(msg)?;
     let val = val_address(&msg.validator_address, "validator")?;
-    let min_rate = store::min_commission_rate(ctx)?;
-    if commission.rate < min_rate {
-        // The error message reads the parameter again.
-        let min_rate = store::min_commission_rate(ctx)?;
-        return Err(x_staking::errors::commission_lt_min_rate().wrap(format!(
-            "cannot set validator commission to less than minimum rate of {min_rate}"
-        )));
-    }
+    fields.check_commission(ctx)?;
     if store::get_validator(ctx, &val)?.is_some() {
         return Err(x_staking::errors::validator_owner_exists());
     }
-    let pk_any = msg
-        .pubkey
-        .as_ref()
-        .ok_or_else(x_staking::errors::empty_validator_pub_key)?;
-    let pk = x_staking::addr::PubKey::from_any(pk_any)?;
+    let pk = x_staking::addr::PubKey::from_any(fields.key)?;
     if store::get_validator_by_cons_addr(ctx, &pk.address()?)?.is_some() {
         return Err(x_staking::errors::validator_pub_key_exists());
     }
-    let value = valid_positive_coin(msg.value.as_ref())?;
-    check_bond_denom(ctx, &value.denom)?;
-    let description = msg.description.clone().unwrap_or_default();
-    x_staking::types::ensure_description_length(&description)?;
+    check_bond_denom(ctx, &fields.value.denom)?;
+    x_staking::types::ensure_description_length(fields.description)?;
     if let Some(vp) = ctx.consensus_params.validator.as_ref()
         && !vp.pub_key_types.iter().any(|t| t == pk.type_str())
     {
@@ -644,15 +493,12 @@ fn create_validator(
             )),
         );
     }
-    let mut v = x_staking::types::Validator::new(
+    let (v, value) = fields.into_validator(
         x_staking::addr::val_to_string(&val)?,
         pk.to_any(),
-        description,
+        ctx.header.time,
     );
-    commission.update_time = ctx.header.time;
-    v.commission = commission;
     let del = acc_address(&msg.delegator_address, "delegator")?;
-    v.min_self_delegation = min_self;
     store::set_validator(ctx, &v)?;
     store::set_validator_by_cons_addr(ctx, &v)?;
     store::set_new_validator_by_power_index(ctx, &v)?;
@@ -682,29 +528,9 @@ fn edit_validator(
     msg: &staking::MsgEditValidator,
     raw: &[u8],
 ) -> Result<staking::MsgEditValidatorResponse> {
-    use x_staking::store;
-    // The msg server runs after `ValidateBasic`, which already passed.
     let fields = validate_edit_validator(msg, raw)?;
     let val = val_address(&msg.validator_address, "validator")?;
-    let mut v =
-        store::get_validator(ctx, &val)?.ok_or_else(x_staking::errors::no_validator_found)?;
-    let description = msg.description.clone().unwrap_or_default();
-    v.description = x_staking::types::update_description(&v.description, &description)?;
-    if let Some(rate) = &fields.rate {
-        let commission = x_staking::validator::update_validator_commission(ctx, &v, rate)?;
-        x_staking::hooks::hooks().before_validator_modified(ctx, &val)?;
-        v.commission = commission;
-    }
-    if let Some(min_self) = fields.min_self {
-        if min_self <= v.min_self_delegation {
-            return Err(x_staking::errors::min_self_delegation_decreased());
-        }
-        if min_self > v.tokens {
-            return Err(x_staking::errors::self_delegation_below_minimum());
-        }
-        v.min_self_delegation = min_self;
-    }
-    store::set_validator(ctx, &v)?;
+    let v = x_staking::msgs::apply_validator_edit(ctx, &val, fields)?;
     ctx.events.emit(event(
         "edit_validator",
         [
@@ -884,25 +710,7 @@ fn cancel_unbonding_amount(
 /// staking keeper unjails it by consensus address.
 fn unjail(ctx: &mut Context<'_>, msg: &slashing::MsgUnjail) -> Result<slashing::MsgUnjailResponse> {
     let val = server_val(&msg.validator_addr)?;
-    let v = x_staking::store::get_validator(ctx, &val)?
-        .ok_or_else(x_slashing::errors::no_validator_for_address)?;
-    let self_del = x_staking::store::get_delegation(ctx, &val, &val)?
-        .ok_or_else(x_slashing::errors::missing_self_delegation)?;
-    let tokens = v.tokens_from_shares(&self_del.shares)?.truncate_int();
-    if tokens < v.min_self_delegation {
-        return Err(x_slashing::errors::self_delegation_too_low_to_unjail()
-            .wrap(format!("{tokens} less than {}", v.min_self_delegation)));
-    }
-    if !v.jailed {
-        return Err(x_slashing::errors::validator_not_jailed());
-    }
-    let cons = v.cons_addr()?;
-    if let Some(info) = x_slashing::get_signing_info(ctx, &cons)?
-        && (info.tombstoned || sdk::time::before(&ctx.header.time, &info.jailed_until))
-    {
-        return Err(x_slashing::errors::validator_jailed());
-    }
-    x_staking::unjail(ctx, &cons)?;
+    x_slashing::unjail(ctx, &val)?;
     ctx.events.emit(event(
         "message",
         [

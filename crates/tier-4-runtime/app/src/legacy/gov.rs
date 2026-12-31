@@ -67,7 +67,7 @@ fn proposal_key(id: u64) -> Vec<u8> {
     k
 }
 
-/// `DepositKey` / `VoteKey`: prefix, id, length-prefixed address.
+/// `DepositKey`: prefix, id, length-prefixed address.
 fn pair_key(prefix: u8, id: u64, addr: &[u8]) -> Vec<u8> {
     let mut k = vec![prefix];
     k.extend_from_slice(&id.to_be_bytes());
@@ -262,31 +262,9 @@ fn options_string(opts: &[v1::WeightedVoteOption]) -> String {
 /// the weights as `sdk.Dec` already).
 fn validate_vote_weighted(voter: &str, opts: &[v1::WeightedVoteOption]) -> Result<()> {
     super::msgs::acc_address(voter, "voter")?;
-    if opts.is_empty() {
-        return Err(errs::invalid_request(options_string(opts)));
-    }
-    let mut total = LegacyDec::zero();
-    let mut used = std::collections::HashSet::new();
-    for o in opts {
-        if !x_gov::keeper::valid_weighted_option(o) {
-            return Err(gerr::invalid_vote().wrap(x_gov::keeper::weighted_option_string(o)));
-        }
-        let w = LegacyDec::from_str_go(&o.weight)
-            .map_err(|e| gerr::invalid_vote().wrap(format!("Invalid weight: {e}")))?;
-        total = total
-            .checked_add(&w)
-            .map_err(|e| sdk::error::go_panic(e.to_string()))?;
-        if !used.insert(o.option) {
-            return Err(gerr::invalid_vote().wrap("Duplicated vote option"));
-        }
-    }
-    if total > LegacyDec::one() {
-        return Err(gerr::invalid_vote().wrap("Total weight overflow 1.00"));
-    }
-    if total < LegacyDec::one() {
-        return Err(gerr::invalid_vote().wrap("Total weight lower than 1.00"));
-    }
-    Ok(())
+    // An empty WeightedVoteOptions.String() is the empty string.
+    let sdk = sdk::version::SdkVersion::Celestia(sdk::version::CosmosSdk::V0_46);
+    x_gov::msgs::validate_weighted_options(sdk, opts, "")
 }
 
 /// v1beta1 weighted options as the v1 server receives them
@@ -887,7 +865,7 @@ fn add_vote(
     };
     ctx.set(
         x_gov::STORE_KEY,
-        pair_key(x_gov::VOTES_PREFIX, id, voter),
+        x_gov::keeper::vote_key(id, voter),
         vote.encode_to_vec(),
     )?;
     ctx.events.emit(event(
@@ -1098,43 +1076,6 @@ fn delete_and_burn_deposits(ctx: &mut Context<'_>, id: u64) -> Result<()> {
     Ok(())
 }
 
-/// `Keeper.Tally` (v0.46): passes, burn deposits, the tally result.
-fn tally(ctx: &mut Context<'_>, p: &v1::Proposal) -> Result<(bool, bool, v1::TallyResult)> {
-    let counted = x_gov::tally::count_votes(ctx, p.id)?;
-    let [quorum, threshold, veto] = tally_params(ctx)?;
-    let result = counted.result();
-    let math = |e: math::MathError| sdk::error::go_panic(e.to_string());
-    let total_bonded = x_staking::validator::total_bonded_tokens(ctx)?;
-    if total_bonded.is_zero() {
-        return Ok((false, false, result));
-    }
-    let percent = counted
-        .total
-        .checked_quo(&total_bonded.to_legacy_dec())
-        .map_err(math)?;
-    if percent < quorum {
-        return Ok((false, false, result));
-    }
-    let non_abstain = counted
-        .total
-        .checked_sub(&counted.results[2])
-        .map_err(math)?;
-    if non_abstain.is_zero() {
-        return Ok((false, false, result));
-    }
-    if counted.results[4]
-        .checked_quo(&counted.total)
-        .map_err(math)?
-        > veto
-    {
-        return Ok((false, true, result));
-    }
-    if counted.results[1].checked_quo(&non_abstain).map_err(math)? > threshold {
-        return Ok((true, false, result));
-    }
-    Ok((false, false, result))
-}
-
 /// cosmos-sdk v0.46 gov `EndBlocker`.
 pub fn end_block(ctx: &mut Context<'_>) -> Result<()> {
     let now: Timestamp = ctx.header.time;
@@ -1165,13 +1106,13 @@ pub fn end_block(ctx: &mut Context<'_>) -> Result<()> {
     }
     for (_, id) in x_gov::expired_queue_entries(ctx, x_gov::ACTIVE_QUEUE_PREFIX, &now)? {
         let mut p = must_get_proposal(ctx, id)?;
-        let (passes, burn, result) = tally(ctx, &p)?;
-        if burn {
+        let tally = x_gov::tally::tally_legacy(ctx, p.id, tally_params)?;
+        if tally.decision.burn_deposits {
             delete_and_burn_deposits(ctx, id)?;
         } else {
             refund_and_delete_deposits(ctx, id)?;
         }
-        let tag = if passes {
+        let tag = if tally.decision.passes {
             let cp = ctx.branch();
             let outer = std::mem::take(&mut ctx.events);
             let mut events = Vec::new();
@@ -1216,7 +1157,7 @@ pub fn end_block(ctx: &mut Context<'_>) -> Result<()> {
             p.status = v1::ProposalStatus::Rejected as i32;
             "proposal_rejected"
         };
-        p.final_tally_result = Some(result);
+        p.final_tally_result = Some(tally.result);
         set_proposal(ctx, &p)?;
         let vend = p.voting_end_time.unwrap_or_default();
         ctx.delete(

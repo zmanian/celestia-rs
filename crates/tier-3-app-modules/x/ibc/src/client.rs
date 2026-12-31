@@ -12,6 +12,8 @@ use celestia_proto::ibc::lightclients::tendermint::v1::ConsensusState as TmConse
 use prost::{Message, Name};
 use sdk::{Context, Result, SdkError};
 
+use cosmos_sdk_ibc::client::{RecoveryError, RecoveryIdError};
+
 use crate::errors::{client as cerr, ibc as ierr};
 use crate::height;
 use crate::host;
@@ -22,17 +24,14 @@ use crate::lightclients::tendermint as tmc;
 pub const SUB_MODULE_NAME: &str = "client";
 /// `KeyNextClientSequence`.
 pub const KEY_NEXT_CLIENT_SEQUENCE: &[u8] = b"nextClientSequence";
-/// `ParamsKey`.
-pub const PARAMS_KEY: &[u8] = b"clientParams";
-/// `AllowAllClients` wildcard.
-pub const ALLOW_ALL_CLIENTS: &str = "*";
+pub use cosmos_sdk_ibc::client::{ALLOW_ALL_CLIENTS, PARAMS_KEY};
 
 /// `exported.Solomachine`.
 pub const SOLOMACHINE: &str = "06-solomachine";
 /// `exported.Tendermint`.
 pub const TENDERMINT: &str = "07-tendermint";
 /// `exported.Localhost` client type.
-pub const LOCALHOST: &str = "09-localhost";
+pub const LOCALHOST: &str = cosmos_sdk_ibc::client::LOCALHOST_CLIENT_ID;
 /// `exported.LocalhostClientID`.
 pub const LOCALHOST_CLIENT_ID: &str = LOCALHOST;
 
@@ -89,41 +88,21 @@ fn decode_err(e: impl std::fmt::Display) -> SdkError {
 // Params
 // ---------------------------------------------------------------------------
 
-/// `Params.Validate`: no blank or duplicate client types; the `*` wildcard
-/// must be alone.
+/// Validate new client parameters for the default Celestia host.
 pub fn validate_params(p: &Params) -> Result<()> {
-    let clients = &p.allowed_clients;
-    if clients.iter().any(|c| c == ALLOW_ALL_CLIENTS) && clients.len() > 1 {
-        return Err(crate::errors::unregistered(format!(
-            "allow list must have only one element because the allow all clients wildcard ({ALLOW_ALL_CLIENTS}) is present"
-        )));
-    }
-    let mut seen = std::collections::BTreeSet::new();
-    for (i, c) in clients.iter().enumerate() {
-        if c.trim().is_empty() {
-            return Err(crate::errors::unregistered(format!(
-                "client type {i} cannot be blank"
-            )));
-        }
-        if !seen.insert(c.as_str()) {
-            return Err(crate::errors::unregistered(format!(
-                "duplicate client type: {c}"
-            )));
-        }
-    }
-    Ok(())
+    validate_params_for(host::DEFAULT_HOST, p)
 }
 
-/// `Params.IsAllowedClient`.
+/// Validate a parameter update using the executing application's release.
+pub fn validate_params_for(ibc: host::IbcGo, p: &Params) -> Result<()> {
+    ibc.validate_clients(&p.allowed_clients)
+        .map_err(|e| crate::errors::unregistered(e.to_string()))
+}
+
+/// Query the stored list without imposing new update rules on old state.
 #[must_use]
 pub fn is_allowed_client(p: &Params, client_type: &str) -> bool {
-    if client_type.trim().is_empty() {
-        return false;
-    }
-    if p.allowed_clients.len() == 1 && p.allowed_clients[0] == ALLOW_ALL_CLIENTS {
-        return true;
-    }
-    p.allowed_clients.iter().any(|c| c == client_type)
+    cosmos_sdk_ibc::client::is_allowed_client(&p.allowed_clients, client_type)
 }
 
 /// `SetParams`.
@@ -256,24 +235,8 @@ pub fn set_all_client_metadata(
 ///
 /// Mirrors the regex `^.*[^\n-]-{1}[1-9][0-9]*$`.
 pub fn parse_chain_id(chain_id: &str) -> Result<u64> {
-    let Some((head, rev)) = chain_id.rsplit_once('-') else {
-        return Ok(0);
-    };
-    let rev_ok = rev
-        .as_bytes()
-        .first()
-        .is_some_and(|b| (b'1'..=b'9').contains(b))
-        && rev.bytes().all(|b| b.is_ascii_digit());
-    let head_ok = !head.contains('\n') && head.chars().last().is_some_and(|c| c != '-');
-    if !(rev_ok && head_ok) {
-        return Ok(0);
-    }
-    // Go panics here (`ErrPanic` once baseapp recovers it).
-    rev.parse::<u64>().map_err(|_| {
-        sdk::error::go_panic(format!(
-            "regex allowed non-number value as last split element for chainID: {chain_id}"
-        ))
-    })
+    cosmos_sdk_ibc::revision::parse_chain_id(chain_id)
+        .map_err(|error| sdk::error::go_panic(error.to_string()))
 }
 
 /// `GetSelfHeight`: `(ParseChainID(chain_id), block height)`.
@@ -550,29 +513,20 @@ impl Status {
     }
 }
 
-/// `IsRevisionFormat`: `^.*[^\n-]-{1}[1-9][0-9]*$`.
-#[must_use]
-pub fn is_revision_format(chain_id: &str) -> bool {
-    let Some((head, rev)) = chain_id.rsplit_once('-') else {
-        return false;
-    };
-    let rev_ok = rev
-        .as_bytes()
-        .first()
-        .is_some_and(|b| (b'1'..=b'9').contains(b))
-        && rev.bytes().all(|b| b.is_ascii_digit());
-    let head_ok = !head.contains('\n') && head.chars().last().is_some_and(|c| c != '-');
-    rev_ok && head_ok
-}
+pub use cosmos_sdk_ibc::revision::is_revision_format;
 
-/// `SetRevisionNumber` (callers check `is_revision_format` first).
+/// Celestia's modern and legacy keepers format the revision through a
+/// signed 64-bit integer. The caller checks the original chain ID first.
 #[must_use]
 pub fn set_revision_number(chain_id: &str, revision: u64) -> String {
-    let mut parts: Vec<String> = chain_id.split('-').map(str::to_owned).collect();
-    if let Some(last) = parts.last_mut() {
-        *last = revision.to_string();
-    }
-    parts.join("-")
+    set_revision_number_for(crate::host::DEFAULT_HOST, chain_id, revision)
+}
+
+/// Keep the original chain ID if the client does not use revision suffixes.
+#[must_use]
+pub fn set_revision_number_for(ibc: crate::host::IbcGo, chain_id: &str, revision: u64) -> String {
+    ibc.set_revision_number(chain_id, revision)
+        .unwrap_or_else(|| chain_id.to_owned())
 }
 
 /// Latest height of a packed client state.
@@ -583,7 +537,7 @@ pub fn latest_height_of(any: &Any) -> Result<Height> {
 /// `GenerateClientIdentifier`.
 pub fn generate_client_identifier(ctx: &mut Context<'_>, client_type: &str) -> Result<String> {
     let seq = get_next_client_sequence(ctx)?;
-    let id = format!("{client_type}-{seq}");
+    let id = cosmos_sdk_ibc::client::format_identifier(client_type, seq);
     set_next_client_sequence(ctx, seq.wrapping_add(1))?;
     Ok(id)
 }
@@ -617,8 +571,13 @@ impl ClientMessage {
 
     /// `ValidateBasic`.
     pub fn validate_basic(&self) -> Result<()> {
+        self.validate_basic_for(host::DEFAULT_HOST)
+    }
+
+    /// Apply the host release to identifiers embedded in a client message.
+    pub fn validate_basic_for(&self, ibc: host::IbcGo) -> Result<()> {
         match self {
-            Self::Tendermint(m) => tmc::validate_client_message(m),
+            Self::Tendermint(m) => tmc::validate_client_message_for(ibc, m),
             Self::Solomachine(m) => smc::validate_client_message(m),
         }
     }
@@ -1022,39 +981,63 @@ pub fn upgrade_client(
     Ok(())
 }
 
-/// `RecoverClient`'s check that the substitute is ahead of the subject.
-fn check_recovery_heights(subject: &ClientState, substitute: &ClientState) -> Result<()> {
-    let (sh, uh) = (subject.latest_height(), substitute.latest_height());
-    if height::gte(&sh, &uh) {
-        return Err(cerr::invalid_height(format!(
-            "subject client state latest height is greater or equal to substitute client state latest height ({} >= {})",
-            height::to_string(&sh),
-            height::to_string(&uh)
-        )));
+/// Validate the two recovery identifiers after the application's signer check.
+pub fn validate_recovery_ids(ibc: host::IbcGo, subject: &str, substitute: &str) -> Result<()> {
+    ibc.validate_recovery_ids(
+        &gostr::to_go_bytes(subject),
+        &gostr::to_go_bytes(substitute),
+    )
+    .map_err(|e| match e {
+        RecoveryIdError::Subject(err) => host::err_invalid_id(&err.log(subject)),
+        RecoveryIdError::Substitute(err) => host::err_invalid_id(&err.log(substitute)),
+        RecoveryIdError::Same => {
+            cerr::invalid_substitute("subject and substitute clients must be different")
+        }
+    })
+}
+
+/// Attach the registered client error to the keeper's versioned diagnostic.
+#[must_use]
+pub fn recovery_error(error: RecoveryError) -> SdkError {
+    match error {
+        RecoveryError::ActiveSubject(log) => cerr::invalid_recovery_client(log),
+        RecoveryError::NonIncreasingHeight(log) => cerr::invalid_height(log),
+        RecoveryError::InactiveSubstitute(log) => cerr::client_not_active(log),
     }
-    Ok(())
+}
+
+fn check_recovery_substitute(
+    ctx: &mut Context<'_>,
+    subject: &ClientState,
+    substitute_id: &str,
+    substitute: &ClientState,
+) -> Result<()> {
+    host::DEFAULT_HOST.check_recovery_substitute(
+        substitute_id,
+        ctx,
+        |ctx| Ok(client_status(ctx, substitute_id, substitute)?.as_str()),
+        |_| {
+            Ok((
+                height::parts(&subject.latest_height()),
+                height::parts(&substitute.latest_height()),
+            ))
+        },
+        recovery_error,
+    )
 }
 
 /// Keeper `RecoverClient`.
 pub fn recover_client(ctx: &mut Context<'_>, subject_id: &str, substitute_id: &str) -> Result<()> {
     let subject = client_state(ctx, subject_id)?
         .ok_or_else(|| cerr::client_not_found(format!("subject client with ID {subject_id}")))?;
-    if client_status(ctx, subject_id, &subject)? == Status::Active {
-        return Err(cerr::invalid_recovery_client(
-            "cannot recover Active subject client",
-        ));
-    }
+    let status = client_status(ctx, subject_id, &subject)?;
+    host::DEFAULT_HOST
+        .check_recovery_subject(subject_id, status.as_str())
+        .map_err(recovery_error)?;
     let substitute = client_state(ctx, substitute_id)?.ok_or_else(|| {
         cerr::client_not_found(format!("substitute client with ID {substitute_id}"))
     })?;
-    check_recovery_heights(&subject, &substitute)?;
-    let status = client_status(ctx, substitute_id, &substitute)?;
-    if status != Status::Active {
-        return Err(cerr::client_not_active(format!(
-            "substitute client is not Active, status is {}",
-            status.as_str()
-        )));
-    }
+    check_recovery_substitute(ctx, &subject, substitute_id, &substitute)?;
     let res = match &subject {
         ClientState::Tendermint(c) => tmc::check_substitute_and_update_state(
             ctx,
@@ -1270,6 +1253,43 @@ mod tests {
         );
     }
 
+    /// v8 rejects an active subject before loading the substitute, then
+    /// compares heights even when the substitute is frozen.
+    #[test]
+    fn recovery_uses_the_v8_read_order() {
+        let mut ms = localhost_ctx_ms();
+        let mut ctx = sm_create_ctx(&mut ms);
+        let subject = "06-solomachine-1";
+        let substitute = "06-solomachine-2";
+        let solo = |sequence, is_frozen| {
+            ClientState::Solomachine(Box::new(sm::ClientState {
+                sequence,
+                is_frozen,
+                ..Default::default()
+            }))
+            .to_any()
+        };
+        set_client_state(&mut ctx, subject, &solo(10, false)).unwrap();
+        let active = recover_client(&mut ctx, subject, substitute).unwrap_err();
+        assert_eq!(active.code, 24);
+        assert_eq!(
+            active.log,
+            "cannot recover Active subject client: invalid recovery client"
+        );
+
+        set_client_state(&mut ctx, subject, &solo(10, true)).unwrap();
+        set_client_state(&mut ctx, substitute, &solo(10, true)).unwrap();
+        let equal = recover_client(&mut ctx, subject, substitute).unwrap_err();
+        assert_eq!(equal.code, 26);
+        set_client_state(&mut ctx, substitute, &solo(11, true)).unwrap();
+        let inactive = recover_client(&mut ctx, subject, substitute).unwrap_err();
+        assert_eq!(inactive.code, 29);
+        assert_eq!(
+            inactive.log,
+            "substitute client is not Active, status is Frozen: client state is not active"
+        );
+    }
+
     /// ibc-go v8.7.2 `RecoverClient` names both latest heights; a passed
     /// `MsgRecoverClient` proposal stores the text as `failed_reason`
     /// (fuzz-exec `ibc-upgrades` seed 93031, h=521, #884).
@@ -1281,14 +1301,17 @@ mod tests {
                 ..Default::default()
             }))
         };
-        let error = check_recovery_heights(&solo(1001), &solo(1001))
+        let mut ms = localhost_ctx_ms();
+        let mut ctx = sm_create_ctx(&mut ms);
+        let id = "06-solomachine-2";
+        let error = check_recovery_substitute(&mut ctx, &solo(1001), id, &solo(1001))
             .expect_err("equal heights are rejected");
         assert_eq!(
             error.log,
             "subject client state latest height is greater or equal to substitute client \
              state latest height (0-1001 >= 0-1001): invalid height"
         );
-        assert!(check_recovery_heights(&solo(1000), &solo(1001)).is_ok());
+        assert!(check_recovery_substitute(&mut ctx, &solo(1000), id, &solo(1001)).is_ok());
     }
 
     fn localhost_ctx_ms() -> sdk::MultiStore {

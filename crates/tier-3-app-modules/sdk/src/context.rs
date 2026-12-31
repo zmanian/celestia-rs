@@ -2,7 +2,7 @@
 
 use celestia_core_proto::abci::{Misbehavior, VoteInfo};
 use celestia_core_proto::tendermint::types::ConsensusParams;
-use kvstore::{GasConfig, GasMeter};
+use kvstore::{GasConfig, GasMeter, MeteredCursor, StoreCharge};
 
 use crate::error::{Result, SdkError, sdk};
 use crate::event::EventManager;
@@ -61,6 +61,13 @@ fn gas_err(e: kvstore::Error) -> SdkError {
     }
 }
 
+fn charge_store(meter: &mut GasMeter, charge: StoreCharge) -> Result<()> {
+    let gas = charge
+        .amount
+        .ok_or_else(|| sdk::out_of_gas("gas overflow"))?;
+    meter.consume(gas, charge.descriptor).map_err(gas_err)
+}
+
 /// The execution context threaded through keepers.
 #[derive(Debug)]
 pub struct Context<'a> {
@@ -73,6 +80,8 @@ pub struct Context<'a> {
     pub events: EventManager,
     /// Execution mode.
     pub mode: ExecMode,
+    /// Check state initialized by InitChain, before the first commit.
+    pub initial_block: bool,
     /// Consensus params in effect.
     pub consensus_params: ConsensusParams,
     /// Votes of the last commit (`FinalizeBlock.decided_last_commit`).
@@ -102,6 +111,7 @@ impl<'a> Context<'a> {
             gas: GasMeter::infinite(),
             events: EventManager::default(),
             mode,
+            initial_block: false,
             consensus_params: ConsensusParams::default(),
             vote_infos: Vec::new(),
             misbehavior: Vec::new(),
@@ -121,6 +131,12 @@ impl<'a> Context<'a> {
     #[must_use]
     pub fn is_sdk_v046(&self) -> bool {
         crate::version::is_sdk_v046(self.consensus_params.version.as_ref().map_or(0, |v| v.app))
+    }
+
+    /// Effective SDK for shared storage and execution rules.
+    #[must_use]
+    pub fn sdk_version(&self) -> crate::version::SdkVersion {
+        crate::version::sdk_version(self.consensus_params.version.as_ref().map_or(0, |v| v.app))
     }
 
     /// The release celestia-rs runs for this context
@@ -161,37 +177,22 @@ impl<'a> Context<'a> {
         })
     }
 
-    fn consume(&mut self, amount: u64, desc: &'static str) -> Result<()> {
-        self.gas.consume(amount, desc).map_err(gas_err)
-    }
-
-    fn consume_bytes(&mut self, per_byte: u64, len: usize, desc: &'static str) -> Result<()> {
-        let amount = per_byte
-            .checked_mul(len as u64)
-            .ok_or_else(|| sdk::out_of_gas("gas overflow"))?;
-        self.consume(amount, desc)
-    }
-
     /// Gas-metered `Get` (`gaskv.Store.Get`). The store under it asserts
     /// the key after the flat charge ([`crate::store::assert_valid_key`]),
     /// so an invalid key is a Go panic before the per-byte charges.
     pub fn get(&mut self, store: &str, key: &[u8]) -> Result<Option<Vec<u8>>> {
         let c = self.config(store)?;
-        self.consume(c.read_cost_flat, "ReadFlat")?;
-        let v = self.ms.get(store, key)?;
-        self.consume_bytes(c.read_cost_per_byte, key.len(), "ReadPerByte")?;
-        self.consume_bytes(
-            c.read_cost_per_byte,
-            v.as_ref().map_or(0, Vec::len),
-            "ReadPerByte",
-        )?;
-        Ok(v)
+        c.read(
+            key.len(),
+            || Ok(self.ms.get(store, key)?),
+            |charge| charge_store(&mut self.gas, charge),
+        )
     }
 
     /// Gas-metered `Has` (the key is asserted after the charge).
     pub fn has(&mut self, store: &str, key: &[u8]) -> Result<bool> {
         let c = self.config(store)?;
-        self.consume(c.has_cost, "Has")?;
+        charge_store(&mut self.gas, c.has())?;
         Ok(self.ms.get(store, key)?.is_some())
     }
 
@@ -207,9 +208,9 @@ impl<'a> Context<'a> {
         let c = self.config(store)?;
         crate::store::assert_valid_key(&key)?;
         crate::store::assert_valid_value_len(value.len())?;
-        self.consume(c.write_cost_flat, "WriteFlat")?;
-        self.consume_bytes(c.write_cost_per_byte, key.len(), "WritePerByte")?;
-        self.consume_bytes(c.write_cost_per_byte, value.len(), "WritePerByte")?;
+        c.write(key.len(), value.len(), |charge| {
+            charge_store(&mut self.gas, charge)
+        })?;
         self.ms.set(store, key, value)?;
         Ok(())
     }
@@ -217,7 +218,7 @@ impl<'a> Context<'a> {
     /// Gas-metered `Delete` (the key is asserted after the charge).
     pub fn delete(&mut self, store: &str, key: &[u8]) -> Result<()> {
         let c = self.config(store)?;
-        self.consume(c.delete_cost, "Delete")?;
+        charge_store(&mut self.gas, c.delete())?;
         self.ms.delete(store, key)?;
         Ok(())
     }
@@ -250,11 +251,7 @@ impl<'a> Context<'a> {
     /// snapshot themselves.
     pub fn charge_iter_seek(&mut self, store: &str, entry: Option<(usize, usize)>) -> Result<()> {
         let c = self.config(store)?;
-        if let Some((k, v)) = entry {
-            self.consume_bytes(c.read_cost_per_byte, k, "ValuePerByte")?;
-            self.consume_bytes(c.read_cost_per_byte, v, "ValuePerByte")?;
-        }
-        self.consume(c.iter_next_cost_flat, "IterNextFlat")
+        c.seek(entry, |charge| charge_store(&mut self.gas, charge))
     }
 
     /// Iterates the keys in `[start, end)` (`None`: unbounded), ascending.
@@ -282,15 +279,14 @@ impl<'a> Context<'a> {
     ) -> Result<Iter> {
         let config = self.config(store)?;
         let mut items = self.ms.lazy_range(store, start, end, rev)?;
-        let cur = items.next().transpose()?;
-        let it = Iter {
+        let cursor = MeteredCursor::open(config, items.next().transpose()?, |charge| {
+            charge_store(&mut self.gas, charge)
+        })?;
+        Ok(Iter {
             items,
-            cur,
-            config,
+            cursor,
             started: false,
-        };
-        it.seek_gas(self)?;
-        Ok(it)
+        })
     }
 }
 
@@ -300,32 +296,22 @@ impl<'a> Context<'a> {
 #[derive(Debug)]
 pub struct Iter {
     items: crate::store::LazyRange,
-    /// The entry the iterator is positioned at (`None`: past the end).
-    cur: Option<(Vec<u8>, Vec<u8>)>,
-    config: GasConfig,
+    cursor: MeteredCursor<(Vec<u8>, Vec<u8>)>,
     started: bool,
 }
 
 impl Iter {
-    fn seek_gas(&self, ctx: &mut Context<'_>) -> Result<()> {
-        if let Some((k, v)) = &self.cur {
-            ctx.consume_bytes(self.config.read_cost_per_byte, k.len(), "ValuePerByte")?;
-            ctx.consume_bytes(self.config.read_cost_per_byte, v.len(), "ValuePerByte")?;
-        }
-        ctx.consume(self.config.iter_next_cost_flat, "IterNextFlat")
-    }
-
-    /// Returns the next element, charging gas like `Next()` + `Valid()`.
+    /// The first call reads the current row. Later calls advance the
+    /// iterator, charging the old row before reading the next one.
     pub fn next(&mut self, ctx: &mut Context<'_>) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if self.started {
-            if self.cur.is_none() {
-                return Ok(None);
-            }
-            self.seek_gas(ctx)?;
-            self.cur = self.items.next().transpose()?;
+            self.cursor.advance(
+                |charge| charge_store(&mut ctx.gas, charge),
+                |_| self.items.next().transpose().map_err(Into::into),
+            )?;
         }
         self.started = true;
-        Ok(self.cur.clone())
+        Ok(self.cursor.current().cloned())
     }
 
     /// Every element without charging further gas (for callers that in Go
@@ -333,7 +319,7 @@ impl Iter {
     /// stores). Call it on a fresh iterator; prefer [`Self::next`].
     pub fn into_items(self) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         debug_assert!(!self.started, "into_items after next");
-        let mut out: Vec<_> = self.cur.into_iter().collect();
+        let mut out: Vec<_> = self.cursor.into_current().into_iter().collect();
         for e in self.items {
             out.push(e?);
         }
@@ -341,18 +327,7 @@ impl Iter {
     }
 }
 
-/// Smallest key greater than every key with `prefix` (`storetypes.PrefixEndBytes`).
-#[must_use]
-pub fn prefix_end(prefix: &[u8]) -> Option<Vec<u8>> {
-    let mut end = prefix.to_vec();
-    while let Some(last) = end.pop() {
-        if last < 0xff {
-            end.push(last + 1);
-            return Some(end);
-        }
-    }
-    None
-}
+pub use kvstore::prefix_end_bytes as prefix_end;
 
 #[cfg(test)]
 mod tests {
@@ -389,6 +364,43 @@ mod tests {
         let before = ctx.gas.consumed();
         assert_eq!(ctx.get("s", b"ab")?, Some(b"xyz".to_vec()));
         assert_eq!(ctx.gas.consumed() - before, 1000 + 3 * 2 + 3 * 3);
+        Ok(())
+    }
+
+    /// SDK gas traces distinguish reads, writes and seeks, including transient storage.
+    #[test]
+    fn store_charges_keep_sdk_order_and_descriptors() -> Result<()> {
+        let mut ms = setup();
+        ms.mount("t", Kind::Transient)?;
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        ctx.gas.record_charges();
+        assert!(ctx.get("s", b"none")?.is_none());
+        ctx.set("s", b"key".to_vec(), b"abcdefgh".to_vec())?;
+        assert!(ctx.has("s", b"key")?);
+        ctx.charge_iter_seek("s", Some((3, 8)))?;
+        ctx.delete("s", b"key")?;
+        assert!(ctx.get("t", b"none")?.is_none());
+        ctx.charge_iter_seek("t", None)?;
+        assert_eq!(
+            ctx.gas.take_charges(),
+            [
+                (1000, "ReadFlat"),
+                (12, "ReadPerByte"),
+                (0, "ReadPerByte"),
+                (2000, "WriteFlat"),
+                (90, "WritePerByte"),
+                (240, "WritePerByte"),
+                (1000, "Has"),
+                (9, "ValuePerByte"),
+                (24, "ValuePerByte"),
+                (30, "IterNextFlat"),
+                (1000, "Delete"),
+                (100, "ReadFlat"),
+                (0, "ReadPerByte"),
+                (0, "ReadPerByte"),
+                (3, "IterNextFlat")
+            ]
+        );
         Ok(())
     }
 

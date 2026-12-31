@@ -6,6 +6,7 @@ use celestia_proto::ibc::applications::transfer::v1::MsgTransfer;
 use celestia_proto::ibc::core::channel::v1::{Counterparty, Order, Packet};
 use celestia_proto::ibc::core::client::v1::Height;
 use celestia_proto::packetforward::v1::InFlightPacket;
+use cosmos_sdk_ibc::forward;
 use prost::Message;
 use sdk::coins::{Amount, Coin};
 use sdk::{Context, Result, SdkError};
@@ -16,8 +17,7 @@ use x_transfer::relay::{self, PacketData};
 use crate::memo::{self, ForwardMetadata, Pfm, Recv};
 use crate::{STORE_KEY, refund_packet_key};
 
-/// `DefaultForwardTransferPacketTimeoutTimestamp`: 10 minutes.
-pub const DEFAULT_FORWARD_TIMEOUT_NS: i64 = 600_000_000_000;
+pub use cosmos_sdk_ibc::forward::DEFAULT_FORWARD_TIMEOUT_NS;
 
 /// `packetforward.IBCMiddleware`.
 #[derive(Debug, Clone)]
@@ -47,12 +47,12 @@ impl<A> PacketForwardMiddleware<A> {
     /// timeout that is not positive).
     #[must_use]
     pub fn timeout_and_retries(&self, md: &ForwardMetadata) -> (i64, u8) {
-        let timeout = if md.timeout <= 0 {
-            self.forward_timeout
-        } else {
-            md.timeout
-        };
-        (timeout, md.retries.unwrap_or(self.retries_on_timeout))
+        forward::timeout_and_retries(
+            md.timeout,
+            md.retries,
+            self.forward_timeout,
+            self.retries_on_timeout,
+        )
     }
 }
 
@@ -107,10 +107,7 @@ fn emit_forward_error(
 
 /// The text of PFM's `newErrorAcknowledgement(err)`.
 fn pfm_error_text(ctx: &Context<'_>, err: &str) -> String {
-    match pfm(ctx) {
-        Pfm::Upstream => format!("{ERROR_ACK_PREFIX}{err}"),
-        Pfm::Fork => FORK_ERROR_ACK_MESSAGE.to_owned(),
-    }
+    gostr::from_go_vec(pfm(ctx).error_message(&gostr::to_go_bytes(err)))
 }
 
 /// `newErrorAcknowledgement` for the received packet `p` (the fork's
@@ -130,20 +127,19 @@ fn error_ack(ctx: &mut Context<'_>, p: &Packet, err: &str) -> Acknowledgement {
     Acknowledgement::error_string(&pfm_error_text(ctx, err))
 }
 
-/// Whether the context executes app version 12 or later.
-fn is_v12(ctx: &Context<'_>) -> bool {
+/// Resolve both releases from the executing version, which can differ
+/// from the committed header on an upgrade height.
+fn keeper(ctx: &Context<'_>) -> cosmos_sdk_ibc::forward::Middleware {
     let v = ctx.consensus_params.version.as_ref().map_or(0, |v| v.app);
-    sdk::version::is_v12(sdk::version::executing(v))
+    memo::for_app(sdk::version::executing(v))
 }
 
-/// The PFM release of the executing app version: the Celestia fork from
-/// app version 12, upstream v8.2.0 before.
 fn pfm(ctx: &Context<'_>) -> Pfm {
-    if is_v12(ctx) {
-        Pfm::Fork
-    } else {
-        Pfm::Upstream
-    }
+    keeper(ctx).rules()
+}
+
+fn is_v12(ctx: &Context<'_>) -> bool {
+    pfm(ctx) == Pfm::Fork
 }
 
 /// celestia-app v12 `fixedPFMErrorAck`: the text of
@@ -158,12 +154,11 @@ fn fixed_error_ack() -> String {
 /// `GetReceiver`: `bech32(address.Hash(ModuleName, "<channel>/<sender>")[:20])`.
 #[must_use]
 pub fn get_receiver(channel: &str, original_sender: &str) -> String {
-    let typ = hash::sha256(crate::MODULE_NAME.as_bytes());
-    let mut pre = typ.to_vec();
-    let sender = format!("{channel}/{original_sender}");
-    pre.extend_from_slice(&gostr::to_go_bytes(&sender));
-    let h = hash::sha256(&pre);
-    sdk::address::to_bech32(sdk::address::prefixes().acc, &h[..20])
+    let bytes = forward::receiver_address(
+        &gostr::to_go_bytes(channel),
+        &gostr::to_go_bytes(original_sender),
+    );
+    sdk::address::to_bech32(sdk::address::prefixes().acc, &bytes)
 }
 
 /// `getDenomForThisChain`.
@@ -175,17 +170,9 @@ pub fn denom_for_this_chain(
     cp_channel: &str,
     denom: &str,
 ) -> String {
-    let cp_prefix = format!("{cp_port}/{cp_channel}/");
-    if let Some(unwound) = denom.strip_prefix(&cp_prefix) {
-        let trace = relay::parse_denom_trace(unwound);
-        if trace.path.is_empty() {
-            return unwound.to_owned();
-        }
-        return x_transfer::ibc_denom(&trace);
-    }
-    x_transfer::ibc_denom(&relay::parse_denom_trace(&format!(
-        "{port}/{channel}/{denom}"
-    )))
+    x_ibc::host::DEFAULT_HOST
+        .receive_denom((cp_port, cp_channel), (port, channel), denom)
+        .bank_denom()
 }
 
 fn parse_amount(s: &str) -> Option<Amount> {
@@ -203,30 +190,34 @@ pub fn forward_msg_transfer(
     sender: &str,
     timeout: i64,
 ) -> Result<MsgTransfer> {
-    let memo = match &md.next {
-        Some(Ok(s)) => s.clone(),
-        Some(Err(e)) => return Err(sdk::error::sdk::json_marshal(e.clone())),
-        None => String::new(),
-    };
-    #[expect(
-        clippy::cast_sign_loss,
-        clippy::cast_possible_truncation,
-        reason = "Go uses uint64(ctx.BlockTime().UnixNano()); block times fall in 1970 to 2262"
-    )]
-    let now = x_ibc::lightclients::tendermint::block_time(ctx) as i64 as u64;
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint64(timeout); the timeout is never negative"
-    )]
+    forward_msg_transfer_with(keeper(ctx), ctx, md, token, sender, timeout)
+}
+
+/// Build the transfer for an explicit middleware and IBC host pair.
+pub fn forward_msg_transfer_with(
+    middleware: forward::Middleware,
+    ctx: &Context<'_>,
+    md: &ForwardMetadata,
+    token: &Coin,
+    sender: &str,
+    timeout: i64,
+) -> Result<MsgTransfer> {
+    let now = x_ibc::lightclients::tendermint::block_time(ctx);
+    let transfer = middleware
+        .forward_transfer(md, token.to_proto(), sender, now, timeout, false)
+        .map_err(sdk::error::sdk::json_marshal)?;
     Ok(MsgTransfer {
-        source_port: md.port.clone(),
-        source_channel: md.channel.clone(),
-        token: Some(token.to_proto()),
-        sender: sender.to_owned(),
-        receiver: md.receiver.clone(),
-        timeout_height: Some(Height::default()),
-        timeout_timestamp: now.wrapping_add(timeout as u64),
-        memo,
+        source_port: transfer.port.to_owned(),
+        source_channel: transfer.channel.to_owned(),
+        token: Some(transfer.token),
+        sender: transfer.sender.to_owned(),
+        receiver: transfer.receiver.to_owned(),
+        timeout_height: Some(Height {
+            revision_number: transfer.timeout_height.revision_number,
+            revision_height: transfer.timeout_height.revision_height,
+        }),
+        timeout_timestamp: transfer.timeout_timestamp,
+        memo: transfer.memo.cloned().unwrap_or_default(),
     })
 }
 
@@ -236,61 +227,52 @@ thread_local! {
     static SENT: std::cell::RefCell<Vec<MsgTransfer>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Borrow the original packet before its receiver and memo are changed.
+/// Retries keep this record and decrement the remaining retry count.
+#[must_use]
+pub fn original_packet<'a>(
+    src: &'a Packet,
+    sender: &'a str,
+    timeout_ns: u64,
+    retries: u8,
+    nonrefundable: bool,
+) -> forward::InFlight<'a> {
+    forward::InFlight::from_packet(
+        x_ibc::channel::packet_fields(src),
+        sender,
+        timeout_ns,
+        retries,
+        nonrefundable,
+    )
+}
+
 /// `ForwardTransferPacket`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors Go's ForwardTransferPacket arguments"
-)]
 fn forward_transfer_packet(
     ctx: &mut Context<'_>,
-    in_flight: Option<InFlightPacket>,
-    src: &Packet,
-    src_sender: &str,
     receiver: &str,
     md: &ForwardMetadata,
     token: &Coin,
-    max_retries: u8,
     timeout: i64,
-    nonrefundable: bool,
+    in_flight: impl FnOnce() -> Vec<u8>,
 ) -> Result<()> {
     let msg = forward_msg_transfer(ctx, md, token, receiver, timeout)?;
     #[cfg(test)]
     SENT.with(|s| s.borrow_mut().push(msg.clone()));
-    let res = relay::transfer(ctx, &msg).map_err(|e| {
-        if is_panic(&e) {
-            e
-        } else {
-            sdk::error::sdk::insufficient_funds(e.log)
-        }
-    })?;
-    let ifp = match in_flight {
-        Some(mut p) => {
-            p.retries_remaining -= 1;
-            p
-        }
-        None => InFlightPacket {
-            packet_data: src.data.clone(),
-            original_sender_address: src_sender.to_owned(),
-            refund_channel_id: src.destination_channel.clone(),
-            refund_port_id: src.destination_port.clone(),
-            refund_sequence: src.sequence,
-            packet_src_port_id: src.source_port.clone(),
-            packet_src_channel_id: src.source_channel.clone(),
-            packet_timeout_timestamp: src.timeout_timestamp,
-            packet_timeout_height: x_ibc::height::to_string(
-                &src.timeout_height.unwrap_or_default(),
-            ),
-            retries_remaining: i32::from(max_retries),
-            #[expect(
-                clippy::cast_sign_loss,
-                reason = "mirrors Go's uint64(timeout); the timeout is never negative"
-            )]
-            timeout: timeout as u64,
-            nonrefundable,
+    md.send_then_record(
+        ctx,
+        |ctx| {
+            relay::transfer(ctx, &msg)
+                .map(|sent| sent.sequence)
+                .map_err(|e| {
+                    if is_panic(&e) {
+                        e
+                    } else {
+                        sdk::error::sdk::insufficient_funds(e.log)
+                    }
+                })
         },
-    };
-    let key = refund_packet_key(&md.channel, &md.port, res.sequence);
-    ctx.set(STORE_KEY, key, ifp.encode_to_vec())
+        |ctx, key| ctx.set(STORE_KEY, key, in_flight()),
+    )
 }
 
 fn decode_in_flight(bz: &[u8]) -> Result<InFlightPacket> {
@@ -389,98 +371,118 @@ fn write_ack_for_forwarded_packet(
     ctx: &mut Context<'_>,
     p: &Packet,
     data: &PacketData,
-    ifp: &InFlightPacket,
+    ifp: InFlightPacket,
     ack: &AckResponse,
     nil_result: bool,
 ) -> Result<()> {
+    use forward::AcknowledgementDisposition as Disposition;
+
     let (_, cap) =
         x_ibc::channel::lookup_module_by_channel(ctx, &ifp.refund_port_id, &ifp.refund_channel_id)
             .map_err(|e| e.wrap("could not retrieve module from port-id"))?;
-    let mut ack = ack.clone();
-    if !ack.success() {
-        if ifp.nonrefundable {
-            move_funds_to_user_recoverable_account(ctx, p, data, ifp)?;
-            let err = match &ack {
-                AckResponse::Error(e) => e.clone(),
-                _ => String::new(),
+    let middleware = keeper(ctx);
+    match middleware
+        .acknowledgement_disposition(ack.success(), ifp.nonrefundable)
+        .map_err(plain)?
+    {
+        Disposition::Pass => {}
+        Disposition::RecoverNonrefundable => {
+            move_funds_to_user_recoverable_account(ctx, p, data, &ifp)?;
+            let err = match ack {
+                AckResponse::Error(e) => e.as_str(),
+                _ => "",
             };
-            ack = AckResponse::Result(
-                format!("packet forward failed after point of no return: {err}").into_bytes(),
-            );
-            return write_refund_ack(ctx, &cap, ifp, &ack, false);
+            let result = middleware
+                .nonrefundable_failure_result(&gostr::to_go_bytes(err))
+                .map_err(plain)?;
+            return write_refund_ack(ctx, &cap, ifp, &AckResponse::Result(result), false);
         }
-        let mut full = data.denom.clone();
-        if data.denom.starts_with("ibc/") {
-            full = relay::denom_path_from_hash(ctx, &data.denom)?;
-        }
-        let amount = parse_amount(&data.amount).ok_or_else(|| {
-            plain(format!(
-                "failed to parse amount from packet data for forward refund: {}",
-                data.amount
-            ))
-        })?;
-        let token = relay::new_coin(
-            &x_transfer::ibc_denom(&relay::parse_denom_trace(&full)),
-            amount,
-        )?;
-        let escrow = x_transfer::escrow_address(&p.source_port, &p.source_channel);
-        let refund_escrow = x_transfer::escrow_address(&ifp.refund_port_id, &ifp.refund_channel_id);
-        let new_token = relay::coins(&token);
-        if relay::sender_chain_is_source(&p.source_port, &p.source_channel, &full) {
-            if relay::sender_chain_is_source(&ifp.refund_port_id, &ifp.refund_channel_id, &full) {
-                x_bank::send_coins(ctx, &escrow, &refund_escrow, &new_token).map_err(|e| {
-                    plain(format!(
-                        "failed to send coins from escrow account to refund escrow account: {}",
-                        e.log
-                    ))
-                })?;
+        Disposition::Refund => {
+            let path;
+            let full = if data.denom.starts_with("ibc/") {
+                path = relay::denom_path_from_hash(ctx, &data.denom)?;
+                &path
             } else {
-                x_bank::send_from_account_to_module(
-                    ctx,
-                    &escrow,
-                    x_transfer::MODULE_NAME,
-                    &new_token,
-                )
-                .map_err(|e| {
-                    plain(format!(
-                        "failed to send coins from escrow to module account for burn: {}",
-                        e.log
-                    ))
-                })?;
-                x_bank::burn_coins(ctx, x_transfer::MODULE_NAME, &new_token).map_err(|e| {
-                    sdk::error::go_panic(format!(
-                        "cannot burn coins after a successful send from escrow account to module account: {}",
-                        e.log
-                    ))
-                })?;
-                relay::sub_escrow(ctx, &token)?;
-            }
-        } else {
-            x_bank::mint_coins(ctx, x_transfer::MODULE_NAME, &new_token).map_err(|e| {
+                &data.denom
+            };
+            let amount = parse_amount(&data.amount).ok_or_else(|| {
                 plain(format!(
-                    "cannot mint coins to the {} module account: {}",
-                    x_transfer::MODULE_NAME,
-                    e.log
+                    "failed to parse amount from packet data for forward refund: {}",
+                    data.amount
                 ))
             })?;
-            x_bank::send_from_module_to_account(
-                ctx,
-                x_transfer::MODULE_NAME,
-                &refund_escrow,
-                &new_token,
-            )
-            .map_err(|e| {
-                plain(format!(
-                    "cannot send coins from the {} module to the escrow account {}: {}",
-                    x_transfer::MODULE_NAME,
-                    sdk::address::to_bech32(sdk::address::prefixes().acc, &refund_escrow),
-                    e.log
-                ))
-            })?;
-            relay::add_escrow(ctx, &token)?;
+            let outgoing = (p.source_port.as_str(), p.source_channel.as_str());
+            let incoming = (ifp.refund_port_id.as_str(), ifp.refund_channel_id.as_str());
+            let refund = middleware.refund(outgoing, incoming, full);
+            let token = relay::new_coin(&refund.trace.bank_denom(), amount)?;
+            apply_refund(ctx, refund.action, &token, outgoing, incoming)?;
         }
     }
-    write_refund_ack(ctx, &cap, ifp, &ack, nil_result)
+    write_refund_ack(ctx, &cap, ifp, ack, nil_result)
+}
+
+/// Apply the two legs of a refundable forward after resolving the local coin.
+/// The caller writes the acknowledgement in the same cached context.
+pub fn apply_refund(
+    ctx: &mut Context<'_>,
+    action: forward::RefundAction,
+    token: &Coin,
+    outgoing: (&str, &str),
+    incoming: (&str, &str),
+) -> Result<()> {
+    use forward::RefundOperation as Op;
+    use x_transfer::MODULE_NAME;
+
+    let escrow = x_transfer::escrow_address(outgoing.0, outgoing.1);
+    let refund_escrow = x_transfer::escrow_address(incoming.0, incoming.1);
+    let coins = relay::coins(token);
+    action.apply(|op| {
+        let result = match op {
+            Op::MoveEscrow => x_bank::send_coins(ctx, &escrow, &refund_escrow, &coins),
+            Op::SendToModule => {
+                x_bank::send_from_account_to_module(ctx, &escrow, MODULE_NAME, &coins)
+            }
+            Op::Burn => x_bank::burn_coins(ctx, MODULE_NAME, &coins),
+            Op::DecreaseEscrow => relay::sub_escrow(ctx, token),
+            Op::Mint => x_bank::mint_coins(ctx, MODULE_NAME, &coins),
+            Op::PayEscrow => {
+                x_bank::send_from_module_to_account(ctx, MODULE_NAME, &refund_escrow, &coins)
+            }
+            Op::IncreaseEscrow => relay::add_escrow(ctx, token),
+        };
+        result.map_err(|error| refund_error(op, &refund_escrow, error))
+    })
+}
+
+// Keeper errors include the failed operation. An existing panic propagates
+// unchanged, including one raised by a bank call before its normal return.
+fn refund_error(op: forward::RefundOperation, escrow: &[u8], error: SdkError) -> SdkError {
+    use forward::RefundOperation as Op;
+    if is_panic(&error) {
+        return error;
+    }
+    let log = &error.log;
+    match op {
+        Op::MoveEscrow => plain(format!(
+            "failed to send coins from escrow account to refund escrow account: {log}"
+        )),
+        Op::SendToModule => plain(format!(
+            "failed to send coins from escrow to module account for burn: {log}"
+        )),
+        Op::Burn => sdk::error::go_panic(format!(
+            "cannot burn coins after a successful send from escrow account to module account: {log}"
+        )),
+        Op::Mint => plain(format!(
+            "cannot mint coins to the {} module account: {log}",
+            x_transfer::MODULE_NAME,
+        )),
+        Op::PayEscrow => plain(format!(
+            "cannot send coins from the {} module to the escrow account {}: {log}",
+            x_transfer::MODULE_NAME,
+            sdk::address::to_bech32(sdk::address::prefixes().acc, escrow),
+        )),
+        Op::IncreaseEscrow | Op::DecreaseEscrow => error,
+    }
 }
 
 /// celestia-app v12 `pfmICS4Wrapper`: a PFM error acknowledgement of a
@@ -495,6 +497,22 @@ fn fixed_forwarded_ack(ctx: &mut Context<'_>, ack: &AckResponse) -> Option<AckRe
     }
 }
 
+/// Restore the incoming packet after the host parses its timeout height.
+/// Moving the saved fields keeps the packet data in its original allocation.
+#[must_use]
+pub fn refund_packet(ifp: InFlightPacket, timeout_height: Height) -> Packet {
+    Packet {
+        sequence: ifp.refund_sequence,
+        source_port: ifp.packet_src_port_id,
+        source_channel: ifp.packet_src_channel_id,
+        destination_port: ifp.refund_port_id,
+        destination_channel: ifp.refund_channel_id,
+        data: ifp.packet_data,
+        timeout_height: Some(timeout_height),
+        timeout_timestamp: ifp.packet_timeout_timestamp,
+    }
+}
+
 /// `ics4Wrapper.WriteAcknowledgement` on the reconstructed inbound packet:
 /// it writes `ack.Acknowledgement()`, so a nil `result` (`nil_result`)
 /// stays `{"result":null}`.
@@ -505,7 +523,7 @@ fn fixed_forwarded_ack(ctx: &mut Context<'_>, ack: &AckResponse) -> Option<AckRe
 fn write_refund_ack(
     ctx: &mut Context<'_>,
     cap: &Capability,
-    ifp: &InFlightPacket,
+    ifp: InFlightPacket,
     ack: &AckResponse,
     nil_result: bool,
 ) -> Result<()> {
@@ -513,16 +531,7 @@ fn write_refund_ack(
         .map_err(|e| sdk::error::go_panic(format!("MustParseHeight: {}", e.log)))?;
     let fixed = fixed_forwarded_ack(ctx, ack);
     let ack = fixed.as_ref().unwrap_or(ack);
-    let packet = Packet {
-        sequence: ifp.refund_sequence,
-        source_port: ifp.packet_src_port_id.clone(),
-        source_channel: ifp.packet_src_channel_id.clone(),
-        destination_port: ifp.refund_port_id.clone(),
-        destination_channel: ifp.refund_channel_id.clone(),
-        data: ifp.packet_data.clone(),
-        timeout_height: Some(timeout_height),
-        timeout_timestamp: ifp.packet_timeout_timestamp,
-    };
+    let packet = refund_packet(ifp, timeout_height);
     let bz = x_ibc::channel::marshal_acknowledgement_go(ack, nil_result && fixed.is_none());
     x_ibc::channel::write_acknowledgement(ctx, cap, &packet, &bz)
 }
@@ -538,15 +547,18 @@ fn timeout_should_retry(
         return Ok(None);
     }
     let bz = ctx.get(STORE_KEY, &key)?.unwrap_or_default();
-    let ifp = decode_in_flight(&bz)?;
-    if ifp.retries_remaining <= 0 {
-        let e = format!(
-            "giving up on packet on channel ({}) port ({}) after max retries",
-            ifp.refund_channel_id, ifp.refund_port_id
-        );
-        return Ok(Some((ifp, Some(e))));
+    let mut ifp = decode_in_flight(&bz)?;
+    match forward::remaining_after_retry(
+        ifp.retries_remaining,
+        &ifp.refund_channel_id,
+        &ifp.refund_port_id,
+    ) {
+        Ok(remaining) => {
+            ifp.retries_remaining = remaining;
+            Ok(Some((ifp, None)))
+        }
+        Err(e) => Ok(Some((ifp, Some(e)))),
     }
-    Ok(Some((ifp, None)))
 }
 
 /// `RemoveInFlightPacket`.
@@ -584,29 +596,13 @@ fn retry_timeout(
     let denom = x_transfer::ibc_denom(&relay::parse_denom_trace(&data.denom));
     let token = relay::new_coin(&denom, amount)?;
     #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "mirrors Go's uint8(inFlightPacket.RetriesRemaining)"
-    )]
-    let retries = ifp.retries_remaining as u8;
-    #[expect(
         clippy::cast_possible_wrap,
         reason = "mirrors Go's time.Duration(inFlightPacket.Timeout)"
     )]
     let timeout = ifp.timeout as i64;
-    let nonrefundable = ifp.nonrefundable;
-    forward_transfer_packet(
-        ctx,
-        Some(ifp),
-        &Packet::default(),
-        "",
-        &data.sender,
-        &md,
-        &token,
-        retries,
-        timeout,
-        nonrefundable,
-    )
+    forward_transfer_packet(ctx, &data.sender, &md, &token, timeout, || {
+        ifp.encode_to_vec()
+    })
 }
 
 impl<A: IbcModule> PacketForwardMiddleware<A> {
@@ -738,7 +734,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         let Ok(data) = PacketData::decode(&p.data) else {
             return self.app.on_recv_packet(ctx, p, relayer);
         };
-        let md = match memo::on_recv(&data.memo, pfm(ctx)) {
+        let md = match memo::on_recv_with(&data.memo, keeper(ctx)) {
             Recv::NotForward => return self.app.on_recv_packet(ctx, p, relayer),
             Recv::Error(e) => return Ok(Some(error_ack(ctx, p, &e))),
             Recv::NilForwardPanic => {
@@ -772,18 +768,12 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         };
         let token = relay::new_coin(&denom, amount)?;
         let (timeout, retries) = self.timeout_and_retries(&md);
-        if let Err(e) = forward_transfer_packet(
-            ctx,
-            None,
-            p,
-            &data.sender,
-            &override_receiver,
-            &md,
-            &token,
-            retries,
-            timeout,
-            false,
-        ) {
+        if let Err(e) =
+            forward_transfer_packet(ctx, &override_receiver, &md, &token, timeout, || {
+                original_packet(p, &data.sender, timeout.cast_unsigned(), retries, false)
+                    .encode_to_vec()
+            })
+        {
             if is_panic(&e) {
                 return Err(e);
             }
@@ -813,7 +803,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
         if let Some(ifp) =
             get_and_clear_in_flight_packet(ctx, &p.source_channel, &p.source_port, p.sequence)?
         {
-            return write_ack_for_forwarded_packet(ctx, p, &data, &ifp, &ack, nil_result);
+            return write_ack_for_forwarded_packet(ctx, p, &data, ifp, &ack, nil_result);
         }
         self.app
             .on_acknowledgement_packet(ctx, p, acknowledgement, relayer)
@@ -838,7 +828,7 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
                 &e,
             );
             let ack = AckResponse::Error(pfm_error_text(ctx, &e));
-            return write_ack_for_forwarded_packet(ctx, p, &data, &ifp, &ack, false);
+            return write_ack_for_forwarded_packet(ctx, p, &data, ifp, &ack, false);
         }
         self.app.on_timeout_packet(ctx, p, relayer)?;
         retry_timeout(ctx, &p.source_channel, &p.source_port, &data, ifp)
@@ -853,6 +843,55 @@ impl<A: IbcModule> IbcModule for PacketForwardMiddleware<A> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Preserve the Go burn boundary without rewriting a nested panic.
+    #[test]
+    fn refund_failures_keep_the_failing_keeper_context() {
+        use forward::RefundOperation as Op;
+        let panic = sdk::error::go_panic("nested bank panic");
+        let err = refund_error(Op::MoveEscrow, &[], panic);
+        assert!(is_panic(&err));
+        assert_eq!(err.log, "nested bank panic");
+        let err = refund_error(Op::Burn, &[], plain("failed"));
+        assert!(is_panic(&err));
+        assert_eq!(
+            err.log,
+            "cannot burn coins after a successful send from escrow account to module account: failed",
+        );
+        let err = refund_error(Op::Mint, &[], plain("failed"));
+        assert!(!is_panic(&err));
+        assert_eq!(
+            err.log,
+            "cannot mint coins to the transfer module account: failed"
+        );
+    }
+
+    // A forwarded packet can outlive the active middleware release.
+    #[test]
+    fn stored_packet_restores_the_original_channel_and_opaque_payload() {
+        let packet = Packet {
+            sequence: 123,
+            source_port: "source".into(),
+            source_channel: "channel-3".into(),
+            destination_port: "transfer".into(),
+            destination_channel: "channel-7".into(),
+            data: vec![0, 1, 255],
+            timeout_height: Some(Height {
+                revision_number: 2,
+                revision_height: 42,
+            }),
+            timeout_timestamp: 12_345,
+        };
+        let encoded = original_packet(&packet, "sender", 33, 2, true).encode_to_vec();
+        let stored = InFlightPacket::decode(encoded.as_slice()).unwrap();
+        assert_eq!(stored.original_sender_address, "sender");
+        assert_eq!(stored.retries_remaining, 2);
+        assert_eq!(stored.timeout, 33);
+        assert!(stored.nonrefundable);
+        assert_eq!(stored.encode_to_vec(), encoded);
+        let height = x_ibc::height::parse(&stored.packet_timeout_height).unwrap();
+        assert_eq!(refund_packet(stored, height), packet);
+    }
 
     #[test]
     fn invalid_metadata_acknowledgements_match_pinned_go_bytes() {
@@ -941,11 +980,11 @@ mod tests {
         let memos = [
             (
                 r#"{"forward":{"receiver":"cosmos1abc","port":"","channel":"channel-0"}}"#,
-                "failed to validate metadata: identifier cannot be blank: invalid identifier [celestiaorg/ibc-go/v8@v8.7.3/modules/core/24-host/validate.go:41]",
+                "failed to validate metadata: identifier cannot be blank: invalid identifier [celestiaorg/ibc-go/v8@v8.8.0-celestia/modules/core/24-host/validate.go:41]",
             ),
             (
                 r#"{"forward":{"receiver":"cosmos1abc","port":"transfer","channel":"channel/0"}}"#,
-                "failed to validate metadata: identifier channel/0 cannot contain separator '/': invalid identifier [celestiaorg/ibc-go/v8@v8.7.3/modules/core/24-host/validate.go:45]",
+                "failed to validate metadata: identifier channel/0 cannot contain separator '/': invalid identifier [celestiaorg/ibc-go/v8@v8.8.0-celestia/modules/core/24-host/validate.go:45]",
             ),
             (
                 r#"{"forward":{"receiver":"","port":"transfer","channel":"channel-0"}}"#,
@@ -1363,6 +1402,27 @@ mod tests {
         .unwrap();
         let res = ok_module().on_timeout_packet(&mut ctx, &p, &[]);
         (res, forward_error_events(&ctx))
+    }
+
+    /// Before v12 the route error is part of the acknowledgement commitment.
+    /// The v4 and v5 binaries link upstream ibc-go, then v6 switches to the fork.
+    #[test]
+    fn identifier_ack_uses_the_executing_ibc_host() {
+        let memo = r#"{"forward":{"receiver":"alice","port":"","channel":"channel-7"}}"#;
+        for (app, host) in [
+            (4, "cosmos/ibc-go/v8@v8.7.0"),
+            (5, "cosmos/ibc-go/v8@v8.7.0"),
+            (6, "celestiaorg/ibc-go/v8@v8.7.2"),
+            (11, "celestiaorg/ibc-go/v8@v8.7.2"),
+        ] {
+            let (result, received) = recv(app, memo);
+            assert_eq!(received, 0);
+            let ack = result.unwrap().unwrap();
+            let expected = format!(
+                r#"{{"error":"packet-forward-middleware error: failed to validate metadata: identifier cannot be blank: invalid identifier [{host}/modules/core/24-host/validate.go:41]"}}"#
+            );
+            assert_eq!(String::from_utf8(ack.bytes).unwrap(), expected, "v{app}");
+        }
     }
 
     fn forward(fields: &str) -> String {

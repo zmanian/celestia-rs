@@ -15,9 +15,9 @@ use x_ibc::errors::{channel as cherr, ibc as ierr, port as porterr};
 use x_ibc::router::{Acknowledgement, IbcModule};
 
 use crate::{
-    DENOM_TRACE_KEY, MODULE_NAME, SCOPED_KEEPER, VERSION, denom_metadata, denom_trace_hash,
-    escrow_address, full_denom_path, get_denom_trace, get_params, get_port,
-    get_total_escrow_for_denom, ibc_denom, set_denom_trace, set_params, set_total_escrow_for_denom,
+    MODULE_NAME, SCOPED_KEEPER, VERSION, denom_metadata, denom_trace_hash, full_denom_path,
+    get_denom_trace, get_params, get_port, get_total_escrow_for_denom, ibc_denom, set_denom_trace,
+    set_params, set_total_escrow_for_denom,
 };
 
 /// `transfer` codespace errors (`types/errors.go`).
@@ -90,12 +90,15 @@ pub mod errors {
     }
 }
 
-/// `MaximumReceiverLength`.
-pub const MAXIMUM_RECEIVER_LENGTH: usize = 2048;
-/// `MaximumMemoLength`.
-pub const MAXIMUM_MEMO_LENGTH: usize = 32768;
-/// Prefix of IBC denoms.
-pub const DENOM_PREFIX: &str = "ibc";
+mod credit;
+
+use cosmos_sdk_ibc::transfer::credit::{Credit, Flow};
+use cosmos_sdk_ibc::transfer::{self as ics20, DestinationError, VoucherError};
+pub use cosmos_sdk_ibc::transfer::{
+    DENOM_PREFIX, MAX_MEMO_BYTES as MAXIMUM_MEMO_LENGTH,
+    MAX_RECEIVER_BYTES as MAXIMUM_RECEIVER_LENGTH, SendAction,
+};
+pub use credit::{credit_blocked, credit_tokens};
 
 // ---------------------------------------------------------------------------
 // Packet data
@@ -119,40 +122,50 @@ pub struct PacketData {
 impl PacketData {
     /// `ModuleCdc.UnmarshalJSON(bz, &data)` (jsonpb).
     pub fn decode(bz: &[u8]) -> core::result::Result<Self, String> {
-        let f = x_ibc::gojson::decode_string_fields(
-            bz,
-            &["denom", "amount", "sender", "receiver", "memo"],
-        )?;
-        let mut it = f.into_iter();
-        let mut next = || it.next().unwrap_or_default();
-        Ok(Self {
-            denom: next(),
-            amount: next(),
-            sender: next(),
-            receiver: next(),
-            memo: next(),
-        })
+        ics20::decode_module_json(bz)
+            .map(Self::from_json_data)
+            .map_err(|err| Self::json_error(&err))
+    }
+
+    /// Decode before validation. JSON null can clear the v10 message
+    /// interface. A caller decoding into a concrete struct uses its default.
+    pub fn decode_for(
+        host: cosmos_sdk_ibc::IbcGo,
+        bz: &[u8],
+    ) -> core::result::Result<Option<Self>, String> {
+        host.decode_packet_json(bz)
+            .map(|packet| packet.map(Self::from_json_data))
+            .map_err(|err| Self::json_error(&err))
+    }
+
+    fn json_error(error: &ics20::PacketJsonError) -> String {
+        error.go_message(|key| gostr::quote(&gostr::from_go_bytes(key.as_bytes())))
+    }
+
+    fn from_json_data(data: ics20::DecodedPacketData) -> Self {
+        let [denom, amount, sender, receiver, memo] = data
+            .into_fields()
+            .map(|field| gostr::from_go_vec(field.into_bytes()));
+        Self {
+            denom,
+            amount,
+            sender,
+            receiver,
+            memo,
+        }
     }
 
     /// `GetBytes`: sorted proto3 JSON without defaults
     /// (`mustProtoMarshalJSON` sets `EmitDefaults: false`).
     #[must_use]
     pub fn get_bytes(&self) -> Vec<u8> {
-        use x_ibc::gojson::escape_string as q;
-        let parts: Vec<String> = [
-            ("amount", &self.amount),
-            ("denom", &self.denom),
-            ("memo", &self.memo),
-            ("receiver", &self.receiver),
-            ("sender", &self.sender),
-        ]
-        .into_iter()
-        .filter(|(_, v)| !v.is_empty())
-        // `MustSortJSON` re-decodes the jsonpb output: an invalid UTF-8
-        // byte (`\ufffd`) comes back as U+FFFD itself.
-        .map(|(k, v)| format!("\"{k}\":{}", q(&gostr::lossy(v))))
-        .collect();
-        gostr::to_go_bytes(&format!("{{{}}}", parts.join(","))).into_owned()
+        x_ibc::host::DEFAULT_HOST.packet_bytes(&cosmos_sdk_ibc::transfer::PacketData {
+            denom: &gostr::to_go_bytes(&self.denom),
+            amount: &gostr::to_go_bytes(&self.amount),
+            sender: &gostr::to_go_bytes(&self.sender),
+            receiver: &gostr::to_go_bytes(&self.receiver),
+            memo: &gostr::to_go_bytes(&self.memo),
+        })
     }
 
     /// `ModuleCdc.MustMarshalJSON(&data)`: field order, defaults emitted.
@@ -172,24 +185,33 @@ impl PacketData {
 
     /// `FungibleTokenPacketData.ValidateBasic`.
     pub fn validate_basic(&self) -> Result<()> {
-        let Ok(amount) = Amount::parse(&self.amount) else {
-            return Err(errors::invalid_amount(&format!(
-                "unable to parse transfer amount ({}) into math.Int",
-                self.amount
-            )));
-        };
-        if !amount.is_positive() {
-            return Err(errors::invalid_amount(&format!(
-                "amount must be strictly positive: got {amount}"
-            )));
-        }
-        if self.sender.trim().is_empty() {
-            return Err(ierr::invalid_address("sender address cannot be blank"));
-        }
-        if self.receiver.trim().is_empty() {
-            return Err(ierr::invalid_address("receiver address cannot be blank"));
-        }
-        validate_prefixed_denom(&self.denom)
+        self.validate_for(x_ibc::host::DEFAULT_HOST).map(|_| ())
+    }
+
+    /// Validate with the executing application's IBC release and retain
+    /// the parsed amount for the keeper.
+    pub fn validate_for(&self, host: cosmos_sdk_ibc::IbcGo) -> Result<Amount> {
+        use ics20::TransferError;
+        host.validate_transfer_packet_with(
+            &self.denom,
+            &self.amount,
+            &self.sender,
+            &self.receiver,
+            gostr::to_go_bytes,
+        )
+        .map_err(|err| match err {
+            TransferError::Denom(reason) => denom_error(reason),
+            TransferError::BlankSender | TransferError::BlankReceiver => {
+                ierr::invalid_address(err.to_string())
+            }
+            // Preserve the historical v8 diagnostic for this application.
+            TransferError::NonPositive(ref amount) if host == cosmos_sdk_ibc::IbcGo::V8 => {
+                errors::invalid_amount(&format!("{err}: got {amount}"))
+            }
+            TransferError::InvalidAmount(_) | TransferError::NonPositive(_) => {
+                errors::invalid_amount(&err.to_string())
+            }
+        })
     }
 }
 
@@ -197,104 +219,33 @@ impl PacketData {
 // Denom traces (`types/trace.go`, `types/coin.go`)
 // ---------------------------------------------------------------------------
 
-/// `extractPathAndBaseFromFullDenom`.
-fn extract_path_and_base(items: &[&str]) -> (String, String) {
-    let mut path = Vec::new();
-    let mut base: &[&str] = &[];
-    let len = items.len();
-    let mut i = 0;
-    while i < len {
-        if i < len - 1 && len > 2 && x_ibc::channel::is_valid_channel_id(items[i + 1]) {
-            path.push(items[i]);
-            path.push(items[i + 1]);
-        } else {
-            base = &items[i..];
-            break;
-        }
-        i += 2;
-    }
-    (path.join("/"), base.join("/"))
-}
+use ibc_types::transfer::split_denom;
+pub use ibc_types::transfer::{receiver_chain_is_source, sender_chain_is_source};
 
-/// `ParseDenomTrace`.
+/// Parse a denomination trace into the application's protobuf representation.
 #[must_use]
 pub fn parse_denom_trace(raw: &str) -> DenomTrace {
-    let split: Vec<&str> = raw.split('/').collect();
-    if split[0] == raw {
-        return DenomTrace {
-            path: String::new(),
-            base_denom: raw.to_owned(),
-        };
+    let trace = split_denom(raw);
+    DenomTrace {
+        path: trace.path.to_owned(),
+        base_denom: trace.base.to_owned(),
     }
-    let (path, base_denom) = extract_path_and_base(&split);
-    DenomTrace { path, base_denom }
 }
 
-fn validate_trace_identifiers(ids: &[&str]) -> Result<()> {
-    if ids.is_empty() || !ids.len().is_multiple_of(2) {
-        return Err(x_ibc::errors::unregistered(format!(
-            "trace info must come in pairs of port and channel identifiers '{{portID}}/{{channelID}}', got the identifiers: {ids:?}"
-        )));
-    }
-    for i in (0..ids.len()).step_by(2) {
-        x_ibc::host::port_identifier_validator(ids[i])
-            .map_err(|e| e.wrap(format!("invalid port ID at position {i}")))?;
-        x_ibc::host::channel_identifier_validator(ids[i + 1])
-            .map_err(|e| e.wrap(format!("invalid channel ID at position {i}")))?;
-    }
-    Ok(())
-}
-
-/// `ValidatePrefixedDenom`.
+/// Check the final component before splitting. The Go parser can consume
+/// the final component as a channel when a trace has more than one hop.
 pub fn validate_prefixed_denom(denom: &str) -> Result<()> {
-    let split: Vec<&str> = denom.split('/').collect();
-    if split[0] == denom && !denom.trim().is_empty() {
-        return Ok(());
-    }
-    if split.last().is_none_or(|s| s.trim().is_empty()) {
-        return Err(errors::invalid_denom_for_transfer(
-            "base denomination cannot be blank",
-        ));
-    }
-    let (path, _) = extract_path_and_base(&split);
-    if path.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<&str> = path.split('/').collect();
-    validate_trace_identifiers(&ids)
+    x_ibc::host::DEFAULT_HOST
+        .validate_transfer_denom_with(denom, gostr::to_go_bytes)
+        .map(|_| ())
+        .map_err(denom_error)
 }
 
-/// `ParseHexHash`: hex, empty or 32 bytes (`ValidateHash`).
-fn parse_hex_hash(s: &str) -> core::result::Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
-        return Err("encoding/hex: odd length hex string".into());
+fn denom_error(error: ics20::DenomError) -> SdkError {
+    match error {
+        ics20::DenomError::BlankBase => errors::invalid_denom_for_transfer(&error.to_string()),
+        ics20::DenomError::InvalidHop(reason) => x_ibc::host::err_invalid_id(&reason),
     }
-    let mut out = Vec::with_capacity(s.len() / 2);
-    let b = s.as_bytes();
-    for i in (0..b.len()).step_by(2) {
-        let hv = |c: u8| match c {
-            b'0'..=b'9' => Some(c - b'0'),
-            b'a'..=b'f' => Some(c - b'a' + 10),
-            b'A'..=b'F' => Some(c - b'A' + 10),
-            _ => None,
-        };
-        let (Some(h), Some(l)) = (hv(b[i]), hv(b[i + 1])) else {
-            let bad = if hv(b[i]).is_none() { b[i] } else { b[i + 1] };
-            return Err(format!(
-                "encoding/hex: invalid byte: U+{:04X} {:?}",
-                bad,
-                char::from(bad)
-            ));
-        };
-        out.push((h << 4) | l);
-    }
-    if !out.is_empty() && out.len() != 32 {
-        return Err(format!(
-            "expected size to be 32 bytes, got {} bytes",
-            out.len()
-        ));
-    }
-    Ok(out)
 }
 
 /// `ValidateIBCDenom`.
@@ -304,35 +255,12 @@ pub fn validate_ibc_denom(denom: &str) -> Result<()> {
             "invalid denom: {denom}"
         )));
     }
-    let split: Vec<&str> = denom.splitn(2, '/').collect();
-    if denom == DENOM_PREFIX {
-        return Err(errors::invalid_denom_for_transfer(&format!(
-            "denomination should be prefixed with the format 'ibc/{{hash(trace + \"/\" + {denom})}}'"
-        )));
-    }
-    if split.len() == 2 && split[0] == DENOM_PREFIX {
-        if split[1].trim().is_empty() {
-            return Err(errors::invalid_denom_for_transfer(&format!(
-                "denomination should be prefixed with the format 'ibc/{{hash(trace + \"/\" + {denom})}}'"
-            )));
-        }
-        parse_hex_hash(split[1]).map_err(|e| {
-            x_ibc::errors::unregistered(format!("invalid denom trace hash {}: {e}", split[1]))
-        })?;
-    }
-    Ok(())
-}
-
-/// `ReceiverChainIsSource`.
-#[must_use]
-pub fn receiver_chain_is_source(port: &str, chan: &str, denom: &str) -> bool {
-    denom.starts_with(&format!("{port}/{chan}/"))
-}
-
-/// `SenderChainIsSource`.
-#[must_use]
-pub fn sender_chain_is_source(port: &str, chan: &str, denom: &str) -> bool {
-    !receiver_chain_is_source(port, chan, denom)
+    ics20::voucher_hash(denom)
+        .map(|_| ())
+        .map_err(|err| match err {
+            VoucherError::Missing(_) => errors::invalid_denom_for_transfer(&err.to_string()),
+            VoucherError::Invalid(_, _) => x_ibc::errors::unregistered(err.to_string()),
+        })
 }
 
 /// `sdk.NewCoin`: Go panics with `Coin.Validate`'s error on an invalid
@@ -364,14 +292,44 @@ pub fn coins(c: &Coin) -> Coins {
 /// `DenomPathFromHash`.
 pub fn denom_path_from_hash(ctx: &mut Context<'_>, denom: &str) -> Result<String> {
     let hex = &denom[DENOM_PREFIX.len() + 1..];
-    let hash = parse_hex_hash(hex).map_err(|e| errors::invalid_denom_for_transfer(&e))?;
+    let hash = crate::parse_trace_hash(hex)
+        .map_err(|e| errors::invalid_denom_for_transfer(&e.to_string()))?;
     let trace = get_denom_trace(ctx, &hash)?.ok_or_else(|| errors::trace_not_found(hex))?;
     Ok(full_denom_path(&trace))
 }
 
+/// Keep the older codec path for Go strings whose internal representation
+/// differs from their bytes, or a path outside the shared voucher format.
+pub(super) fn register_remote(
+    ctx: &mut Context<'_>,
+    trace: &DenomTrace,
+) -> Result<([u8; 32], String)> {
+    if gostr::to_go_bytes(&trace.path).as_ref() == trace.path.as_bytes()
+        && gostr::to_go_bytes(&trace.base_denom).as_ref() == trace.base_denom.as_bytes()
+        && let Some(voucher) = ics20::voucher::Voucher::new(
+            x_ibc::host::DEFAULT_HOST,
+            &trace.path,
+            trace.base_denom.as_bytes(),
+        )
+    {
+        crate::register_voucher(ctx, &voucher)?;
+        return Ok((*voucher.hash(), voucher.denom().to_owned()));
+    }
+
+    let hash = denom_trace_hash(trace);
+    if !has_denom_trace(ctx, &hash)? {
+        set_denom_trace(ctx, trace)?;
+    }
+    let voucher_denom = ibc_denom(trace);
+    if !has_denom_metadata(ctx, &voucher_denom)? {
+        x_bank::set_denom_metadata(ctx, &denom_metadata(trace))?;
+    }
+    Ok((hash, voucher_denom))
+}
+
 /// `HasDenomTrace`.
 fn has_denom_trace(ctx: &mut Context<'_>, hash: &[u8]) -> Result<bool> {
-    ctx.has(crate::STORE_KEY, &[DENOM_TRACE_KEY, hash].concat())
+    ctx.has(crate::STORE_KEY, &crate::trace_key(hash))
 }
 
 /// bank `HasDenomMetaData`.
@@ -414,33 +372,38 @@ pub fn sub_escrow(ctx: &mut Context<'_>, token: &Coin) -> Result<()> {
     set_total_escrow_for_denom(ctx, &Coin::with_amount(token.denom.clone(), new).to_proto())
 }
 
-/// `escrowToken`.
-fn escrow_token(ctx: &mut Context<'_>, sender: &[u8], escrow: &[u8], token: &Coin) -> Result<()> {
-    x_bank::send_coins(ctx, sender, escrow, &coins(token))?;
-    add_escrow(ctx, token)
-}
-
-/// `unescrowToken`.
-fn unescrow_token(
-    ctx: &mut Context<'_>,
-    escrow: &[u8],
-    receiver: &[u8],
-    token: &Coin,
-) -> Result<()> {
-    x_bank::send_coins(ctx, escrow, receiver, &coins(token)).map_err(|e| {
-        e.wrap("unable to unescrow tokens, this may be caused by a malicious counterparty module or a bug: please open an issue on counterparty module")
-    })?;
-    sub_escrow(ctx, token)
-}
-
 // ---------------------------------------------------------------------------
 // MsgTransfer
 // ---------------------------------------------------------------------------
 
-/// `UnboundedSpendLimit`: `2^256 - 1`.
-fn is_unbounded(a: &Amount) -> bool {
-    a.to_string()
-        == "115792089237316195423570985008687907853269984665640564039457584007913129639935"
+/// Applies the outgoing transfer after the chain's send checks and denomination
+/// resolution. The caller selects the action from its ibc-go version's trace.
+pub fn take_tokens(
+    ctx: &mut Context<'_>,
+    sender: &[u8],
+    token: &Coin,
+    action: SendAction,
+) -> Result<()> {
+    use ics20::debit::{Error, Operation};
+
+    let amount = coins(token);
+    action
+        .debit(|op| match op {
+            Operation::Escrow(address) => x_bank::send_coins(ctx, sender, &address, &amount),
+            Operation::IncreaseEscrow => add_escrow(ctx, token),
+            Operation::SendToModule => {
+                x_bank::send_from_account_to_module(ctx, sender, MODULE_NAME, &amount)
+            }
+            Operation::Burn => x_bank::burn_coins(ctx, MODULE_NAME, &amount),
+        })
+        .map_err(|error| match error {
+            Error::Keeper(e) => e,
+            Error::Burn(e) if e.is_panic() => e,
+            Error::Burn(e) => sdk::error::go_panic(format!(
+                "cannot burn coins after a successful send to a module account: {}",
+                e.log
+            )),
+        })
 }
 
 /// `sendTransfer`: returns the packet sequence.
@@ -474,20 +437,15 @@ pub fn send_transfer(
         full_denom_path = denom_path_from_hash(ctx, &token.denom)?;
     }
     let mut token = token.clone();
-    if is_unbounded(&token.amount) {
+    // Only the bank and packet see the resolved v8 amount. The
+    // message server still emits the sender's original spend limit.
+    if x_ibc::host::DEFAULT_HOST.send_amount(&token.amount.to_string())
+        == ics20::SendAmount::TotalBalance
+    {
         token.amount = x_bank::get_balance(ctx, sender, &token.denom)?.amount;
     }
-    if sender_chain_is_source(port, chan, &full_denom_path) {
-        escrow_token(ctx, sender, &escrow_address(port, chan), &token)?;
-    } else {
-        x_bank::send_from_account_to_module(ctx, sender, MODULE_NAME, &coins(&token))?;
-        x_bank::burn_coins(ctx, MODULE_NAME, &coins(&token)).map_err(|e| {
-            sdk::error::go_panic(format!(
-                "cannot burn coins after a successful send to a module account: {}",
-                e.log
-            ))
-        })?;
-    }
+    let action = SendAction::from_v8_path(port, chan, &full_denom_path);
+    take_tokens(ctx, sender, &token, action)?;
     let data = PacketData {
         denom: full_denom_path,
         amount: token.amount.to_string(),
@@ -545,19 +503,30 @@ pub fn transfer(ctx: &mut Context<'_>, msg: &MsgTransfer) -> Result<MsgTransferR
     }
     let sender = acc_address(&msg.sender)?;
     let token_pb = msg.token.clone().unwrap_or_default();
-    let token = Coin::from_proto(&token_pb)?;
-    if x_bank::msgs::is_send_enabled_coins(ctx, &Coins(vec![token.clone()])).is_err() {
-        return Err(errors::send_disabled(&format!(
-            "{} transfers are currently disabled",
-            token.denom
-        )));
-    }
-    if x_bank::is_blocked(&sender) {
-        return Err(ierr::unauthorized(format!(
-            "{} is not allowed to send funds",
-            msg.sender
-        )));
-    }
+    let token = x_ibc::host::DEFAULT_HOST.check_send(
+        ctx,
+        |ctx| {
+            let token = Coin::from_proto(&token_pb)?;
+            x_bank::msgs::is_send_enabled_coins(ctx, &Coins(vec![token.clone()])).map_err(
+                |_| {
+                    errors::send_disabled(&format!(
+                        "{} transfers are currently disabled",
+                        token.denom
+                    ))
+                },
+            )?;
+            Ok(token)
+        },
+        |_| {
+            if x_bank::is_blocked(&sender) {
+                return Err(ierr::unauthorized(format!(
+                    "{} is not allowed to send funds",
+                    msg.sender
+                )));
+            }
+            Ok(())
+        },
+    )?;
     let seq = send_transfer(
         ctx,
         &msg.source_port,
@@ -609,20 +578,16 @@ pub fn validate_msg_transfer(msg: &MsgTransfer) -> Result<()> {
     sdk::address::acc_from_bech32_go_v(&msg.sender).map_err(|e| {
         ierr::invalid_address(format!("string could not be parsed as address: {e}"))
     })?;
-    if msg.receiver.trim().is_empty() {
-        return Err(ierr::invalid_address("missing recipient address"));
-    }
-    // Go's `len`: bytes of the Go string (an invalid UTF-8 byte is one).
-    if gostr::go_len(&msg.receiver) > MAXIMUM_RECEIVER_LENGTH {
-        return Err(ierr::invalid_address(format!(
-            "recipient address must not exceed {MAXIMUM_RECEIVER_LENGTH} bytes"
-        )));
-    }
-    if gostr::go_len(&msg.memo) > MAXIMUM_MEMO_LENGTH {
-        return Err(errors::invalid_memo(&format!(
-            "memo must not exceed {MAXIMUM_MEMO_LENGTH} bytes"
-        )));
-    }
+    ics20::validate_destination(
+        &gostr::to_go_bytes(&msg.receiver),
+        &gostr::to_go_bytes(&msg.memo),
+    )
+    .map_err(|err| match err {
+        DestinationError::MissingReceiver | DestinationError::ReceiverTooLong => {
+            ierr::invalid_address(err.to_string())
+        }
+        DestinationError::MemoTooLong => errors::invalid_memo(&err.to_string()),
+    })?;
     validate_ibc_denom(&token.denom)
 }
 
@@ -655,7 +620,8 @@ pub fn validate_msg_update_params(msg: &MsgUpdateParams) -> Result<()> {
 
 /// Keeper `OnRecvPacket`.
 pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> Result<()> {
-    data.validate_basic()
+    let amount = data
+        .validate_for(x_ibc::host::DEFAULT_HOST)
         .map_err(|e| e.wrap("error validating ICS-20 transfer packet data"))?;
     if !get_params(ctx)?.receive_enabled {
         return Err(errors::receive_disabled(""));
@@ -666,41 +632,32 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
             data.receiver
         ))
     })?;
-    let amount = Amount::parse(&data.amount).map_err(|_| {
-        errors::invalid_amount(&format!("unable to parse transfer amount: {}", data.amount))
-    })?;
-    if receiver_chain_is_source(&p.source_port, &p.source_channel, &data.denom) {
-        let prefix = format!("{}/{}/", p.source_port, p.source_channel);
-        let unprefixed = &data.denom[prefix.len()..];
-        let trace = parse_denom_trace(unprefixed);
-        let denom = if trace.path.is_empty() {
-            unprefixed.to_owned()
-        } else {
-            ibc_denom(&trace)
-        };
-        let token = new_coin(&denom, amount)?;
-        if x_bank::is_blocked(&receiver) {
+    let local = x_ibc::host::DEFAULT_HOST.receive_denom(
+        (&p.source_port, &p.source_channel),
+        (&p.destination_port, &p.destination_channel),
+        &data.denom,
+    );
+    let credit = Credit {
+        host: x_ibc::host::DEFAULT_HOST,
+        flow: Flow::Receipt,
+        action: local.action,
+    };
+    let destination = (p.destination_port.as_str(), p.destination_channel.as_str());
+    if local.action == ics20::ReceiveAction::Unescrow {
+        let token = new_coin(&local.bank_denom(), amount)?;
+        if credit_blocked(credit, &receiver) {
             return Err(ierr::unauthorized(format!(
                 "{} is not allowed to receive funds",
                 x_auth::bech32(&receiver)?
             )));
         }
-        let escrow = escrow_address(&p.destination_port, &p.destination_channel);
-        return unescrow_token(ctx, &escrow, &receiver, &token);
+        return credit_tokens(ctx, credit, destination, &receiver, &data.receiver, &token);
     }
-    let prefixed = format!(
-        "{}/{}/{}",
-        p.destination_port, p.destination_channel, data.denom
-    );
-    let trace = parse_denom_trace(&prefixed);
-    let hash = denom_trace_hash(&trace);
-    if !has_denom_trace(ctx, &hash)? {
-        set_denom_trace(ctx, &trace)?;
-    }
-    let voucher_denom = ibc_denom(&trace);
-    if !has_denom_metadata(ctx, &voucher_denom)? {
-        x_bank::set_denom_metadata(ctx, &denom_metadata(&trace))?;
-    }
+    let trace = DenomTrace {
+        path: local.path,
+        base_denom: local.base,
+    };
+    let (hash, voucher_denom) = register_remote(ctx, &trace)?;
     ctx.events.emit(event(
         "denomination_trace",
         [
@@ -709,15 +666,13 @@ pub fn on_recv_packet(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> R
         ],
     ));
     let voucher = new_coin(&voucher_denom, amount)?;
-    x_bank::mint_coins(ctx, MODULE_NAME, &coins(&voucher))
-        .map_err(|e| e.wrap("failed to mint IBC tokens"))?;
-    x_bank::send_from_module_to_account(ctx, MODULE_NAME, &receiver, &coins(&voucher)).map_err(
-        |e| {
-            e.wrap(format!(
-                "failed to send coins to receiver {}",
-                x_auth::bech32(&receiver).unwrap_or_default()
-            ))
-        },
+    credit_tokens(
+        ctx,
+        credit,
+        destination,
+        &receiver,
+        &data.receiver,
+        &voucher,
     )
 }
 
@@ -732,26 +687,29 @@ fn upper_hex(b: &[u8]) -> String {
 
 /// `refundPacketToken`.
 pub fn refund_packet_token(ctx: &mut Context<'_>, p: &Packet, data: &PacketData) -> Result<()> {
-    let trace = parse_denom_trace(&data.denom);
+    let local =
+        x_ibc::host::DEFAULT_HOST.refund_denom((&p.source_port, &p.source_channel), &data.denom);
     let amount = Amount::parse(&data.amount).map_err(|_| {
         errors::invalid_amount(&format!(
             "unable to parse transfer amount ({}) into math.Int",
             data.amount
         ))
     })?;
-    let token = new_coin(&ibc_denom(&trace), amount)?;
+    let token = new_coin(&local.bank_denom(), amount)?;
     let sender = acc_address(&data.sender)?;
-    if sender_chain_is_source(&p.source_port, &p.source_channel, &data.denom) {
-        let escrow = escrow_address(&p.source_port, &p.source_channel);
-        return unescrow_token(ctx, &escrow, &sender, &token);
-    }
-    x_bank::mint_coins(ctx, MODULE_NAME, &coins(&token))?;
-    x_bank::send_from_module_to_account(ctx, MODULE_NAME, &sender, &coins(&token)).map_err(|e| {
-        sdk::error::go_panic(format!(
-            "unable to send coins from module to account despite previously minting coins to module account: {}",
-            e.log
-        ))
-    })
+    let credit = Credit {
+        host: x_ibc::host::DEFAULT_HOST,
+        flow: Flow::Refund,
+        action: local.action,
+    };
+    credit_tokens(
+        ctx,
+        credit,
+        (&p.source_port, &p.source_channel),
+        &sender,
+        &data.sender,
+        &token,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1013,143 @@ mod tests {
             .get_bytes(),
             ..Default::default()
         }
+    }
+
+    fn credit_stores() -> Result<MultiStore> {
+        let mut store = MultiStore::new();
+        for name in [crate::STORE_KEY, x_bank::STORE_KEY, x_auth::STORE_KEY] {
+            store.mount(name, Kind::Iavl)?;
+        }
+        Ok(store)
+    }
+
+    // A bank panic while reducing supply bypasses the IBC burn error wrapper.
+    #[test]
+    fn debit_preserves_a_bank_supply_panic() -> Result<()> {
+        let mut store = credit_stores()?;
+        let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+        let coin = Coin::new("utia", 7);
+        let sender = [7; 20];
+        x_bank::set_balance(&mut ctx, &sender, &coin)?;
+        let error = sdk::error::recover(|| take_tokens(&mut ctx, &sender, &coin, SendAction::Burn))
+            .unwrap_err();
+        assert!(error.is_panic());
+        assert!(error.log.starts_with("negative coin amount"), "{error:?}");
+        Ok(())
+    }
+
+    // A failed debit must leave the cross-channel escrow total untouched.
+    #[test]
+    fn debit_increases_escrow_only_after_a_successful_payment() -> Result<()> {
+        let mut store = credit_stores()?;
+        let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+        let coin = Coin::new("utia", 7);
+        let sender = [7; 20];
+        let escrow = crate::escrow_address("transfer", "channel-2");
+        let action = SendAction::Escrow(escrow);
+        add_escrow(&mut ctx, &Coin::new("utia", 11))?;
+        assert!(take_tokens(&mut ctx, &sender, &coin, action).is_err());
+        assert_eq!(get_total_escrow_for_denom(&mut ctx, "utia")?.amount, "11");
+        x_bank::set_balance(&mut ctx, &sender, &coin)?;
+        take_tokens(&mut ctx, &sender, &coin, action)?;
+        assert_eq!(x_bank::get_balance(&mut ctx, &escrow, "utia")?, coin);
+        assert_eq!(get_total_escrow_for_denom(&mut ctx, "utia")?.amount, "18");
+        Ok(())
+    }
+
+    // Escrow is local to the destination on receipt and the source on refund.
+    #[test]
+    fn credit_releases_from_the_receiving_or_refunding_channel() -> Result<()> {
+        let packet = packet();
+        let user = [7; 20];
+        for refund in [false, true] {
+            let mut store = credit_stores()?;
+            let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+            set_params(
+                &mut ctx,
+                &celestia_proto::ibc::applications::transfer::v1::Params {
+                    send_enabled: true,
+                    receive_enabled: true,
+                },
+            )?;
+            let (source, wire) = if refund {
+                (&packet.source_channel, "utia")
+            } else {
+                (&packet.destination_channel, "transfer/channel-0/utia")
+            };
+            let address = crate::escrow_address("transfer", source);
+            let escrow = Coin::new("utia", 11);
+            x_bank::set_balance(&mut ctx, &address, &escrow)?;
+            add_escrow(&mut ctx, &escrow)?;
+            let data = PacketData {
+                denom: wire.into(),
+                amount: "7".into(),
+                sender: x_auth::bech32(&user)?,
+                receiver: x_auth::bech32(&user)?,
+                memo: String::new(),
+            };
+            let deliver = if refund {
+                refund_packet_token
+            } else {
+                on_recv_packet
+            };
+            deliver(&mut ctx, &packet, &data)?;
+            assert_eq!(
+                x_bank::get_balance(&mut ctx, &user, "utia")?,
+                Coin::new("utia", 7)
+            );
+            assert_eq!(
+                x_bank::get_balance(&mut ctx, &address, "utia")?,
+                Coin::new("utia", 4)
+            );
+            let err = deliver(&mut ctx, &packet, &data).unwrap_err();
+            assert!(err.log.starts_with("unable to unescrow tokens"), "{err:?}");
+            assert_eq!(get_total_escrow_for_denom(&mut ctx, "utia")?.amount, "4");
+        }
+        Ok(())
+    }
+
+    // The v8 bank rejects this payout after minting. Only a refund panics.
+    #[test]
+    fn credit_minted_voucher_preserves_v8_payout_errors() -> Result<()> {
+        let blocked = x_auth::bech32(&x_auth::module_address(x_auth::FEE_COLLECTOR))?;
+        for refund in [false, true] {
+            let mut store = credit_stores()?;
+            let mut ctx = Context::new(&mut store, Header::default(), ExecMode::Finalize);
+            set_params(
+                &mut ctx,
+                &celestia_proto::ibc::applications::transfer::v1::Params {
+                    send_enabled: true,
+                    receive_enabled: true,
+                },
+            )?;
+            let data = PacketData {
+                denom: if refund {
+                    "transfer/channel-0/utia"
+                } else {
+                    "utia"
+                }
+                .into(),
+                amount: "7".into(),
+                sender: blocked.clone(),
+                receiver: blocked.clone(),
+                memo: String::new(),
+            };
+            if refund {
+                let err = refund_packet_token(&mut ctx, &packet(), &data).unwrap_err();
+                assert!(err.is_panic(), "{err:?}");
+                assert!(err.log.contains("despite previously minting coins"));
+            } else {
+                let err = on_recv_packet(&mut ctx, &packet(), &data).unwrap_err();
+                assert!(!err.is_panic());
+                assert!(
+                    err.log
+                        .starts_with(&format!("failed to send coins to receiver {blocked}:")),
+                    "{err:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// `sdk.NewCoin` panics with `Coin.Validate`'s error: the denom

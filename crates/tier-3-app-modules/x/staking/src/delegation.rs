@@ -1,21 +1,20 @@
 //! Delegation flows (`keeper/delegation.go`).
 
+use cosmos_sdk_store::staking::{EntryStep, UnbondingId, completion_steps};
 use math::{Int, LegacyDec};
 use protobuf_wkt::Timestamp;
 use sdk::coins::{Coin, Coins};
-use sdk::error::sdk as errs;
 use sdk::{Context, Result};
 
 use crate::store;
 use crate::types::{
-    BondStatus, Delegation, RedEntry, Redelegation, UbdEntry, UnbondingDelegation, Validator,
-    math_err,
+    BondStatus, Delegation, RedEntry, Redelegation, UnbondingDelegation, Validator, math_err,
 };
 use crate::validator::{
     add_validator_tokens_and_shares, bonded_tokens_to_not_bonded, jail_validator,
     not_bonded_tokens_to_bonded, remove_validator, remove_validator_tokens_and_shares,
 };
-use crate::{BONDED_POOL, NOT_BONDED_POOL, errors, hooks};
+use crate::{NOT_BONDED_POOL, errors, hooks};
 
 /// `Delegate`: returns the newly issued shares.
 pub fn delegate(
@@ -26,6 +25,8 @@ pub fn delegate(
     v: &Validator,
     subtract_account: bool,
 ) -> Result<LegacyDec> {
+    use cosmos_sdk_coins::staking::{DelegationTransfer as Transfer, delegation_transfer};
+
     if v.invalid_ex_rate() {
         return Err(errors::delegator_share_ex_rate_invalid());
     }
@@ -44,29 +45,17 @@ pub fn delegate(
         d
     };
 
-    if subtract_account {
-        if token_src == BondStatus::Bonded {
-            return Err(sdk::error::go_panic(
-                "delegation token source cannot be bonded",
-            ));
+    let funding = delegation_transfer(token_src, v.status, subtract_account)
+        .map_err(|error| sdk::error::go_panic(error.message()))?;
+    match funding {
+        Transfer::FromAccount(pool) => {
+            let denom = store::bond_denom(ctx)?;
+            let coins = Coins::sanitized(vec![Coin::with_amount(denom, bond_amt.clone())])?;
+            x_bank::delegate_coins_from_account_to_module(ctx, del, pool, &coins)?;
         }
-        let send_name = match v.status {
-            BondStatus::Bonded => BONDED_POOL,
-            BondStatus::Unbonding | BondStatus::Unbonded => NOT_BONDED_POOL,
-            BondStatus::Unspecified => {
-                return Err(sdk::error::go_panic("invalid validator status"));
-            }
-        };
-        let denom = store::bond_denom(ctx)?;
-        let coins = Coins::sanitized(vec![Coin::with_amount(denom, bond_amt.clone())])?;
-        x_bank::delegate_coins_from_account_to_module(ctx, del, send_name, &coins)?;
-    } else {
-        let src_bonded = token_src == BondStatus::Bonded;
-        match (src_bonded, v.is_bonded()) {
-            (true, true) | (false, false) => {}
-            (false, true) => not_bonded_tokens_to_bonded(ctx, bond_amt)?,
-            (true, false) => bonded_tokens_to_not_bonded(ctx, bond_amt)?,
-        }
+        Transfer::Stay => {}
+        Transfer::Bond => not_bonded_tokens_to_bonded(ctx, bond_amt)?,
+        Transfer::Unbond => bonded_tokens_to_not_bonded(ctx, bond_amt)?,
     }
 
     let (_, new_shares) = add_validator_tokens_and_shares(ctx, v.clone(), bond_amt)?;
@@ -93,10 +82,15 @@ pub fn unbond(ctx: &mut Context<'_>, del: &[u8], val: &[u8], shares: &LegacyDec)
     delegation.shares = delegation.shares.checked_sub(shares).map_err(math_err)?;
     let delegator = crate::addr::acc_from_string(&delegation.delegator_address)?;
     let valbz = v.operator()?;
-    let is_operator = delegator == valbz;
-    if is_operator
-        && !v.jailed
-        && v.tokens_from_shares(&delegation.shares)?.truncate_int() < v.min_self_delegation
+    if v.exchange_rate()
+        .should_jail_after_unbond(
+            &delegator,
+            &valbz,
+            v.jailed,
+            &delegation.shares,
+            &v.min_self_delegation,
+        )
+        .map_err(math_err)?
     {
         jail_validator(ctx, v.clone())?;
         v = store::must_get_validator(ctx, &valbz)?;
@@ -109,7 +103,7 @@ pub fn unbond(ctx: &mut Context<'_>, del: &[u8], val: &[u8], shares: &LegacyDec)
         h.after_delegation_modified(ctx, &delegator, &va)?;
     }
     let (v, amount) = remove_validator_tokens_and_shares(ctx, v, shares)?;
-    if v.delegator_shares.is_zero() && v.is_unbonded() {
+    if v.status.remove_after_unbond(&v.delegator_shares) {
         remove_validator(ctx, &valbz)?;
     }
     Ok(amount)
@@ -117,14 +111,10 @@ pub fn unbond(ctx: &mut Context<'_>, del: &[u8], val: &[u8], shares: &LegacyDec)
 
 /// `HasMaxUnbondingDelegationEntries`.
 fn has_max_ubd_entries(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Result<bool> {
-    let ubd = store::get_ubd(ctx, del, val)?;
-    if ubd.is_none() && ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 reads `MaxEntries` only for an existing entry.
-        return Ok(false);
-    }
-    let n = ubd.map_or(0, |u| u.entries.len());
-    let max = store::max_entries(ctx)? as usize;
-    Ok(n >= max)
+    let entries = store::get_ubd(ctx, del, val)?.map(|u| u.entries.len());
+    cosmos_sdk_store::staking::has_max_unbonding_entries(ctx.sdk_version(), entries, || {
+        store::max_entries(ctx)
+    })
 }
 
 /// `SetUnbondingDelegationEntry`.
@@ -136,66 +126,23 @@ pub fn set_ubd_entry(
     min_time: Timestamp,
     balance: &Int,
 ) -> Result<UnbondingDelegation> {
-    if ctx.is_sdk_v046() {
-        return set_ubd_entry_v046(ctx, del, val, creation_height, min_time, balance);
-    }
-    let id = store::increment_unbonding_id(ctx)?;
-    let (ubd, is_new) = if let Some(mut u) = store::get_ubd(ctx, del, val)? {
-        let n = u.add_entry(creation_height, min_time, balance, id)?;
-        (u, n)
-    } else {
-        let u = UnbondingDelegation {
-            delegator_address: crate::addr::acc_to_string(del)?,
-            validator_address: crate::addr::val_to_string(val)?,
-            entries: vec![UbdEntry {
-                creation_height,
-                completion_time: min_time,
-                initial_balance: balance.clone(),
-                balance: balance.clone(),
-                unbonding_id: id,
-                unbonding_on_hold_ref_count: 0,
-            }],
-        };
-        (u, true)
-    };
-    store::set_ubd(ctx, &ubd)?;
-    if is_new {
-        store::set_ubd_by_unbonding_id(ctx, &ubd, id)?;
-        // Go logs and ignores hook errors here.
-        let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
-    }
-    Ok(ubd)
-}
-
-/// cosmos-sdk v0.46 `SetUnbondingDelegationEntry`: no unbonding IDs, no
-/// index by ID, no hook; `AddEntry` always appends.
-fn set_ubd_entry_v046(
-    ctx: &mut Context<'_>,
-    del: &[u8],
-    val: &[u8],
-    creation_height: i64,
-    min_time: Timestamp,
-    balance: &Int,
-) -> Result<UnbondingDelegation> {
-    let entry = UbdEntry {
-        creation_height,
-        completion_time: min_time,
-        initial_balance: balance.clone(),
-        balance: balance.clone(),
-        unbonding_id: 0,
-        unbonding_on_hold_ref_count: 0,
-    };
-    let ubd = if let Some(mut u) = store::get_ubd(ctx, del, val)? {
-        u.entries.push(entry);
+    let allocated = store::allocate_unbonding_id(ctx)?;
+    let mut ubd = if let Some(u) = store::get_ubd(ctx, del, val)? {
         u
     } else {
         UnbondingDelegation {
             delegator_address: crate::addr::acc_to_string(del)?,
             validator_address: crate::addr::val_to_string(val)?,
-            entries: vec![entry],
+            entries: Vec::new(),
         }
     };
+    let is_new = ubd.add_entry_for(creation_height, min_time, balance, allocated)?;
     store::set_ubd(ctx, &ubd)?;
+    if let (true, UnbondingId::Indexed(id)) = (is_new, allocated) {
+        store::set_ubd_by_unbonding_id(ctx, &ubd, id)?;
+        // Go logs and ignores hook errors here.
+        let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
+    }
     Ok(ubd)
 }
 
@@ -229,24 +176,34 @@ pub fn complete_unbonding(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Resu
     let mut balances = Coins::new();
     let now = ctx.header.time;
     let delegator = crate::addr::acc_from_string(&ubd.delegator_address)?;
-    let mut i = 0;
-    while i < ubd.entries.len() {
-        let entry = ubd.entries[i].clone();
-        if entry.is_mature(&now) && !entry.on_hold() {
-            ubd.entries.remove(i);
-            store::delete_unbonding_index(ctx, entry.unbonding_id)?;
-            if !entry.balance.is_zero() {
-                let amt = Coin::with_amount(denom.clone(), entry.balance.clone());
-                x_bank::undelegate_coins_from_module_to_account(
-                    ctx,
-                    NOT_BONDED_POOL,
-                    &delegator,
-                    &Coins::sanitized(vec![amt.clone()])?,
-                )?;
-                balances = balances.add(&Coins(vec![amt]))?;
+    for step in completion_steps(
+        ctx.sdk_version().store_layout(),
+        &mut ubd.entries,
+        sdk::time::to_nanos(&now),
+        |entry| {
+            (
+                sdk::time::to_nanos(&entry.completion_time),
+                entry.unbonding_on_hold_ref_count,
+            )
+        },
+        |entry| entry.unbonding_id,
+    ) {
+        let entry = match step {
+            EntryStep::DeleteIndex(id) => {
+                store::delete_unbonding_index(ctx, id)?;
+                continue;
             }
-        } else {
-            i += 1;
+            EntryStep::Settle(entry) => entry,
+        };
+        if !entry.balance.is_zero() {
+            let amt = Coin::with_amount(denom.clone(), entry.balance);
+            x_bank::undelegate_coins_from_module_to_account(
+                ctx,
+                NOT_BONDED_POOL,
+                &delegator,
+                &Coins::sanitized(vec![amt.clone()])?,
+            )?;
+            balances = balances.add(&Coins(vec![amt]))?;
         }
     }
     if ubd.entries.is_empty() {
@@ -259,48 +216,40 @@ pub fn complete_unbonding(ctx: &mut Context<'_>, del: &[u8], val: &[u8]) -> Resu
 
 /// `getBeginInfo`: `(completion time, height, complete now)`.
 fn get_begin_info(ctx: &mut Context<'_>, src: &[u8]) -> Result<(Timestamp, i64, bool)> {
-    if ctx.is_sdk_v046() {
-        return get_begin_info_v046(ctx, src);
-    }
-    // Go returns its named `err` here: `ErrNoValidatorFound` when `Unbond`
-    // has just removed the source validator (unbonded, no shares left), so
-    // the redelegation fails.
-    let v = store::get_validator(ctx, src)?.ok_or_else(errors::no_validator_found)?;
-    let unbonding_time = store::unbonding_time(ctx)?;
-    match v.status {
-        BondStatus::Bonded => Ok((
-            sdk::time::add_duration(&ctx.header.time, &unbonding_time),
-            ctx.header.height,
-            false,
-        )),
-        // Go returns its zero `time.Time` (0001-01-01), which the msg
-        // response and the `redelegate` event carry.
-        BondStatus::Unbonded => Ok((sdk::time::go_zero(), 0, true)),
-        BondStatus::Unbonding => Ok((v.unbonding_time, v.unbonding_height, false)),
-        BondStatus::Unspecified => Err(sdk::error::go_panic("unknown validator status")),
-    }
-}
+    use cosmos_sdk_store::staking::{
+        RedelegationSource as Source, RedelegationTiming as Timing, redelegation_timing,
+    };
 
-/// cosmos-sdk v0.46 `getBeginInfo`: a missing source validator counts as
-/// bonded, and only that case reads the unbonding time parameter.
-fn get_begin_info_v046(ctx: &mut Context<'_>, src: &[u8]) -> Result<(Timestamp, i64, bool)> {
-    let status =
-        store::get_validator(ctx, src)?.map(|v| (v.status, v.unbonding_time, v.unbonding_height));
-    match status {
-        None | Some((BondStatus::Bonded, _, _)) => {
-            let unbonding_time = store::unbonding_time(ctx)?;
-            Ok((
-                sdk::time::add_duration(&ctx.header.time, &unbonding_time),
-                ctx.header.height,
-                false,
-            ))
-        }
-        Some((BondStatus::Unbonded, _, _)) => Ok((sdk::time::go_zero(), 0, true)),
-        Some((BondStatus::Unbonding, time, height)) => Ok((time, height, false)),
-        Some((BondStatus::Unspecified, _, _)) => Err(sdk::error::go_panic(format!(
-            "unknown validator status: {}",
-            "BOND_STATUS_UNSPECIFIED"
-        ))),
+    // Unbond can remove the source when it consumes the last shares.
+    // Read it again before deciding whether the SDK loads the duration.
+    let source = match store::get_validator(ctx, src)? {
+        None => Source::Removed,
+        Some(v) => match v.status {
+            BondStatus::Bonded => Source::Bonded,
+            BondStatus::Unbonded => Source::Unbonded,
+            BondStatus::Unbonding => Source::Unbonding {
+                time: v.unbonding_time,
+                height: v.unbonding_height,
+            },
+            BondStatus::Unspecified => Source::UnknownStatus,
+        },
+    };
+    let time = ctx.header.time;
+    let height = ctx.header.height;
+    let outcome = redelegation_timing(
+        ctx.sdk_version(),
+        source,
+        || store::unbonding_time(ctx),
+        |duration| (sdk::time::add_duration(&time, &duration), height),
+    )?;
+    match outcome {
+        Timing::Queue { time, height } => Ok((time, height, false)),
+        Timing::Immediate => Ok((sdk::time::go_zero(), 0, true)),
+        Timing::MissingValidator => Err(errors::no_validator_found()),
+        Timing::UnknownStatus if ctx.is_sdk_v046() => Err(sdk::error::go_panic(
+            "unknown validator status: BOND_STATUS_UNSPECIFIED",
+        )),
+        Timing::UnknownStatus => Err(sdk::error::go_panic("unknown validator status")),
     }
 }
 
@@ -319,19 +268,13 @@ fn set_red_entry(
     balance: &Int,
     shares_dst: &LegacyDec,
 ) -> Result<Redelegation> {
-    // cosmos-sdk v0.46 has no unbonding IDs, no index by ID and no hook.
-    let v046 = ctx.is_sdk_v046();
-    let id = if v046 {
-        0
-    } else {
-        store::increment_unbonding_id(ctx)?
-    };
+    let allocated = store::allocate_unbonding_id(ctx)?;
     let entry = RedEntry {
         creation_height,
         completion_time: min_time,
         initial_balance: balance.clone(),
         shares_dst: shares_dst.clone(),
-        unbonding_id: id,
+        unbonding_id: allocated.value(),
         unbonding_on_hold_ref_count: 0,
     };
     let red = if let Some(mut r) = store::get_red(ctx, del, src, dst)? {
@@ -346,11 +289,10 @@ fn set_red_entry(
         }
     };
     store::set_red(ctx, &red)?;
-    if v046 {
-        return Ok(red);
+    if let UnbondingId::Indexed(id) = allocated {
+        store::set_red_by_unbonding_id(ctx, &red, id)?;
+        let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
     }
-    store::set_red_by_unbonding_id(ctx, &red, id)?;
-    let _ = hooks::hooks().after_unbonding_initiated(ctx, id);
     Ok(red)
 }
 
@@ -362,27 +304,35 @@ pub fn begin_redelegation(
     dst: &[u8],
     shares: &LegacyDec,
 ) -> Result<Timestamp> {
-    if src == dst {
-        return Err(errors::self_redelegation());
-    }
-    let dst_v = store::get_validator(ctx, dst)?.ok_or_else(errors::bad_redelegation_dst)?;
-    // cosmos-sdk v0.46 reports a missing source as the destination error.
-    let missing_src = if ctx.is_sdk_v046() {
-        errors::bad_redelegation_dst
-    } else {
-        errors::bad_redelegation_src
+    use cosmos_sdk_store::staking::{
+        RedelegationCheck as Check, RedelegationError as Error, check_redelegation,
     };
-    let src_v = store::get_validator(ctx, src)?.ok_or_else(missing_src)?;
-    if store::has_receiving_redelegation(ctx, del, src)? {
-        return Err(errors::transitive_redelegation());
-    }
-    // HasMaxRedelegationEntries
-    if let Some(r) = store::get_red(ctx, del, src, dst)? {
-        let max = store::max_entries(ctx)? as usize;
-        if r.entries.len() >= max {
-            return Err(errors::max_redelegation_entries());
+
+    let checked = check_redelegation(
+        ctx.sdk_version(),
+        ctx,
+        [src, dst],
+        store::get_validator,
+        |ctx| store::has_receiving_redelegation(ctx, del, src),
+        |ctx| Ok(store::get_red(ctx, del, src, dst)?.map(|r| ((), r.entries.len()))),
+        store::max_entries,
+    )?;
+    let (src_v, dst_v) = match checked {
+        Check::Allowed {
+            source,
+            destination,
+            ..
+        } => (source, destination),
+        Check::Rejected(reason) => {
+            return Err(match reason {
+                Error::SameValidator => errors::self_redelegation(),
+                Error::MissingDestination => errors::bad_redelegation_dst(),
+                Error::MissingSource => errors::bad_redelegation_src(),
+                Error::Transitive => errors::transitive_redelegation(),
+                Error::TooManyEntries => errors::max_redelegation_entries(),
+            });
         }
-    }
+    };
     let amount = unbond(ctx, del, src, shares)?;
     if amount.is_zero() {
         return Err(errors::tiny_redelegation_amount());
@@ -408,20 +358,30 @@ pub fn complete_redelegation(
     let denom = store::bond_denom(ctx)?;
     let mut balances = Coins::new();
     let now = ctx.header.time;
-    let mut i = 0;
-    while i < red.entries.len() {
-        let entry = red.entries[i].clone();
-        if entry.is_mature(&now) && !entry.on_hold() {
-            red.entries.remove(i);
-            store::delete_unbonding_index(ctx, entry.unbonding_id)?;
-            if !entry.initial_balance.is_zero() {
-                balances = balances.add(&Coins(vec![Coin::with_amount(
-                    denom.clone(),
-                    entry.initial_balance.clone(),
-                )]))?;
+    for step in completion_steps(
+        ctx.sdk_version().store_layout(),
+        &mut red.entries,
+        sdk::time::to_nanos(&now),
+        |entry| {
+            (
+                sdk::time::to_nanos(&entry.completion_time),
+                entry.unbonding_on_hold_ref_count,
+            )
+        },
+        |entry| entry.unbonding_id,
+    ) {
+        let entry = match step {
+            EntryStep::DeleteIndex(id) => {
+                store::delete_unbonding_index(ctx, id)?;
+                continue;
             }
-        } else {
-            i += 1;
+            EntryStep::Settle(entry) => entry,
+        };
+        if !entry.initial_balance.is_zero() {
+            balances = balances.add(&Coins(vec![Coin::with_amount(
+                denom.clone(),
+                entry.initial_balance,
+            )]))?;
         }
     }
     if red.entries.is_empty() {
@@ -441,13 +401,5 @@ pub fn validate_unbond_amount(
 ) -> Result<LegacyDec> {
     let v = store::validator(ctx, val)?;
     let d = store::get_delegation(ctx, del, val)?.ok_or_else(errors::no_delegation)?;
-    let mut shares = v.shares_from_tokens(amt)?;
-    let truncated = v.shares_from_tokens_truncated(amt)?;
-    if truncated > d.shares {
-        return Err(errs::invalid_request("invalid shares amount"));
-    }
-    if shares > d.shares {
-        shares = d.shares;
-    }
-    Ok(shares)
+    v.unbond_shares(amt, &d.shares)
 }

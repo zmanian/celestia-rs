@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 
 use base64::Engine as _;
+use cosmos_sdk_signing::{Extensions, SignDoc};
 use prost_reflect::{
     DynamicMessage, ExtensionDescriptor, FieldDescriptor, MessageDescriptor, ReflectMessage, Value,
 };
@@ -67,81 +68,58 @@ pub fn sign_bytes(sd: &SignerData, tx: &Tx) -> Res<Vec<u8>> {
         return Err("fee cannot be nil when tipper is not signer".into());
     };
     let enc = Encoder::new()?;
-    let mut w = String::new();
-    // AminoSignDoc, fields sorted by name.
-    w.push_str("{\"account_number\":");
-    w.push_str(&format!("\"{}\"", sd.account_number));
-    w.push_str(",\"chain_id\":");
-    json_string(&mut w, &sd.chain_id);
-    // AminoSignFee: amount (legacy_coins, dont_omitempty), gas
-    // (dont_omitempty), granter, payer (omitempty).
-    w.push_str(",\"fee\":{\"amount\":");
-    if fee.amount.is_empty() {
-        w.push_str("[]");
-    } else {
-        let coin_desc = message("cosmos.base.v1beta1.Coin")?;
-        w.push('[');
-        for (i, c) in fee.amount.iter().enumerate() {
-            if i > 0 {
-                w.push(',');
-            }
+    let coin_desc = (!fee.amount.is_empty())
+        .then(|| message("cosmos.base.v1beta1.Coin"))
+        .transpose()?;
+    let doc = SignDoc {
+        account_number: sd.account_number,
+        chain_id: &sd.chain_id,
+        amount: &fee.amount,
+        gas: fee.gas_limit,
+        granter: &fee.granter,
+        payer: &fee.payer,
+        memo: &body.memo,
+        messages: &body.messages,
+        sequence: sd.sequence,
+        timeout_height: body.timeout_height,
+    };
+    let w = doc.encode(
+        json_string,
+        |c, w| {
             // adapter.go: Amount = coin.Amount.String() (math.Int).
             let amount = if c.amount.is_empty() {
                 "<nil>".to_owned()
             } else {
                 math::Int::parse(&c.amount).map_or_else(|_| c.amount.clone(), |a| a.to_string())
             };
-            let mut m = DynamicMessage::new(coin_desc.clone());
+            let desc = coin_desc.as_ref().ok_or("missing coin descriptor")?;
+            let mut m = DynamicMessage::new(desc.clone());
             m.set_field_by_name("denom", Value::String(c.denom.clone()));
             m.set_field_by_name("amount", Value::String(amount));
-            enc.marshal_message(&m, &mut w)?;
-        }
-        w.push(']');
-    }
-    w.push_str(&format!(",\"gas\":\"{}\"", fee.gas_limit));
-    if !fee.granter.is_empty() {
-        w.push_str(",\"granter\":");
-        json_string(&mut w, &fee.granter);
-    }
-    if !fee.payer.is_empty() {
-        w.push_str(",\"payer\":");
-        json_string(&mut w, &fee.payer);
-    }
-    w.push_str("},\"memo\":");
-    json_string(&mut w, &body.memo);
-    w.push_str(",\"msgs\":");
-    if body.messages.is_empty() {
-        w.push_str("null");
-    } else {
-        w.push('[');
-        for i in 0..body.messages.len() {
+            enc.marshal_message(&m, w)
+        },
+        |i, _, w| {
             let m = crate::txview::body_message(tx, i);
-            if i > 0 {
-                w.push(',');
-            }
             if v046 && let Some(json) = v046_proto_json(&m.type_url, &m.value) {
                 w.push_str(&json?);
+                Ok(())
             } else {
-                enc.marshal_any(&m.type_url, &m.value, &mut w)?;
+                enc.marshal_any(&m.type_url, &m.value, w)
             }
-        }
-        w.push(']');
-    }
-    w.push_str(&format!(",\"sequence\":\"{}\"", sd.sequence));
-    if body.timeout_height != 0 {
-        w.push_str(&format!(",\"timeout_height\":\"{}\"", body.timeout_height));
-    }
-    if crate::is_sdk_v053() {
-        let new = NewFields::of(tx)?;
-        if let Some(timeout) = new.timeout_timestamp {
-            let time = format_rfc3339(timeout.seconds, i64::from(timeout.nanos));
-            w.push_str(&format!(",\"timeout_timestamp\":\"{time}\""));
-        }
-        if new.unordered {
-            w.push_str(",\"unordered\":true");
-        }
-    }
-    w.push('}');
+        },
+        || {
+            if !crate::is_sdk_v053() {
+                return Ok(Extensions::default());
+            }
+            let new = NewFields::of(tx)?;
+            Ok(Extensions {
+                timeout_timestamp: new
+                    .timeout_timestamp
+                    .map(|t| format_rfc3339(t.seconds, i64::from(t.nanos))),
+                unordered: new.unordered,
+            })
+        },
+    )?;
     Ok(gostr::to_go_bytes(&w).into_owned())
 }
 
@@ -1440,101 +1418,17 @@ fn varint_len(mut v: u64) -> usize {
 /// `cosmosInlineJSON`: decodes the JSON into an `interface{}` and encodes it
 /// again, which sorts keys and rounds numbers to a `float64`.
 fn inline_json(json: &[u8], w: &mut String) -> Res<()> {
-    let invalid = || "could not normalize JSON: invalid JSON bytes".to_owned();
-    let parsed = gojson::parse(json).map_err(|_| invalid())?;
-    // Go's `strconv.ParseFloat` fails for what is out of range.
-    let in_range = |value: &gojson::Value| match &value.kind {
-        gojson::Kind::Number(number) => number.parse().is_ok_and(f64::is_finite),
-        _ => true,
-    };
-    if !parsed.all(in_range) {
-        return Err(invalid());
-    }
-    gojson::on_large_stack(json.len(), || go_value(&parsed, w));
+    let text = cosmos_sdk_json::normalize(json)
+        .map_err(|_| "could not normalize JSON: invalid JSON bytes".to_owned())?;
+    w.push_str(&gostr::canonical(&text));
     Ok(())
-}
-
-/// `json.Marshal` of what `json.Unmarshal` makes of the value.
-fn go_value(value: &gojson::Value, w: &mut String) {
-    let string = |w: &mut String, s: &str| json_string(w, &gostr::from_go_bytes(s.as_bytes()));
-    match &value.kind {
-        gojson::Kind::Null => w.push_str("null"),
-        gojson::Kind::Bool(b) => w.push_str(if *b { "true" } else { "false" }),
-        gojson::Kind::Number(number) => w.push_str(&go_float(number.parse().unwrap_or_default())),
-        gojson::Kind::String(s) => string(w, s),
-        gojson::Kind::Array(values) => {
-            w.push('[');
-            for (i, value) in values.iter().enumerate() {
-                if i > 0 {
-                    w.push(',');
-                }
-                go_value(value, w);
-            }
-            w.push(']');
-        }
-        gojson::Kind::Object(members) => {
-            // The last of equal keys wins.
-            let sorted: std::collections::BTreeMap<_, _> = members
-                .iter()
-                .map(|(key, value)| (key.as_str(), value))
-                .collect();
-            w.push('{');
-            for (i, (key, value)) in sorted.into_iter().enumerate() {
-                if i > 0 {
-                    w.push(',');
-                }
-                string(w, key);
-                w.push(':');
-                go_value(value, w);
-            }
-            w.push('}');
-        }
-    }
-}
-
-/// `encoding/json`'s `floatEncoder`: the shortest digits, with an exponent
-/// for very small and very large numbers.
-fn go_float(number: f64) -> String {
-    let magnitude = number.abs();
-    if magnitude == 0.0 || (1e-6..1e21).contains(&magnitude) {
-        return number.to_string();
-    }
-    let text = format!("{number:e}");
-    if magnitude < 1.0 {
-        text
-    } else {
-        text.replace('e', "e+")
-    }
 }
 
 /// Go `encoding/json` string encoding (HTML-safe escaping, `\b`/`\f`
 /// short escapes as of Go 1.22) of the Go string `s` (Go form): each
 /// invalid UTF-8 byte is written as `�`. `w` is a Go form.
 pub fn json_string(w: &mut String, s: &str) {
-    w.push('"');
-    for r in gostr::runes(s) {
-        let Some(c) = r else {
-            w.push_str("\\ufffd");
-            continue;
-        };
-        match c {
-            '"' => w.push_str("\\\""),
-            '\\' => w.push_str("\\\\"),
-            '\n' => w.push_str("\\n"),
-            '\r' => w.push_str("\\r"),
-            '\t' => w.push_str("\\t"),
-            '\u{8}' => w.push_str("\\b"),
-            '\u{c}' => w.push_str("\\f"),
-            '<' => w.push_str("\\u003c"),
-            '>' => w.push_str("\\u003e"),
-            '&' => w.push_str("\\u0026"),
-            '\u{2028}' => w.push_str("\\u2028"),
-            '\u{2029}' => w.push_str("\\u2029"),
-            c if (c as u32) < 0x20 => w.push_str(&format!("\\u{:04x}", c as u32)),
-            c => gostr::push_char(w, c),
-        }
-    }
-    w.push('"');
+    cosmos_sdk_signing::json_bytes(w, &gostr::to_go_bytes(s), gostr::push_char);
 }
 
 #[cfg(test)]
@@ -1679,11 +1573,13 @@ mod tests {
         ] {
             assert_eq!(encoded(json).as_deref(), Ok(expected));
         }
+        // Even a field shadowed by a later key must decode successfully.
+        assert!(encoded(r#"{"a":[1e400],"a":false}"#).is_err());
         for json in ["", "{", "{} {}", "1e400", "[[-1e400]]", "nil"] {
             assert!(encoded(json).is_err(), "{json}");
         }
         // Takes time in proportion to the size, not to a power of the depth.
-        let depth = gojson::MAX_NESTING_DEPTH;
+        let depth = cosmos_sdk_json::decode::MAX_NESTING_DEPTH;
         let deep = [
             r#"{"a":"#.repeat(depth - 1),
             "{}".into(),

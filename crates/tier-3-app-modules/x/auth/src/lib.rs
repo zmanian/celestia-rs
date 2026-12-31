@@ -11,7 +11,11 @@ use std::sync::OnceLock;
 use celestia_proto::Any;
 use celestia_proto::cosmos::auth::v1beta1::{BaseAccount, GenesisState, ModuleAccount, Params};
 use celestia_proto::cosmos::vesting::v1beta1 as vpb;
+use cosmos_sdk_store::auth::{
+    self, ACCOUNTS as ACCOUNTS_PREFIX, PARAMS as PARAMS_KEY, account_key,
+};
 use prost::{Message, Name};
+pub use sdk::address::ModuleAccounts;
 use sdk::error::sdk as errs;
 use sdk::{Context, MultiStore, Result};
 
@@ -23,13 +27,6 @@ pub const STORE_KEY: &str = "acc";
 pub const MODULE_NAME: &str = "auth";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
-
-const PARAMS_KEY: &[u8] = &[0x00];
-const ACCOUNTS_PREFIX: u8 = 0x01;
-const ACCOUNT_NUMBER_KEY: &[u8] = &[0x02];
-const ACCOUNT_BY_NUMBER_PREFIX: &[u8] = b"accountNumber";
-/// cosmos-sdk v0.46 `GlobalAccountNumberKey`.
-const GLOBAL_ACCOUNT_NUMBER_V046: &[u8] = b"globalAccountNumber";
 
 /// Fee collector module account name.
 pub const FEE_COLLECTOR: &str = "fee_collector";
@@ -56,37 +53,12 @@ pub const MODULE_ACCOUNT_PERMS: &[(&str, &[&str])] = &[
     ("fibre", &[]),
 ];
 
-/// A chain's module accounts (`maccPerms`) and which of them may not receive
-/// tokens from users.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModuleAccounts {
-    /// Every module account's name and permissions.
-    pub permissions: &'static [(&'static str, &'static [&'static str])],
-    /// The accounts above that may receive tokens all the same.
-    pub receivers: &'static [&'static str],
-    /// Names of accounts that are blocked although no module has them, such as
-    /// that of a module which was removed.
-    pub also_blocked: &'static [&'static str],
-}
-
-impl ModuleAccounts {
-    /// Celestia's module accounts, the default.
-    pub const CELESTIA: Self = Self {
-        permissions: MODULE_ACCOUNT_PERMS,
-        receivers: &["gov"],
-        also_blocked: &[],
-    };
-
-    /// `BlockedAddr`.
-    #[must_use]
-    pub fn blocks(&self, address: &[u8]) -> bool {
-        let names = self.permissions.iter().map(|(name, _)| name);
-        names
-            .filter(|name| !self.receivers.contains(name))
-            .chain(self.also_blocked)
-            .any(|name| module_address(name) == address)
-    }
-}
+/// Modern Celestia permits external transfers to governance.
+pub const CELESTIA_ACCOUNTS: ModuleAccounts = ModuleAccounts {
+    permissions: MODULE_ACCOUNT_PERMS,
+    receivers: &["gov"],
+    also_blocked: &[],
+};
 
 static MODULE_ACCOUNTS: OnceLock<ModuleAccounts> = OnceLock::new();
 
@@ -105,8 +77,43 @@ pub fn set_module_accounts(new: ModuleAccounts) -> std::result::Result<(), Modul
 /// The module accounts of another chain, if this process runs one.
 #[must_use]
 pub fn other_module_accounts() -> Option<&'static ModuleAccounts> {
-    let current = MODULE_ACCOUNTS.get_or_init(|| ModuleAccounts::CELESTIA);
-    (*current != ModuleAccounts::CELESTIA).then_some(current)
+    let current = MODULE_ACCOUNTS.get_or_init(|| CELESTIA_ACCOUNTS);
+    (*current != CELESTIA_ACCOUNTS).then_some(current)
+}
+
+// The registration table is fixed for the process. Two Celestia
+// upgrade gates determine which entries participate at this height.
+#[derive(Clone, Copy)]
+struct Registration {
+    accounts: ModuleAccounts,
+    fibre: bool,
+    forwarding: bool,
+}
+
+impl Registration {
+    fn current() -> Self {
+        if let Some(accounts) = other_module_accounts() {
+            return Self {
+                accounts: *accounts,
+                fibre: true,
+                forwarding: true,
+            };
+        }
+        let release = sdk::version::release(0);
+        Self {
+            accounts: CELESTIA_ACCOUNTS,
+            fibre: release.has_fibre(),
+            forwarding: release.has_forwarding(),
+        }
+    }
+
+    fn includes(self, name: &str) -> bool {
+        match name {
+            "fibre" => self.fibre,
+            "forwarding" => self.forwarding,
+            _ => true,
+        }
+    }
 }
 
 /// The module accounts (`maccPerms`) of the current app version:
@@ -115,16 +122,32 @@ pub fn other_module_accounts() -> Option<&'static ModuleAccounts> {
 /// v6.4.10 have no `forwarding` account either.
 pub fn module_account_perms()
 -> impl Iterator<Item = &'static (&'static str, &'static [&'static str])> {
-    let release = sdk::version::release(0);
-    let other = other_module_accounts();
-    let no_fibre = other.is_none() && !release.has_fibre();
-    let no_forwarding = other.is_none() && !release.has_forwarding();
-    let accounts = other.map_or(MODULE_ACCOUNT_PERMS, |other| other.permissions);
-    accounts.iter().filter(move |(n, _)| match *n {
-        "fibre" => !no_fibre,
-        "forwarding" => !no_forwarding,
-        _ => true,
-    })
+    let registration = Registration::current();
+    registration
+        .accounts
+        .permissions
+        .iter()
+        .filter(move |(name, _)| registration.includes(name))
+}
+
+/// Standard bank recipient rules for the active module accounts. The
+/// legacy and double-hashed Celestia sets are handled by the bank.
+#[must_use]
+pub fn blocks_module_recipient(address: &[u8]) -> bool {
+    use std::collections::BTreeSet;
+
+    // Replaying different upgrades in the same process must not reuse
+    // addresses derived from another combination of optional modules.
+    static BLOCKED: [OnceLock<BTreeSet<[u8; 20]>>; 4] = [const { OnceLock::new() }; 4];
+    let registration = Registration::current();
+    let index = usize::from(registration.fibre) + 2 * usize::from(registration.forwarding);
+    BLOCKED[index]
+        .get_or_init(|| {
+            registration
+                .accounts
+                .blocked_addresses_for(|name| registration.includes(name))
+        })
+        .contains(address)
 }
 
 /// A 20-byte (or 32-byte for some module-derived) account address.
@@ -133,7 +156,7 @@ pub type Address = Vec<u8>;
 /// `authtypes.NewModuleAddress(name)` = `sha256(name)[:20]`.
 #[must_use]
 pub fn module_address(name: &str) -> Address {
-    hash::sha256(name.as_bytes())[..20].to_vec()
+    sdk::address::module_address(name)
 }
 
 /// Bech32 (such as `celestia1…`) form of an address.
@@ -305,19 +328,6 @@ impl Account {
     }
 }
 
-fn account_key(addr: &[u8]) -> Vec<u8> {
-    let mut k = Vec::with_capacity(1 + addr.len());
-    k.push(ACCOUNTS_PREFIX);
-    k.extend_from_slice(addr);
-    k
-}
-
-fn number_key(n: u64) -> Vec<u8> {
-    let mut k = ACCOUNT_BY_NUMBER_PREFIX.to_vec();
-    k.extend_from_slice(&n.to_be_bytes());
-    k
-}
-
 /// Params.
 pub fn get_params(ctx: &mut Context<'_>) -> Result<Params> {
     // cosmos-sdk v0.46 (app versions 1 to 3) keeps the params in the
@@ -350,13 +360,87 @@ pub fn set_params(ctx: &mut Context<'_>, p: &Params) -> Result<()> {
 
 /// `GetAccount`.
 pub fn get_account(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Option<Account>> {
-    ctx.get(STORE_KEY, &account_key(addr))?
-        .as_deref()
-        .map(decode_account)
-        .transpose()
+    let Some(bytes) = ctx.get(STORE_KEY, &account_key(addr))? else {
+        return Ok(None);
+    };
+    Ok(Some(map_get_account(ctx, &bytes)?))
+}
+
+/// `collections.Map.Get` of the stored account `bytes`, as the callers in
+/// `x/auth/keeper/account.go` use it: `Get` wraps the `UnmarshalInterface`
+/// error of `codec.CollInterfaceValue.Decode`, and `GetAccount`,
+/// `SetAccount` and `RemoveAccount` panic with it.
+fn map_get_account(ctx: &Context<'_>, bytes: &[u8]) -> Result<Account> {
+    let acc = decode_account(bytes)?;
+    // cosmos-sdk v0.46 (app versions 1 to 3) unpacks without limits (no
+    // `statefulUnpacker`).
+    if !ctx.is_sdk_v046()
+        && let Err(reason) = unpack_account_limits(&acc)
+    {
+        return Err(sdk::error::go_panic(format!(
+            "collections: encoding error: value decode: {reason}"
+        )));
+    }
+    Ok(acc)
+}
+
+/// Go `MaxUnpackAnyRecursionDepth` (`codec/types/interface_registry.go`).
+const UNPACK_ANY_DEPTH_MAX: u32 = 10;
+/// Go `MaxUnpackAnySubCalls`.
+const UNPACK_ANY_CALLS_MAX: u32 = 100;
+
+/// The limits of `interfaceRegistry.UnpackAny` on a stored account: the
+/// account's `Any` takes the first of [`UNPACK_ANY_DEPTH_MAX`] levels and
+/// the first of [`UNPACK_ANY_CALLS_MAX`] calls, and
+/// `BaseAccount.UnpackInterfaces` unpacks the key below it. The tx decoder
+/// starts at the key, so it accepts a key one level deeper and one member
+/// wider than a stored account can hold.
+fn unpack_account_limits(acc: &Account) -> core::result::Result<(), &'static str> {
+    let mut calls = UNPACK_ANY_CALLS_MAX - 1;
+    match acc.pub_key() {
+        Some(key) => unpack_pub_key_limits(key, UNPACK_ANY_DEPTH_MAX - 1, &mut calls),
+        None => Ok(()),
+    }
+}
+
+/// `statefulUnpacker.UnpackAny` of a public key: the depth and call checks
+/// come before the empty type URL return, and only a threshold key
+/// (`LegacyAminoPubKey.UnpackInterfaces`) holds further keys. The recursion
+/// is bounded by `depth`. A key that the tx decoder or genesis accepted
+/// has a registered type and a value that decodes, so those errors of Go
+/// have no case here.
+fn unpack_pub_key_limits(
+    key: &Any,
+    depth: u32,
+    calls: &mut u32,
+) -> core::result::Result<(), &'static str> {
+    use celestia_proto::cosmos::crypto::multisig::LegacyAminoPubKey;
+    if depth == 0 {
+        return Err("max depth exceeded");
+    }
+    if *calls == 0 {
+        return Err("call limit exceeded");
+    }
+    if key.type_url.is_empty() {
+        return Ok(());
+    }
+    *calls -= 1;
+    if key.type_url != LegacyAminoPubKey::type_url() {
+        return Ok(());
+    }
+    let Ok(threshold_key) = LegacyAminoPubKey::decode(key.value.as_slice()) else {
+        return Ok(());
+    };
+    for member in &threshold_key.public_keys {
+        unpack_pub_key_limits(member, depth - 1, calls)?;
+    }
+    Ok(())
 }
 
 /// Reads the account at a committed height, independently of working state.
+/// Go has no such read. The `Any` limits of [`get_account`] are not
+/// applied: committed state holds no account past them, because the
+/// transaction or the genesis file that would set such a key fails.
 pub fn get_account_at_version(
     ms: &MultiStore,
     height: i64,
@@ -387,79 +471,72 @@ pub fn has_account(ctx: &mut Context<'_>, addr: &[u8]) -> Result<bool> {
     ctx.has(STORE_KEY, &account_key(addr))
 }
 
-/// `SetAccount` (`IndexedMap.Set` with the unique account-number index).
+/// The account-number index loads the old record with the same
+/// interface unpacking budget and gas charges as `GetAccount`.
+fn stored_number(ctx: &mut Context<'_>, key: &[u8]) -> Result<Option<u64>> {
+    let Some(old) = ctx.get(STORE_KEY, key)? else {
+        return Ok(None);
+    };
+    Ok(Some(map_get_account(ctx, &old)?.account_number()))
+}
+
+/// `SetAccount` with the active release's index order.
 pub fn set_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
-    let addr = acc.address()?;
-    let pk = account_key(&addr);
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46 (celestiaorg fork): the account, then its
-        // number's entry; no lookup of the old value.
-        ctx.set(STORE_KEY, pk, acc.to_any().encode_to_vec())?;
-        return ctx.set(STORE_KEY, number_key(acc.account_number()), addr);
+    let number = acc.account_number();
+    let writes = auth::account_writes(
+        ctx.sdk_version(),
+        acc.address()?,
+        number,
+        acc.to_any().encode_to_vec(),
+        |key| stored_number(ctx, key),
+    )?;
+    for write in writes {
+        match write {
+            auth::Write::Remove(key) => ctx.delete(STORE_KEY, &key)?,
+            auth::Write::Set(key, value) => ctx.set(STORE_KEY, key, value)?,
+            auth::Write::Insert(key, value) => {
+                if ctx.has(STORE_KEY, &key)? {
+                    return Err(sdk::error::go_panic(format!(
+                        "collections: conflict: index uniqueness constrain violation: {number}"
+                    )));
+                }
+                ctx.set(STORE_KEY, key, value)?;
+            }
+        }
     }
-    // Unique.Reference: lazily load the old value and drop its index entry.
-    if let Some(old) = ctx.get(STORE_KEY, &pk)? {
-        let old = Account::from_any(&decode::<Any>(&old)?)?;
-        ctx.delete(STORE_KEY, &number_key(old.account_number()))?;
-    }
-    let nk = number_key(acc.account_number());
-    if ctx.has(STORE_KEY, &nk)? {
-        return Err(errs::conflict(format!(
-            "index uniqueness constrain violation: {}",
-            acc.account_number()
-        )));
-    }
-    ctx.set(STORE_KEY, nk, addr)?;
-    ctx.set(STORE_KEY, pk, acc.to_any().encode_to_vec())
+    Ok(())
 }
 
 /// `RemoveAccount`.
 pub fn remove_account(ctx: &mut Context<'_>, acc: &Account) -> Result<()> {
     let addr = acc.address()?;
-    let pk = account_key(&addr);
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: both keys of the given account.
-        ctx.delete(STORE_KEY, &pk)?;
-        return ctx.delete(STORE_KEY, &number_key(acc.account_number()));
+    let keys = auth::removal_keys(ctx.sdk_version(), &addr, acc.account_number(), |key| {
+        stored_number(ctx, key)
+    })?;
+    let Some(keys) = keys else {
+        return Err(sdk::error::go_panic(format!(
+            "collections: not found: key '{}' of type <nil>",
+            bech32(&addr)?
+        )));
+    };
+    for key in keys {
+        ctx.delete(STORE_KEY, &key)?;
     }
-    if let Some(old) = ctx.get(STORE_KEY, &pk)? {
-        let old = Account::from_any(&decode::<Any>(&old)?)?;
-        ctx.delete(STORE_KEY, &number_key(old.account_number()))?;
-    }
-    ctx.delete(STORE_KEY, &pk)
+    Ok(())
 }
 
-/// `NextAccountNumber` (`Sequence.Next` via `Item.Get` + `Set`).
+/// `NextAccountNumber` with the active keeper's metered reads.
 pub fn next_account_number(ctx: &mut Context<'_>) -> Result<u64> {
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: `globalAccountNumber` holds a
-        // `gogotypes.UInt64Value`.
-        let n = ctx
-            .get(STORE_KEY, GLOBAL_ACCOUNT_NUMBER_V046)?
-            .map(|b| protobuf_wkt::UInt64Value::decode(b.as_slice()).map(|v| v.value))
-            .transpose()
-            .map_err(|e| errs::logic(e.to_string()))?
-            .unwrap_or(0);
-        let next = protobuf_wkt::UInt64Value {
-            value: n
-                .checked_add(1)
-                .ok_or_else(|| errs::logic("account number overflow"))?,
-        }
-        .encode_to_vec();
-        ctx.set(STORE_KEY, GLOBAL_ACCOUNT_NUMBER_V046.to_vec(), next)?;
-        return Ok(n);
-    }
-    let n = ctx
-        .get(STORE_KEY, ACCOUNT_NUMBER_KEY)?
-        .map(|b| sdk::codec::decode_u64(&b).ok_or_else(|| errs::logic("bad account number")))
-        .transpose()?
-        .unwrap_or(0);
-    ctx.set(
-        STORE_KEY,
-        ACCOUNT_NUMBER_KEY.to_vec(),
-        (n + 1).to_be_bytes().to_vec(),
-    )?;
-    Ok(n)
+    use cosmos_sdk_store::auth::SequenceError;
+
+    let allocation = auth::next_account_number(ctx.sdk_version(), |key| ctx.get(STORE_KEY, key))
+        .map_err(|error| match error {
+            SequenceError::Read(error) => error,
+            SequenceError::InvalidNumber => errs::logic("bad account number"),
+            SequenceError::Legacy(error) => errs::logic(error.to_string()),
+        })?;
+    ctx.set(STORE_KEY, allocation.key.to_vec(), allocation.value)?;
+    Ok(allocation.number)
 }
 
 /// `NewAccountWithAddress`: a `BaseAccount` with the next account number
@@ -517,7 +594,15 @@ pub fn all_accounts(ctx: &mut Context<'_>) -> Result<Vec<Account>> {
     let mut it = ctx.prefix_iter(STORE_KEY, &[ACCOUNTS_PREFIX])?;
     let mut out = Vec::new();
     while let Some((_, v)) = it.next(ctx)? {
-        out.push(Account::from_any(&decode::<Any>(&v)?)?);
+        let acc = decode_account(&v)?;
+        // `IterateAccounts` panics with the error of `Walk`, whose
+        // iterator does not wrap the decode error as `Map.Get` does.
+        if !ctx.is_sdk_v046()
+            && let Err(reason) = unpack_account_limits(&acc)
+        {
+            return Err(sdk::error::go_panic(reason));
+        }
+        out.push(acc);
     }
     Ok(out)
 }
@@ -566,6 +651,16 @@ pub fn init_genesis(ctx: &mut Context<'_>, genesis: &serde_json::Value) -> Resul
         .iter()
         .map(Account::from_any)
         .collect::<Result<Vec<_>>>()?;
+    // `MustUnmarshalJSON` ends with `UnpackInterfaces`: each account is
+    // unpacked with the `Any` limits of a stored account, and the error
+    // is a panic. cosmos-sdk v0.46 has no limits.
+    if !ctx.is_sdk_v046() {
+        for acc in &accounts {
+            if let Err(reason) = unpack_account_limits(acc) {
+                return Err(sdk::error::go_panic(reason));
+            }
+        }
+    }
     let mut last: Option<u64> = None;
     for acc in sanitize_genesis_accounts(accounts) {
         let n = acc.account_number();
@@ -588,6 +683,224 @@ mod tests {
         ms.mount(STORE_KEY, Kind::Iavl)?;
         let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
         f(&mut ctx)
+    }
+
+    // Collections removes the stored reference even if the caller
+    // supplies a stale number. Repeating the removal fails on Map.Get.
+    #[test]
+    fn account_index_uses_the_stored_number_for_removal() -> Result<()> {
+        with_ctx(|ctx| {
+            let addr = [3; 20];
+            let first = new_account_with_address(ctx, &addr)?;
+            set_account(ctx, &first)?;
+            let mut updated = first.clone();
+            updated.base_mut().account_number = 7;
+            set_account(ctx, &updated)?;
+            let key = cosmos_sdk_store::auth::number_key;
+            assert_eq!(ctx.get(STORE_KEY, &key(0))?, None);
+            assert_eq!(ctx.get(STORE_KEY, &key(7))?, Some(addr.to_vec()));
+            remove_account(ctx, &first)?;
+            assert_eq!(ctx.get(STORE_KEY, &key(7))?, None);
+            let err = remove_account(ctx, &first).expect_err("missing collections account");
+            assert!(err.is_panic());
+            assert!(err.log.contains("collections: not found"));
+            Ok(())
+        })
+    }
+
+    // A second address cannot replace an occupied number. The error
+    // comes from the unique index before the primary write.
+    #[test]
+    fn occupied_account_number_preserves_the_owner() -> Result<()> {
+        with_ctx(|ctx| {
+            let owner = new_account_with_address(ctx, &[7; 20])?;
+            set_account(ctx, &owner)?;
+            let mut other = new_account_with_address(ctx, &[8; 20])?;
+            other.base_mut().account_number = owner.account_number();
+            let err = set_account(ctx, &other).expect_err("occupied index");
+            assert!(err.is_panic());
+            assert!(err.log.contains("index uniqueness"));
+            assert!(get_account(ctx, &[8; 20])?.is_none());
+            let key = cosmos_sdk_store::auth::number_key(owner.account_number());
+            assert_eq!(ctx.get(STORE_KEY, &key)?, Some(vec![7; 20]));
+            Ok(())
+        })
+    }
+
+    // Only the first collections allocation falls back to the protobuf key.
+    #[test]
+    fn account_number_continues_from_the_last_legacy_write() -> Result<()> {
+        with_ctx(|ctx| {
+            let old = b"globalAccountNumber";
+            ctx.set(STORE_KEY, old.to_vec(), vec![8, 37])?;
+            {
+                let _v046 = sdk::version::SdkV046Scope::enter(1);
+                assert_eq!(next_account_number(ctx)?, 37);
+            }
+            assert_eq!(ctx.get(STORE_KEY, old)?, Some(vec![8, 38]));
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, None);
+            assert_eq!(next_account_number(ctx)?, 38);
+            assert_eq!(
+                ctx.get(STORE_KEY, &[2])?,
+                Some(39_u64.to_be_bytes().to_vec())
+            );
+            assert_eq!(next_account_number(ctx)?, 39);
+            assert_eq!(ctx.get(STORE_KEY, old)?, Some(vec![8, 38]));
+            Ok(())
+        })
+    }
+
+    // A malformed counter does not authorize allocation from another key.
+    #[test]
+    fn corrupt_account_numbers_do_not_restart_the_sequence() -> Result<()> {
+        with_ctx(|ctx| {
+            let old = b"globalAccountNumber";
+            ctx.set(STORE_KEY, old.to_vec(), vec![8])?;
+            assert!(next_account_number(ctx).is_err());
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, None);
+            ctx.set(STORE_KEY, old.to_vec(), vec![8, 37])?;
+            ctx.set(STORE_KEY, vec![2], vec![0])?;
+            assert!(next_account_number(ctx).is_err());
+            assert_eq!(ctx.get(STORE_KEY, &[2])?, Some(vec![0]));
+            Ok(())
+        })
+    }
+
+    /// A stored `BaseAccount` at `addr` whose key is a secp256k1 key under
+    /// `depth` threshold keys, each with `width` members.
+    fn store_nested_key(
+        ctx: &mut Context<'_>,
+        addr: &[u8],
+        depth: usize,
+        width: usize,
+    ) -> Result<()> {
+        use celestia_proto::cosmos::crypto::multisig::LegacyAminoPubKey;
+        let leaf = Any {
+            type_url: "/cosmos.crypto.secp256k1.PubKey".into(),
+            value: [&[0x0a, 0x21, 0x02][..], &[7u8; 32]].concat(),
+        };
+        let mut key = leaf.clone();
+        for _ in 0..depth {
+            let mut public_keys = vec![leaf.clone(); width - 1];
+            public_keys.push(key);
+            key = Any::pack(&LegacyAminoPubKey {
+                threshold: 1,
+                public_keys,
+            });
+        }
+        let acc = Account::Base(BaseAccount {
+            address: sdk::address::to_bech32(sdk::address::prefixes().acc, addr),
+            pub_key: Some(key),
+            account_number: 4,
+            sequence: 0,
+        });
+        ctx.set(STORE_KEY, account_key(addr), acc.to_any().encode_to_vec())
+    }
+
+    // Go (celestia-app v9.0.8, v10.6.0 and v11.0.3, recorded by
+    // celestia-rattle `tests/multisig_depth.py`): a transaction that sets
+    // a key 9 threshold keys deep, or one of 99 members, fails with code
+    // 111222 and these texts when the next decorator reads the account.
+    // The tx decoder accepts both keys: there the key's `Any` is the first
+    // level, in a stored account it is the second.
+    #[test]
+    fn stored_account_key_is_bound_by_the_any_limits() -> Result<()> {
+        with_ctx(|ctx| {
+            let addr = [9u8; 20];
+            for (depth, width) in [(8, 1), (1, 98)] {
+                store_nested_key(ctx, &addr, depth, width)?;
+                assert!(get_account(ctx, &addr)?.is_some(), "{depth} {width}");
+            }
+            for (depth, width, reason) in
+                [(9, 1, "max depth exceeded"), (1, 99, "call limit exceeded")]
+            {
+                store_nested_key(ctx, &addr, depth, width)?;
+                let err = get_account(ctx, &addr).expect_err("Go panics");
+                assert!(err.is_panic(), "{err:?}");
+                assert_eq!(
+                    err.log,
+                    format!("collections: encoding error: value decode: {reason}")
+                );
+            }
+            // cosmos-sdk v0.46 (app versions 1 to 3) has no limits.
+            let _v046 = sdk::version::SdkV046Scope::enter(1);
+            assert!(get_account(ctx, &addr)?.is_some());
+            Ok(())
+        })
+    }
+
+    // Go (cosmossdk.io/collections v0.4.0, cosmos-sdk v0.52.8
+    // `x/auth/keeper/account.go`): `SetAccount` and `RemoveAccount` read
+    // the old value with `Map.Get` for the account number index
+    // (`Unique.Reference`, `Unique.Unreference`), and `IterateAccounts`
+    // decodes each value in `Walk`. All three decode with the same `Any`
+    // limits as `GetAccount` and panic with the error; the iterator does
+    // not wrap it. No transaction and no genesis file can commit such an
+    // account, so this keeps the port equal to Go but has no known input.
+    #[test]
+    fn every_read_of_a_stored_account_is_bound_by_the_any_limits() -> Result<()> {
+        with_ctx(|ctx| {
+            let addr = [9u8; 20];
+            let acc = new_account_with_address(ctx, &addr)?;
+            for (depth, width, reason) in
+                [(9, 1, "max depth exceeded"), (1, 99, "call limit exceeded")]
+            {
+                let wrapped = format!("collections: encoding error: value decode: {reason}");
+                store_nested_key(ctx, &addr, depth, width)?;
+                let err = set_account(ctx, &acc).expect_err("Go panics");
+                assert!(err.is_panic(), "{err:?}");
+                assert_eq!(err.log, wrapped);
+                let err = remove_account(ctx, &acc).expect_err("Go panics");
+                assert!(err.is_panic(), "{err:?}");
+                assert_eq!(err.log, wrapped);
+                let err = all_accounts(ctx).expect_err("Go panics");
+                assert!(err.is_panic(), "{err:?}");
+                assert_eq!(err.log, reason);
+            }
+            // A key within the limits is read as before.
+            store_nested_key(ctx, &addr, 8, 1)?;
+            assert_eq!(all_accounts(ctx)?.len(), 1);
+            set_account(ctx, &acc)?;
+            remove_account(ctx, &acc)?;
+            assert!(get_account(ctx, &addr)?.is_none());
+            // cosmos-sdk v0.46 (app versions 1 to 3) has no limits.
+            store_nested_key(ctx, &addr, 9, 1)?;
+            let _v046 = sdk::version::SdkV046Scope::enter(1);
+            assert_eq!(all_accounts(ctx)?.len(), 1);
+            Ok(())
+        })
+    }
+
+    // Go (cosmos-sdk v0.52.8): `AppModule.InitGenesis` decodes the module's
+    // genesis with `MustUnmarshalJSON`, and `ProtoCodec.UnmarshalJSON`
+    // ends with `types.UnpackInterfaces`. `GenesisState.UnpackInterfaces`
+    // unpacks each account with the same `Any` limits as a stored account
+    // and the decode panics with the error. Read in the Go source, not run.
+    #[test]
+    fn genesis_account_key_is_bound_by_the_any_limits() -> Result<()> {
+        use celestia_proto::cosmos::crypto::multisig::LegacyAminoPubKey;
+        let genesis = |depth: usize| {
+            let mut key = serde_json::json!(
+                {"@type": "/cosmos.crypto.secp256k1.PubKey", "key": "A".repeat(44)}
+            );
+            for _ in 0..depth {
+                key = serde_json::json!({
+                    "@type": LegacyAminoPubKey::type_url(), "threshold": 1, "public_keys": [key],
+                });
+            }
+            serde_json::json!({"params": {}, "accounts": [{
+                "@type": "/cosmos.auth.v1beta1.BaseAccount",
+                "address": sdk::address::to_bech32(sdk::address::prefixes().acc, &[9u8; 20]),
+                "pub_key": key, "account_number": "0", "sequence": "0",
+            }]})
+        };
+        with_ctx(|ctx| init_genesis(ctx, &genesis(8)))?;
+        with_ctx(|ctx| {
+            let err = init_genesis(ctx, &genesis(9)).expect_err("Go panics");
+            assert!(err.is_panic(), "{err:?}");
+            assert_eq!(err.log, "max depth exceeded");
+            Ok(())
+        })
     }
 
     // Found by `fuzz-diff deliver` across the v9 -> v10 upgrade
@@ -626,7 +939,7 @@ mod tests {
             let again = get_module_account(ctx, FEE_COLLECTOR)?.unwrap();
             assert_eq!(m, again);
             assert_eq!(
-                ctx.get(STORE_KEY, &number_key(0))?,
+                ctx.get(STORE_KEY, &auth::number_key(0))?,
                 Some(module_address(FEE_COLLECTOR))
             );
             assert_eq!(next_account_number(ctx)?, 1);

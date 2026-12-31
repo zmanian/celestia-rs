@@ -4,6 +4,7 @@
 //! them.
 
 use celestia_proto::celestia::blob::v1::MsgPayForBlobs;
+use cosmos_sdk_gas::ante::{charge_size, simulated_signature_bytes};
 use sdk::Context;
 use sdk::error::sdk as errs;
 use sdk::tx::Tx;
@@ -36,19 +37,8 @@ pub fn max_tx_size(ctx: &Context<'_>) -> R<()> {
     Ok(())
 }
 
-/// `ValidateMemoDecorator`: reads the auth params for every tx.
-pub fn validate_memo(ctx: &mut Context<'_>, tx: &Tx) -> R<()> {
-    let params = x_auth::get_params(ctx)?;
-    let len = gostr::go_len(&tx.body.memo) as u64;
-    if len > params.max_memo_characters {
-        return Err(errs::memo_too_large(format!(
-            "maximum number of characters is {} but received {len} characters",
-            params.max_memo_characters
-        ))
-        .into());
-    }
-    Ok(())
-}
+// The v0.46 driver selects the eager auth parameter read in the shared check.
+pub use crate::basic::validate_memo;
 
 /// celestia `consumeGasForTxSize`: the auth param `TxSizeCostPerByte` up
 /// to app version 2, the versioned constant (10) from app version 3.
@@ -58,7 +48,7 @@ fn consume_gas_for_tx_size(ctx: &mut Context<'_>, bytes: u64, per_byte_param: u6
     } else {
         crate::basic::TX_SIZE_COST_PER_BYTE
     };
-    consume_gas(ctx, per_byte.wrapping_mul(bytes), "txSize")
+    charge_size(bytes, per_byte, |gas, label| consume_gas(ctx, gas, label))
 }
 
 /// celestia `ConsumeTxSizeGasDecorator` (v3.13.0): reads the auth params
@@ -75,7 +65,10 @@ pub fn consume_tx_size_gas(ctx: &mut Context<'_>, tx: &Tx, simulate: bool) -> R<
     let sigs = txview::signatures_v2(tx)?;
     let signers = txview::signers(tx)?;
     for (i, signer) in signers.iter().enumerate() {
-        if sigs.get(i).is_some_and(|s| !is_incomplete(s.data.as_ref())) {
+        if sigs
+            .get(i)
+            .is_some_and(|s| !txview::is_incomplete(s.data.as_ref()))
+        {
             continue;
         }
         let acc = x_auth::get_account(ctx, signer)?;
@@ -84,26 +77,11 @@ pub fn consume_tx_size_gas(ctx: &mut Context<'_>, tx: &Tx, simulate: bool) -> R<
             None => PubKey::sim(),
         };
         let key = pk.amino_bytes()?;
-        let sig_len = 1 + crate::pubkey::uvarint(key.len() as u64).len() + key.len() + 1 + 1 + 64;
-        let mut bytes = sig_len as u64 + 6;
-        if matches!(pk, PubKey::Multisig { .. }) {
-            bytes = bytes.wrapping_mul(params.tx_sig_limit);
-        }
+        let limit = matches!(pk, PubKey::Multisig { .. }).then_some(params.tx_sig_limit);
+        let bytes = simulated_signature_bytes(&key, limit);
         consume_gas_for_tx_size(ctx, bytes, params.tx_size_cost_per_byte)?;
     }
     Ok(())
-}
-
-/// `isIncompleteSignature`.
-fn is_incomplete(data: Option<&txview::SigData>) -> bool {
-    use txview::SigData;
-    match data {
-        None => true,
-        Some(SigData::Single { signature, .. }) => signature.is_empty(),
-        Some(SigData::Multi { signatures, .. }) => {
-            signatures.is_empty() || signatures.iter().any(|s| is_incomplete(s.as_ref()))
-        }
-    }
 }
 
 /// celestia `MsgExecDecorator` (CheckTx only): no `MsgExec` or

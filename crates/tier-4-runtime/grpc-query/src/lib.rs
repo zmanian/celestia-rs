@@ -76,7 +76,7 @@ impl Router {
     pub fn add<Req, Resp>(
         &mut self,
         path: &'static str,
-        f: fn(&mut Context<'_>, Req) -> QResult<Resp>,
+        f: impl Fn(&mut Context<'_>, Req) -> QResult<Resp> + Send + Sync + 'static,
     ) where
         Req: Message + Name + Default + 'static,
         Resp: Message + 'static,
@@ -135,29 +135,27 @@ pub fn decode_request<Req: Message + Name + Default>(data: &[u8]) -> Result<Req,
     .map_err(|e| decode_error(&e))
 }
 
-static SDK_V053: OnceLock<bool> = OnceLock::new();
-
-/// Sets whether the queries are those of the upstream cosmos-sdk v0.53, which
-/// use other amounts of gas than Celestia's v0.52. For programs that run
-/// another chain with this crate; call it at startup.
-///
-/// # Errors
-///
-/// Returns the setting in force if it is already set, or already used, and
-/// different.
-pub fn set_sdk_v053(new: bool) -> Result<(), bool> {
-    let current = *SDK_V053.get_or_init(|| new);
-    if current == new { Ok(()) } else { Err(current) }
-}
-
-fn is_sdk_v053() -> bool {
-    *SDK_V053.get_or_init(|| false)
-}
+use sdk::version::is_sdk_v053;
+pub use sdk::version::set_sdk_v053;
 
 /// The module query router (every service `RegisterServices` registers).
+#[must_use]
 pub fn router() -> &'static Router {
-    static ROUTER: OnceLock<Router> = OnceLock::new();
-    ROUTER.get_or_init(|| {
+    router_with_ibc_host(x_ibc::host::IbcGo::V8)
+}
+
+/// Select ICS-24 identifier rules without rewriting requests. Application
+/// adapters still implement release-specific routes and response formats.
+#[must_use]
+pub fn router_with_ibc_host(ibc_host: x_ibc::host::IbcGo) -> &'static Router {
+    use x_ibc::host::IbcGo;
+    static V8: OnceLock<Router> = OnceLock::new();
+    static V10: OnceLock<Router> = OnceLock::new();
+    let router = match ibc_host {
+        IbcGo::V8 => &V8,
+        IbcGo::V10 => &V10,
+    };
+    router.get_or_init(|| {
         let mut r = Router::default();
         auth::register(&mut r);
         authz::register(&mut r);
@@ -171,7 +169,7 @@ pub fn router() -> &'static Router {
         gov::register(&mut r);
         #[cfg(feature = "celestia")]
         hyperlane::register(&mut r);
-        ibc::register(&mut r);
+        ibc::register(&mut r, ibc_host);
         reflection::register(&mut r);
         reflection_extra::register(&mut r);
         sdk_misc::register(&mut r);

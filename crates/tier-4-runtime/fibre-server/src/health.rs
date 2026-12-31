@@ -496,45 +496,14 @@ pub(crate) fn valid_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 100 {
         return false;
     }
-    let Some((h, port)) = split_host_port(host) else {
+    let Ok((h, port)) = go_compat_net::split_host_port(host) else {
         return false;
     };
     if h.is_empty() {
         return false;
     }
-    atoi(port).is_some_and(|p| (1..=65_535).contains(&p))
-}
-
-/// Go `net.SplitHostPort`.
-fn split_host_port(hostport: &str) -> Option<(&str, &str)> {
-    let i = hostport.rfind(':')?;
-    let (host, j, k) = if hostport.starts_with('[') {
-        let end = hostport.find(']')?;
-        if end + 1 != i {
-            return None;
-        }
-        (&hostport[1..end], 1, end + 1)
-    } else {
-        let host = &hostport[..i];
-        if host.contains(':') {
-            return None;
-        }
-        (host, 0, 0)
-    };
-    if hostport[j..].contains('[') || hostport[k..].contains(']') {
-        return None;
-    }
-    Some((host, &hostport[i + 1..]))
-}
-
-/// Go `strconv.Atoi` for the values a port can take.
-fn atoi(s: &str) -> Option<i64> {
-    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let v: i64 = digits.parse().ok()?;
-    Some(if s.starts_with('-') { -v } else { v })
+    let port = go_compat_strconv::atoi(port.as_bytes(), go_compat_strconv::IntSize::Bits64);
+    port.is_ok_and(|p| (1..=65_535).contains(&p))
 }
 
 #[cfg(test)]
@@ -865,6 +834,9 @@ mod tests {
             "::1:80",
             "[::1]80",
             "a]:80",
+            "[a]:1:2",
+            "[[a]:1",
+            "h:0x50",
             &"a".repeat(101),
         ] {
             assert!(!valid_host(bad), "{bad}");

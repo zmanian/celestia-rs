@@ -495,12 +495,23 @@ fn go_name(
     name
 }
 
+/// Scalar fields carry their type number alone. Messages and enums also
+/// need their fully qualified name for nested lookups.
+fn wire_type_name(field: &prost_reflect::FieldDescriptor) -> String {
+    use prost_reflect::Kind;
+    match field.kind() {
+        Kind::Message(inner) => inner.full_name().to_owned(),
+        Kind::Enum(inner) => inner.full_name().to_owned(),
+        _ => String::new(),
+    }
+}
+
 /// Writes `wire_table.rs`: a compact schema of every message in the pool
 /// (field numbers, descriptor types, nested message names and the gogoproto
 /// options that change Go decoding), for wire-level validation that mirrors
 /// Go's `unknownproto` and gogoproto-generated `Unmarshal` methods.
 fn write_wire_table(out: &Path, pool: &prost_reflect::DescriptorPool) -> Result<()> {
-    use prost_reflect::{Cardinality, Kind, Value};
+    use prost_reflect::{Cardinality, Value};
     use std::fmt::Write as _;
     let ext = |name: &str| {
         pool.get_extension_by_name(name)
@@ -521,11 +532,7 @@ fn write_wire_table(out: &Path, pool: &prost_reflect::DescriptorPool) -> Result<
         for f in &fields {
             let proto = f.field_descriptor_proto();
             let ty = proto.r#type.unwrap_or_default();
-            let type_name = match f.kind() {
-                Kind::Message(inner) => inner.full_name().to_owned(),
-                Kind::Enum(inner) => inner.full_name().to_owned(),
-                _ => String::new(),
-            };
+            let type_name = wire_type_name(f);
             let opts = f.options();
             let flag = |e: &prost_reflect::ExtensionDescriptor| {
                 opts.has_extension(e) && matches!(opts.get_extension(e).as_ref(), Value::Bool(true))

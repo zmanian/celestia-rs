@@ -12,88 +12,32 @@
 
 use celestia_proto::capability::v1::Capability;
 use celestia_proto::cosmos::bank::v1beta1::{DenomUnit, Metadata};
-use celestia_proto::cosmos::base::v1beta1::{Coin, IntProto};
+use celestia_proto::cosmos::base::v1beta1::Coin;
 use celestia_proto::ibc::applications::transfer::v1::{DenomTrace, GenesisState, Params};
+use cosmos_sdk_coins::escrow::{self, InvalidAmount};
 use prost::Message;
 use sdk::{Context, Result};
 use x_capability::ScopedKeeper;
 
-mod go_upper;
+mod registration;
 pub mod relay;
+
+pub use registration::register_voucher;
 
 /// Module name.
 pub const MODULE_NAME: &str = "transfer";
 /// Store key.
 pub const STORE_KEY: &str = "transfer";
-/// Default port ID.
-pub const PORT_ID: &str = "transfer";
-/// ICS-20 version.
-pub const VERSION: &str = "ics20-1";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 5;
-/// IBC denom prefix.
-pub const DENOM_PREFIX: &str = "ibc";
-/// Key of the bound port ID.
-pub const PORT_KEY: &[u8] = &[0x01];
-/// Prefix of denom traces.
-pub const DENOM_TRACE_KEY: &[u8] = &[0x02];
-/// Params key.
-pub const PARAMS_KEY: &[u8] = b"params";
-/// Prefix of total escrow amounts.
-pub const KEY_TOTAL_ESCROW_PREFIX: &str = "totalEscrowForDenom";
+
+pub use ibc_types::transfer::{
+    DENOM_PREFIX, DENOM_TRACE_KEY, KEY_TOTAL_ESCROW_PREFIX, PARAMS_KEY, PORT_ID, PORT_KEY, VERSION,
+    denom_trace_hash, escrow_address, full_denom_path, ibc_denom, total_escrow_for_denom_key,
+};
 
 /// The transfer module's scoped capability keeper.
 pub const SCOPED_KEEPER: ScopedKeeper = ScopedKeeper::new(MODULE_NAME);
-
-/// `TotalEscrowForDenomKey`: `totalEscrowForDenom/<denom>`.
-#[must_use]
-pub fn total_escrow_for_denom_key(denom: &str) -> Vec<u8> {
-    format!("{KEY_TOTAL_ESCROW_PREFIX}/{denom}").into_bytes()
-}
-
-/// `GetEscrowAddress`: `sha256("ics20-1" || 0x00 || "<port>/<channel>")[:20]`.
-#[must_use]
-pub fn escrow_address(port_id: &str, channel_id: &str) -> [u8; 20] {
-    let mut pre = VERSION.as_bytes().to_vec();
-    pre.push(0);
-    pre.extend_from_slice(format!("{port_id}/{channel_id}").as_bytes());
-    let h = hash::sha256(&pre);
-    let mut out = [0u8; 20];
-    out.copy_from_slice(&h[..20]);
-    out
-}
-
-/// `DenomTrace.GetFullDenomPath`.
-#[must_use]
-pub fn full_denom_path(t: &DenomTrace) -> String {
-    if t.path.is_empty() {
-        t.base_denom.clone()
-    } else {
-        format!("{}/{}", t.path, t.base_denom)
-    }
-}
-
-/// `DenomTrace.Hash`: sha256 of the full denom path.
-#[must_use]
-pub fn denom_trace_hash(t: &DenomTrace) -> [u8; 32] {
-    hash::sha256(full_denom_path(t).as_bytes())
-}
-
-/// `DenomTrace.IBCDenom`: `ibc/<HASH>` for traced denoms, else the base.
-#[must_use]
-pub fn ibc_denom(t: &DenomTrace) -> String {
-    if t.path.is_empty() {
-        return t.base_denom.clone();
-    }
-    let hex = denom_trace_hash(t)
-        .iter()
-        .fold(String::with_capacity(64), |mut s, b| {
-            use std::fmt::Write as _;
-            let _ = write!(s, "{b:02X}");
-            s
-        });
-    format!("{DENOM_PREFIX}/{hex}")
-}
 
 /// Bank metadata that `setDenomMetadata` registers for a denom trace.
 #[must_use]
@@ -109,7 +53,10 @@ pub fn denom_metadata(t: &DenomTrace) -> Metadata {
         base: ibc_denom(t),
         display: full.clone(),
         name: format!("{full} IBC token"),
-        symbol: go_upper::to_upper(&t.base_denom),
+        symbol: gostr::from_go_vec(
+            cosmos_sdk_ibc::transfer::voucher::symbol(&gostr::to_go_bytes(&t.base_denom))
+                .into_bytes(),
+        ),
         uri: String::new(),
         uri_hash: String::new(),
     }
@@ -149,17 +96,28 @@ pub fn get_params(ctx: &mut Context<'_>) -> Result<Params> {
     Params::decode(bz.as_slice()).map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))
 }
 
+/// Decode a bare query hash using the original Go string bytes.
+pub fn parse_trace_hash(
+    value: &str,
+) -> core::result::Result<Vec<u8>, cosmos_sdk_ibc::transfer::TraceHashError> {
+    cosmos_sdk_ibc::transfer::parse_hex_hash(&gostr::to_go_bytes(value))
+}
+
+/// Key in the active ibc-go v8 trace index.
+#[must_use]
+pub fn trace_key(hash: &[u8]) -> Vec<u8> {
+    x_ibc::host::DEFAULT_HOST.denom_key(hash)
+}
+
 /// `SetDenomTrace`.
 pub fn set_denom_trace(ctx: &mut Context<'_>, t: &DenomTrace) -> Result<()> {
-    let key = [DENOM_TRACE_KEY, &denom_trace_hash(t)].concat();
+    let key = trace_key(&denom_trace_hash(t));
     ctx.set(STORE_KEY, key, t.encode_to_vec())
 }
 
 /// `GetDenomTrace` by trace hash.
 pub fn get_denom_trace(ctx: &mut Context<'_>, hash: &[u8]) -> Result<Option<DenomTrace>> {
-    let bz = ctx
-        .get(STORE_KEY, &[DENOM_TRACE_KEY, hash].concat())?
-        .unwrap_or_default();
+    let bz = ctx.get(STORE_KEY, &trace_key(hash))?.unwrap_or_default();
     if bz.is_empty() {
         return Ok(None);
     }
@@ -182,50 +140,27 @@ pub fn get_all_denom_traces(ctx: &mut Context<'_>) -> Result<Vec<DenomTrace>> {
     Ok(out)
 }
 
-/// Parses a non-negative `math.Int` decimal string into its canonical
-/// form; `None` for negative values.
-fn canonical_amount(s: &str) -> Result<Option<String>> {
-    let (neg, digits) = match s.strip_prefix('-') {
-        Some(d) => (true, d),
-        None => (false, s.strip_prefix('+').unwrap_or(s)),
-    };
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(sdk::error::sdk::invalid_coins(format!(
-            "invalid amount {s}"
-        )));
-    }
-    let trimmed = digits.trim_start_matches('0');
-    let canon = if trimmed.is_empty() { "0" } else { trimmed };
-    if neg && canon != "0" {
-        return Ok(None);
-    }
-    Ok(Some(canon.to_owned()))
-}
-
 /// `SetTotalEscrowForDenom`: zero amounts delete the entry.
 pub fn set_total_escrow_for_denom(ctx: &mut Context<'_>, coin: &Coin) -> Result<()> {
-    let amount = canonical_amount(&coin.amount)?.ok_or_else(|| {
-        sdk::error::sdk::invalid_coins(format!("amount cannot be negative: {}", coin.amount))
+    let value = escrow::record(&coin.amount).map_err(|error| {
+        let message = match error {
+            InvalidAmount::Malformed => format!("invalid amount {}", coin.amount),
+            InvalidAmount::Negative => format!("amount cannot be negative: {}", coin.amount),
+        };
+        sdk::error::sdk::invalid_coins(message)
     })?;
     let key = total_escrow_for_denom_key(&coin.denom);
-    if amount == "0" {
-        return ctx.delete(STORE_KEY, &key);
+    match value {
+        Some(bytes) => ctx.set(STORE_KEY, key, bytes),
+        None => ctx.delete(STORE_KEY, &key),
     }
-    ctx.set(STORE_KEY, key, IntProto { int: amount }.encode_to_vec())
 }
 
 /// `GetTotalEscrowForDenom` (zero when unset).
 pub fn get_total_escrow_for_denom(ctx: &mut Context<'_>, denom: &str) -> Result<Coin> {
-    let bz = ctx
-        .get(STORE_KEY, &total_escrow_for_denom_key(denom))?
-        .unwrap_or_default();
-    let amount = if bz.is_empty() {
-        "0".to_owned()
-    } else {
-        IntProto::decode(bz.as_slice())
-            .map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?
-            .int
-    };
+    let bz = ctx.get(STORE_KEY, &total_escrow_for_denom_key(denom))?;
+    let amount =
+        escrow::total(bz.as_deref()).map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?;
     Ok(Coin {
         denom: denom.to_owned(),
         amount,
@@ -239,9 +174,8 @@ pub fn get_all_total_escrowed(ctx: &mut Context<'_>) -> Result<Vec<Coin>> {
     let mut out = Vec::new();
     while let Some((k, v)) = it.next(ctx)? {
         let denom = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
-        let amount = IntProto::decode(v.as_slice())
-            .map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?
-            .int;
+        let amount =
+            escrow::decode_entry(&v).map_err(|e| sdk::error::sdk::json_unmarshal(e.to_string()))?;
         out.push(Coin { denom, amount });
     }
     Ok(out)
@@ -447,6 +381,38 @@ mod tests {
         Ok(())
     }
 
+    // A second receipt must keep the metadata that the bank has already stored.
+    #[test]
+    fn voucher_registration_matches_bank_and_trace_codecs() -> Result<()> {
+        let mut ms = ms();
+        ms.mount(x_bank::STORE_KEY, Kind::Iavl)?;
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        let trace = DenomTrace {
+            path: "transfer/channel-4/transfer/channel-1".into(),
+            base_denom: "factory/alice/ßᾀ".into(),
+        };
+        let hash = denom_trace_hash(&trace);
+        let bank = denom_metadata(&trace);
+        let registered = relay::register_remote(&mut ctx, &trace)?;
+        assert_eq!(registered.0, hash);
+        assert_eq!(registered.1, bank.base);
+        assert_eq!(get_denom_trace(&mut ctx, &hash)?, Some(trace.clone()));
+        assert_eq!(
+            x_bank::denom_metadata(&mut ctx, &bank.base)?,
+            Some(bank.clone())
+        );
+
+        let mut custom = bank;
+        custom.name = "preserve local metadata".to_owned();
+        x_bank::set_denom_metadata(&mut ctx, &custom)?;
+        relay::register_remote(&mut ctx, &trace)?;
+        assert_eq!(
+            x_bank::denom_metadata(&mut ctx, &custom.base)?,
+            Some(custom)
+        );
+        Ok(())
+    }
+
     /// `setDenomMetadata`'s `Symbol: strings.ToUpper(BaseDenom)` maps each
     /// rune with Go's simple case mapping (Go 1.24 output): no `ß` → `SS`,
     /// `ᾀ` → `ᾈ` (not `ἈΙ`), a char new after Unicode 15.0 is kept, an
@@ -493,6 +459,37 @@ mod tests {
         assert_eq!(
             String::from_utf8(d.get_bytes()).unwrap(),
             r#"{"amount":"1000","denom":"utia","memo":"hello","receiver":"\b\u0002\u0010a\f","sender":"s"}"#
+        );
+    }
+
+    /// Go reports a trailing invalid digit before the odd-length error.
+    #[test]
+    fn voucher_hash_errors_follow_the_go_decoder() {
+        let result = |raw| relay::validate_ibc_denom(raw).map_err(|err| err.log);
+        assert_eq!(
+            result("ibc/AAz"),
+            Err("invalid denom trace hash AAz: encoding/hex: invalid byte: U+007A 'z'".into()),
+        );
+        assert_eq!(
+            result("ibc/AAa"),
+            Err("invalid denom trace hash AAa: encoding/hex: odd length hex string".into()),
+        );
+        assert!(result(&format!("ibc/{}", "aB".repeat(32))).is_ok());
+    }
+
+    /// Go sorts the decoded JSON, so invalid bytes become literal U+FFFD.
+    #[test]
+    fn sorted_packet_replaces_invalid_go_bytes_and_omits_empty_fields() {
+        let data = relay::PacketData {
+            denom: "utia".into(),
+            amount: "1".into(),
+            sender: "s".into(),
+            receiver: gostr::from_go_bytes(b"\xff<").into_owned(),
+            memo: String::new(),
+        };
+        assert_eq!(
+            data.get_bytes(),
+            r#"{"amount":"1","denom":"utia","receiver":"�\u003c","sender":"s"}"#.as_bytes(),
         );
     }
 

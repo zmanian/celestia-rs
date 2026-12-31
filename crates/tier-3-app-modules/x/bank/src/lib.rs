@@ -12,6 +12,8 @@ pub mod msgs;
 pub mod vesting_msgs;
 
 use celestia_proto::cosmos::bank::v1beta1::{GenesisState, Metadata, Params};
+use cosmos_sdk_coins::bank::{SupplyChange, supply_write};
+use cosmos_sdk_store::bank::{self, BALANCES, DENOM_METADATA, PARAMS, SEND_ENABLED, SUPPLY, Write};
 use prost::Message;
 use sdk::coins::{Amount, Coin, Coins, math_err};
 use sdk::error::sdk as errs;
@@ -26,33 +28,17 @@ pub const MODULE_NAME: &str = "bank";
 /// Consensus version.
 pub const CONSENSUS_VERSION: u64 = 4;
 
-const SUPPLY: u8 = 0x00;
-const DENOM_METADATA: u8 = 0x01;
-const BALANCES: u8 = 0x02;
-const DENOM_ADDRESS: u8 = 0x03;
-const SEND_ENABLED: u8 = 0x04;
-const PARAMS: &[u8] = &[0x05];
-
 /// Store key for the balance of an address in a denomination.
 #[must_use]
 pub fn balance_key(addr: &[u8], denom: &str) -> Vec<u8> {
-    sdk::codec::key(&[
-        &[BALANCES],
+    bank::balance_key(
         &sdk::codec::length_prefixed(addr),
         &gostr::to_go_bytes(denom),
-    ])
-}
-
-fn reverse_key(addr: &[u8], denom: &str) -> Vec<u8> {
-    sdk::codec::key(&[
-        &[DENOM_ADDRESS],
-        &sdk::codec::string_non_terminal(denom),
-        &sdk::codec::length_prefixed(addr),
-    ])
+    )
 }
 
 fn denom_key(prefix: u8, denom: &str) -> Vec<u8> {
-    sdk::codec::key(&[&[prefix], &gostr::to_go_bytes(denom)])
+    bank::denom_key(prefix, &gostr::to_go_bytes(denom))
 }
 
 fn parse_int(b: &[u8]) -> Result<Amount> {
@@ -67,11 +53,14 @@ fn parse_int(b: &[u8]) -> Result<Amount> {
 ///
 /// Fails if it is neither.
 pub fn parse_balance(b: &[u8]) -> Result<Amount> {
-    use celestia_proto::cosmos::base::v1beta1::Coin as PbCoin;
-    parse_int(b).or_else(|_| {
-        let coin = PbCoin::decode(b).map_err(|e| errs::logic(e.to_string()))?;
-        Amount::parse(&coin.amount).map_err(math_err)
-    })
+    use cosmos_sdk_coins::bank::{BalanceCodec, BalanceError};
+
+    BalanceCodec::Compatible
+        .decode(b)
+        .map_err(|error| match error {
+            BalanceError::Amount(error) => math_err(error),
+            other => errs::logic(other.to_string()),
+        })
 }
 
 /// Params.
@@ -120,49 +109,70 @@ pub fn set_params(ctx: &mut Context<'_>, mut p: Params) -> Result<()> {
 
 /// `SetSendEnabled` (`BoolValue` proto).
 pub fn set_send_enabled(ctx: &mut Context<'_>, denom: &str, enabled: bool) -> Result<()> {
-    let v = pbjson_bool(enabled);
+    let v = bank::send_enabled_value(enabled).to_vec();
     ctx.set(STORE_KEY, denom_key(SEND_ENABLED, denom), v)
-}
-
-fn pbjson_bool(b: bool) -> Vec<u8> {
-    // google.protobuf.BoolValue { value: b }
-    if b { vec![0x08, 0x01] } else { Vec::new() }
 }
 
 /// `GetBalance`.
 pub fn get_balance(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<Coin> {
-    let amount = ctx
-        .get(STORE_KEY, &balance_key(addr, denom))?
-        .map(|b| parse_balance(&b))
-        .transpose()?
-        .unwrap_or_else(Amount::zero);
+    let amount = cosmos_sdk_coins::bank::get_balance(
+        &sdk::codec::length_prefixed(addr),
+        &gostr::to_go_bytes(denom),
+        |key| ctx.get(STORE_KEY, key),
+        parse_balance,
+    )?;
     Ok(Coin::with_amount(denom, amount))
+}
+
+/// Visit each balance in raw denomination order. Use the metered
+/// prefix iterator for both streaming queries and `GetAllBalances` so
+/// store charging and legacy amount decoding stay identical.
+pub fn visit_balances(
+    ctx: &mut Context<'_>,
+    addr: &[u8],
+    mut visit: impl FnMut(&[u8], Amount) -> Result<()>,
+) -> Result<()> {
+    let prefix = bank::balance_prefix(&sdk::codec::length_prefixed(addr));
+    let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
+    while let Some((k, v)) = it.next(ctx)? {
+        visit(&k[prefix.len()..], parse_balance(&v)?)?;
+    }
+    Ok(())
 }
 
 /// `GetAllBalances` (denom order).
 pub fn get_all_balances(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
-    let prefix = sdk::codec::key(&[&[BALANCES], &sdk::codec::length_prefixed(addr)]);
-    let mut it = ctx.prefix_iter(STORE_KEY, &prefix)?;
     let mut out = Vec::new();
-    while let Some((k, v)) = it.next(ctx)? {
-        let denom = gostr::from_go_bytes(&k[prefix.len()..]).into_owned();
-        out.push(Coin::with_amount(denom, parse_balance(&v)?));
-    }
+    visit_balances(ctx, addr, |denom, amount| {
+        let denom = gostr::from_go_bytes(denom).into_owned();
+        out.push(Coin::with_amount(denom, amount));
+        Ok(())
+    })?;
     Ok(Coins(out))
 }
 
-/// The denom-to-address index entry of a non-zero balance. cosmos-sdk
-/// v0.46 (app versions 1 to 3) writes a `0x00` sentinel when the entry is
-/// absent; v0.50 collections write an empty value.
-fn set_denom_index(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<()> {
-    let key = reverse_key(addr, denom);
-    if ctx.is_sdk_v046() {
-        if !ctx.has(STORE_KEY, &key)? {
-            ctx.set(STORE_KEY, key, vec![0])?;
+// Apply the shared write order through the original metered context.
+fn apply_bank_write(ctx: &mut Context<'_>, write: Write) -> Result<()> {
+    match write {
+        Write::Set(key, value) => ctx.set(STORE_KEY, key, value),
+        Write::Remove(key) => ctx.delete(STORE_KEY, &key),
+        Write::InsertIfMissing(key, value) => {
+            if !ctx.has(STORE_KEY, &key)? {
+                ctx.set(STORE_KEY, key, value)?;
+            }
+            Ok(())
         }
-        return Ok(());
     }
-    ctx.set(STORE_KEY, key, Vec::new())
+}
+
+// Genesis sets the reference separately from the balance.
+fn set_denom_index(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<()> {
+    let op = bank::reference(
+        ctx.sdk_version(),
+        &sdk::codec::length_prefixed(addr),
+        &gostr::to_go_bytes(denom),
+    );
+    apply_bank_write(ctx, op)
 }
 
 /// `setBalance`: zero balances are removed (with their index entry).
@@ -170,48 +180,45 @@ pub fn set_balance(ctx: &mut Context<'_>, addr: &[u8], coin: &Coin) -> Result<()
     if !coin.is_valid() {
         return Err(errs::invalid_coins("").wrap(coin.to_string()));
     }
-    if ctx.is_sdk_v046() {
-        // cosmos-sdk v0.46: the balance first, then its index entry.
-        let balance = balance_key(addr, &coin.denom);
-        if coin.is_zero() {
-            ctx.delete(STORE_KEY, &balance)?;
-            return ctx.delete(STORE_KEY, &reverse_key(addr, &coin.denom));
-        }
-        ctx.set(STORE_KEY, balance, coin.amount.to_string().into_bytes())?;
-        return set_denom_index(ctx, addr, &coin.denom);
+    let amount = (!coin.is_zero()).then(|| coin.amount.to_string().into_bytes());
+    for write in bank::balance_writes(
+        ctx.sdk_version(),
+        &sdk::codec::length_prefixed(addr),
+        &gostr::to_go_bytes(&coin.denom),
+        amount,
+    ) {
+        apply_bank_write(ctx, write)?;
     }
-    if coin.is_zero() {
-        // IndexedMap.Remove: unreference then remove.
-        ctx.delete(STORE_KEY, &reverse_key(addr, &coin.denom))?;
-        return ctx.delete(STORE_KEY, &balance_key(addr, &coin.denom));
-    }
-    // IndexedMap.Set: ReversePair.Reference then primary Set.
-    set_denom_index(ctx, addr, &coin.denom)?;
-    ctx.set(
-        STORE_KEY,
-        balance_key(addr, &coin.denom),
-        coin.amount.to_string().into_bytes(),
-    )
+    Ok(())
 }
 
 /// `GetSupply`.
 pub fn get_supply(ctx: &mut Context<'_>, denom: &str) -> Result<Coin> {
-    let amount = ctx
-        .get(STORE_KEY, &denom_key(SUPPLY, denom))?
-        .map(|b| parse_int(&b))
-        .transpose()?
-        .unwrap_or_else(Amount::zero);
+    let amount = cosmos_sdk_coins::bank::get_supply(
+        &gostr::to_go_bytes(denom),
+        |key| ctx.get(STORE_KEY, key),
+        parse_int,
+    )?;
     Ok(Coin::with_amount(denom, amount))
 }
 
 /// `setSupply` (zero supply is removed).
 pub fn set_supply(ctx: &mut Context<'_>, coin: &Coin) -> Result<()> {
-    let k = denom_key(SUPPLY, &coin.denom);
-    if coin.is_zero() {
-        ctx.delete(STORE_KEY, &k)
-    } else {
-        ctx.set(STORE_KEY, k, coin.amount.to_string().into_bytes())
+    let write = supply_write(&gostr::to_go_bytes(&coin.denom), &coin.amount);
+    apply_bank_write(ctx, write)
+}
+
+/// Apply the supply step of a module mint or burn in denomination order.
+/// Call after authorization and the module balance update in the same cache.
+pub fn change_supply(ctx: &mut Context<'_>, change: SupplyChange, coins: &Coins) -> Result<()> {
+    for coin in coins {
+        let mut total = get_supply(ctx, &coin.denom)?;
+        total.amount = change
+            .apply(ctx.sdk_version(), &coin.denom, &total.amount, &coin.amount)
+            .map_err(|error| sdk::error::go_panic(error.to_string()))?;
+        set_supply(ctx, &total)?;
     }
+    Ok(())
 }
 
 /// `GetDenomMetaData`: `None` also if what is stored cannot be decoded.
@@ -238,6 +245,17 @@ pub fn locked_coins(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
     }
 }
 
+/// Single-denomination spendable balance. Read the balance before the
+/// account to preserve keeper gas order. An excess lock raises a Go panic
+/// here even when a send would instead return insufficient funds.
+pub fn spendable_coin(ctx: &mut Context<'_>, addr: &[u8], denom: &str) -> Result<Coin> {
+    let mut balance = get_balance(ctx, addr, denom)?;
+    let locked = locked_coins(ctx, addr)?.amount_of(denom);
+    balance.amount = cosmos_sdk_coins::bank::spendable_coin(&balance.amount, &locked)
+        .map_err(|error| sdk::error::go_panic(error.to_string()))?;
+    Ok(balance)
+}
+
 /// `SpendableCoins`: balances minus locked coins (empty if negative).
 pub fn spendable_coins(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
     let total = get_all_balances(ctx, addr)?;
@@ -248,80 +266,41 @@ pub fn spendable_coins(ctx: &mut Context<'_>, addr: &[u8]) -> Result<Coins> {
 
 /// `subUnlockedCoins`.
 pub fn sub_unlocked_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> {
+    debit_unlocked_coins(ctx, addr, amt)?;
+    emit_spent(ctx, addr, amt)
+}
+
+fn debit_unlocked_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> {
     if !amt.is_valid() {
         return Err(errs::invalid_coins("").wrap(amt.to_string()));
     }
     let locked = locked_coins(ctx, addr)?;
-    if ctx.is_sdk_v046() {
-        return sub_unlocked_coins_v046(ctx, addr, amt, &locked);
-    }
     for coin in amt {
+        use cosmos_sdk_coins::bank::{DebitError, debit_unlocked};
+
         let balance = get_balance(ctx, addr, &coin.denom)?;
-        let locked_amt = locked.amount_of(&coin.denom);
-        let spendable = balance.amount.checked_sub(&locked_amt).map_err(math_err)?;
-        if spendable.is_negative() {
-            return Err(errs::insufficient_funds(format!(
-                "locked amount exceeds account balance funds: {locked_amt}{} > {balance}",
-                coin.denom
-            )));
-        }
-        let new_amt = spendable.checked_sub(&coin.amount).map_err(math_err)?;
-        if new_amt.is_negative() {
-            return Err(errs::insufficient_funds(format!(
-                "spendable balance {spendable}{} is smaller than {coin}",
-                coin.denom
-            )));
-        }
-        let new_balance = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
+        let new_balance = debit_unlocked(
+            ctx.sdk_version(),
+            &coin.denom,
+            &balance.amount,
+            &locked.amount_of(&coin.denom),
+            &coin.amount,
+        )
+        .map_err(|error| match error {
+            DebitError::NegativeCoin => sdk::error::go_panic(error.to_string()),
+            DebitError::InsufficientFunds(reason) => errs::insufficient_funds(reason),
+            DebitError::Arithmetic(cause) => math_err(cause),
+        })?;
         set_balance(
             ctx,
             addr,
             &Coin::with_amount(coin.denom.clone(), new_balance),
         )?;
     }
-    ctx.events.emit(event(
-        "coin_spent",
-        [
-            ("spender", x_auth::bech32(addr)?),
-            ("amount", amt.to_string()),
-        ],
-    ));
     Ok(())
 }
 
-/// cosmos-sdk v0.46 `subUnlockedCoins` after `LockedCoins`: the
-/// spendable coin is `balance.Sub(locked)` (a Go panic when negative) and
-/// the error names it.
-fn sub_unlocked_coins_v046(
-    ctx: &mut Context<'_>,
-    addr: &[u8],
-    amt: &Coins,
-    locked: &Coins,
-) -> Result<()> {
-    for coin in amt {
-        let balance = get_balance(ctx, addr, &coin.denom)?;
-        let spendable = balance
-            .amount
-            .checked_sub(&locked.amount_of(&coin.denom))
-            .map_err(math_err)?;
-        if spendable.is_negative() {
-            return Err(sdk::error::go_panic(format!(
-                "negative coin amount: {spendable}"
-            )));
-        }
-        if spendable < coin.amount {
-            return Err(errs::insufficient_funds(format!(
-                "{} is smaller than {coin}",
-                Coin::with_amount(coin.denom.clone(), spendable)
-            )));
-        }
-        let new_balance = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
-        set_balance(
-            ctx,
-            addr,
-            &Coin::with_amount(coin.denom.clone(), new_balance),
-        )?;
-    }
+fn emit_spent(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> {
     ctx.events.emit(event(
         "coin_spent",
         [
@@ -357,13 +336,42 @@ pub fn add_coins(ctx: &mut Context<'_>, addr: &[u8], amt: &Coins) -> Result<()> 
 
 /// `SendCoins`.
 pub fn send_coins(ctx: &mut Context<'_>, from: &[u8], to: &[u8], amt: &Coins) -> Result<()> {
-    sub_unlocked_coins(ctx, from, amt)?;
-    sdk::frozen::check_send(ctx, from, to)?;
-    add_coins(ctx, to, amt)?;
+    use cosmos_sdk_coins::bank::{self, SendStep};
+    use sdk::version::SdkVersion;
+
+    let sdk = ctx.sdk_version();
+    bank::send_coins(sdk, |step| match step {
+        SendStep::Validate => {
+            if !amt.is_valid() {
+                return Err(errs::invalid_coins("").wrap(amt.to_string()));
+            }
+            Ok(())
+        }
+        SendStep::BlockBeforeSend | SendStep::TrackBeforeSend => Err(errs::invalid_request(
+            "bank hooks require the Osmosis keeper",
+        )),
+        SendStep::Debit => sub_unlocked_coins(ctx, from, amt),
+        SendStep::Restrict => {
+            if matches!(sdk, SdkVersion::Celestia(_)) {
+                sdk::frozen::check_send(ctx, from, to)?;
+            }
+            Ok(())
+        }
+        SendStep::Credit => add_coins(ctx, to, amt),
+        SendStep::EnsureAccount => ensure_account(ctx, to),
+        SendStep::Events => send_events(ctx, from, to, amt),
+    })
+}
+
+fn ensure_account(ctx: &mut Context<'_>, to: &[u8]) -> Result<()> {
     if !x_auth::has_account(ctx, to)? {
         let acc = x_auth::new_account_with_address(ctx, to)?;
         x_auth::set_account(ctx, &acc)?;
     }
+    Ok(())
+}
+
+fn send_events(ctx: &mut Context<'_>, from: &[u8], to: &[u8], amt: &Coins) -> Result<()> {
     let from_s = x_auth::bech32(from)?;
     ctx.events.emit(event(
         "transfer",
@@ -405,25 +413,38 @@ const V046_MODULE_ACCOUNTS: [&str; 8] = [
 /// included. Another chain sets its own (`x_auth::set_module_accounts`).
 #[must_use]
 pub fn is_blocked(addr: &[u8]) -> bool {
-    if let Some(accounts) = x_auth::other_module_accounts() {
-        return accounts.blocks(addr);
+    if x_auth::other_module_accounts().is_some() {
+        return x_auth::blocks_module_recipient(addr);
     }
     if sdk::version::is_sdk_v046(0) {
-        return V046_MODULE_ACCOUNTS
-            .iter()
-            .any(|name| x_auth::module_address(name) == addr);
+        // The v1 to v3 application blocked the full registration table.
+        static LEGACY: std::sync::OnceLock<std::collections::BTreeSet<[u8; 20]>> =
+            std::sync::OnceLock::new();
+        return LEGACY
+            .get_or_init(|| {
+                x_auth::CELESTIA_ACCOUNTS
+                    .registered_addresses_for(|name| V046_MODULE_ACCOUNTS.contains(&name))
+            })
+            .contains(addr);
     }
     if sdk::version::release(0).double_hashes_blocked_addresses() {
-        // celestia-app v4.1.0 to v6.4.10: `NewModuleAddress` of each module
-        // address's bech32 string; deleting gov's plain address removes
-        // nothing.
-        return x_auth::module_account_perms().any(|(name, _)| {
-            x_auth::bech32(&x_auth::module_address(name))
-                .is_ok_and(|b| x_auth::module_address(&b) == addr)
-        });
+        // Releases v4 to v6 have the same ten module names. The Bech32
+        // prefix is fixed at startup. Neither forwarding nor fibre exists yet.
+        static ENCODED: std::sync::OnceLock<std::collections::BTreeSet<[u8; 20]>> =
+            std::sync::OnceLock::new();
+        return ENCODED
+            .get_or_init(|| {
+                x_auth::CELESTIA_ACCOUNTS
+                .blocked_encoded_addresses_for(sdk::address::prefixes().acc, |name| {
+                    !matches!(name, "forwarding" | "fibre")
+                })
+                // A prefix that cannot encode the plain address produced
+                // no matching entry in the previous per-account lookup.
+                .unwrap_or_default()
+            })
+            .contains(addr);
     }
-    x_auth::module_account_perms()
-        .any(|(name, _)| *name != "gov" && x_auth::module_address(name) == addr)
+    x_auth::blocks_module_recipient(addr)
 }
 
 /// `SendCoinsFromModuleToAccount`.
@@ -493,14 +514,7 @@ fn require_perm(ctx: &mut Context<'_>, module: &str, perm: &str) -> Result<Addre
 pub fn mint_coins(ctx: &mut Context<'_>, module: &str, amt: &Coins) -> Result<()> {
     let addr = require_perm(ctx, module, x_auth::MINTER)?;
     add_coins(ctx, &addr, amt)?;
-    for c in amt {
-        let s = get_supply(ctx, &c.denom)?;
-        let n = s
-            .amount
-            .checked_add(&c.amount)
-            .map_err(sdk::coins::add_panic)?;
-        set_supply(ctx, &Coin::with_amount(c.denom.clone(), n))?;
-    }
+    change_supply(ctx, SupplyChange::Mint, amt)?;
     ctx.events.emit(event(
         "coinbase",
         [
@@ -515,11 +529,7 @@ pub fn mint_coins(ctx: &mut Context<'_>, module: &str, amt: &Coins) -> Result<()
 pub fn burn_coins(ctx: &mut Context<'_>, module: &str, amt: &Coins) -> Result<()> {
     let addr = require_perm(ctx, module, x_auth::BURNER)?;
     sub_unlocked_coins(ctx, &addr, amt)?;
-    for c in amt {
-        let s = get_supply(ctx, &c.denom)?;
-        let n = s.amount.checked_sub(&c.amount).map_err(math_err)?;
-        set_supply(ctx, &Coin::with_amount(c.denom.clone(), n))?;
-    }
+    change_supply(ctx, SupplyChange::Burn, amt)?;
     ctx.events.emit(event(
         "burn",
         [
@@ -573,36 +583,13 @@ pub fn delegate_coins(
     module_addr: &[u8],
     amt: &Coins,
 ) -> Result<()> {
-    if x_auth::get_account(ctx, module_addr)?.is_none() {
-        return Err(errs::unknown_address(format!(
-            "module account {} does not exist",
-            x_auth::bech32(module_addr)?
-        )));
-    }
-    if !amt.is_valid() {
-        return Err(errs::invalid_coins("").wrap(amt.to_string()));
-    }
-    let mut balances = Coins::new();
-    for coin in amt {
-        let balance = get_balance(ctx, del, &coin.denom)?;
-        if balance.amount < coin.amount {
-            return Err(errs::insufficient_funds(format!(
-                "failed to delegate; {balance} is smaller than {amt}"
-            )));
-        }
-        balances = balances.add(&Coins(vec![balance.clone()]))?;
-        let rest = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
-        set_balance(ctx, del, &Coin::with_amount(coin.denom.clone(), rest))?;
-    }
-    track_delegation(ctx, del, &balances, amt).map_err(|e| e.wrap("failed to track delegation"))?;
-    ctx.events.emit(event(
-        "coin_spent",
-        [
-            ("spender", x_auth::bech32(del)?),
-            ("amount", amt.to_string()),
-        ],
-    ));
-    add_coins(ctx, module_addr, amt)
+    move_stake(
+        ctx,
+        del,
+        module_addr,
+        amt,
+        cosmos_sdk_coins::bank::StakeTransfer::Delegate,
+    )
 }
 
 /// `UndelegateCoins`.
@@ -612,18 +599,83 @@ pub fn undelegate_coins(
     del: &[u8],
     amt: &Coins,
 ) -> Result<()> {
-    if x_auth::get_account(ctx, module_addr)?.is_none() {
-        return Err(errs::unknown_address(format!(
-            "module account {} does not exist",
-            x_auth::bech32(module_addr)?
-        )));
+    move_stake(
+        ctx,
+        del,
+        module_addr,
+        amt,
+        cosmos_sdk_coins::bank::StakeTransfer::Refund,
+    )
+}
+
+// Delegation can spend locked coins. TrackDelegation needs balances
+// from before the debit to split the funds into free and vesting coins.
+fn debit_delegation(ctx: &mut Context<'_>, del: &[u8], amt: &Coins) -> Result<Coins> {
+    let mut balances = Coins::new();
+    for coin in amt {
+        let balance = get_balance(ctx, del, &coin.denom)?;
+        if balance.amount < coin.amount {
+            return Err(errs::insufficient_funds(format!(
+                "failed to delegate; {balance} is smaller than {amt}"
+            )));
+        }
+        let rest = balance.amount.checked_sub(&coin.amount).map_err(math_err)?;
+        // The validated denominations are strictly ordered and each
+        // queried balance covers a positive amount in that denomination.
+        balances.0.push(balance);
+        set_balance(ctx, del, &Coin::with_amount(coin.denom.clone(), rest))?;
     }
-    if !amt.is_valid() {
-        return Err(errs::invalid_coins("").wrap(amt.to_string()));
-    }
-    sub_unlocked_coins(ctx, module_addr, amt)?;
-    track_undelegation(ctx, del, amt).map_err(|e| e.wrap("failed to track undelegation"))?;
-    add_coins(ctx, del, amt)
+    Ok(balances)
+}
+
+fn move_stake(
+    ctx: &mut Context<'_>,
+    del: &[u8],
+    module: &[u8],
+    amt: &Coins,
+    direction: cosmos_sdk_coins::bank::StakeTransfer,
+) -> Result<()> {
+    use cosmos_sdk_coins::bank::{self, StakeStep, StakeTransfer};
+    let (from, to) = match direction {
+        StakeTransfer::Delegate => (del, module),
+        StakeTransfer::Refund => (module, del),
+    };
+    let mut balances = Coins::new();
+    bank::transfer_stake(ctx.sdk_version(), direction, |step| match step {
+        StakeStep::ModuleAccount => {
+            if x_auth::get_account(ctx, module)?.is_none() {
+                return Err(errs::unknown_address(format!(
+                    "module account {} does not exist",
+                    x_auth::bech32(module)?
+                )));
+            }
+            Ok(())
+        }
+        StakeStep::Validate => {
+            if !amt.is_valid() {
+                return Err(errs::invalid_coins("").wrap(amt.to_string()));
+            }
+            Ok(())
+        }
+        StakeStep::CheckClawback | StakeStep::BlockBeforeSend | StakeStep::TrackBeforeSend => Err(
+            errs::invalid_request("bank hooks require the Osmosis keeper"),
+        ),
+        StakeStep::Debit => match direction {
+            StakeTransfer::Delegate => {
+                balances = debit_delegation(ctx, from, amt)?;
+                Ok(())
+            }
+            StakeTransfer::Refund => debit_unlocked_coins(ctx, from, amt),
+        },
+        StakeStep::TrackVesting => match direction {
+            StakeTransfer::Delegate => track_delegation(ctx, del, &balances, amt)
+                .map_err(|e| e.wrap("failed to track delegation")),
+            StakeTransfer::Refund => track_undelegation(ctx, del, amt)
+                .map_err(|e| e.wrap("failed to track undelegation")),
+        },
+        StakeStep::Spent => emit_spent(ctx, from, amt),
+        StakeStep::Credit => add_coins(ctx, to, amt),
+    })
 }
 
 fn staking_module_addr(ctx: &mut Context<'_>, module: &str) -> Result<Address> {
@@ -753,7 +805,7 @@ pub fn export_genesis(ctx: &mut Context<'_>) -> Result<GenesisState> {
     while let Some((k, v)) = it.next(ctx)? {
         send_enabled.push(SendEnabled {
             denom: gostr::from_go_bytes(&k[1..]).into_owned(),
-            enabled: v == pbjson_bool(true),
+            enabled: v == bank::send_enabled_value(true),
         });
     }
     Ok(GenesisState {
@@ -769,6 +821,155 @@ pub fn export_genesis(ctx: &mut Context<'_>) -> Result<GenesisState> {
 mod tests {
     use super::*;
     use sdk::{ExecMode, Header, Kind, MultiStore};
+
+    // A delayed grant still validates the explicit start. Continuous
+    // accounts store the supplied start even if the block is later.
+    #[test]
+    fn vesting_creation_checks_both_windows_before_spending() -> Result<()> {
+        use celestia_proto::cosmos::vesting::v1beta1::MsgCreateVestingAccount;
+        let mut ms = MultiStore::new();
+        ms.mount(STORE_KEY, Kind::Iavl)?;
+        ms.mount(x_auth::STORE_KEY, Kind::Iavl)?;
+        let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+        ctx.header.time.seconds = 50;
+        set_params(
+            &mut ctx,
+            Params {
+                default_send_enabled: true,
+                ..Params::default()
+            },
+        )?;
+        let from = [1; 20];
+        let to = [2; 20];
+        set_balance(&mut ctx, &from, &Coin::new("utia", 10))?;
+        let mut msg = MsgCreateVestingAccount {
+            from_address: x_auth::bech32(&from)?,
+            to_address: x_auth::bech32(&to)?,
+            amount: vec![Coin::new("utia", 4).to_proto()],
+            delayed: true,
+            start_time: 0,
+            end_time: 0,
+        };
+        for (start, end, detail) in [
+            (0, 0, "invalid start time"),
+            (1, 0, "invalid end time"),
+            (3, 3, "invalid start and end time (must be start < end)"),
+        ] {
+            msg.start_time = start;
+            msg.end_time = end;
+            let err = vesting_msgs::handle_create_vesting_account(&mut ctx, &msg).unwrap_err();
+            assert_eq!(err.code, 18);
+            assert_eq!(err.log, format!("{detail}: invalid request"));
+            assert!(!x_auth::has_account(&mut ctx, &to)?);
+            assert_eq!(get_balance(&mut ctx, &from, "utia")?, Coin::new("utia", 10));
+        }
+        msg.delayed = false;
+        msg.start_time = 2;
+        msg.end_time = 10;
+        vesting_msgs::handle_create_vesting_account(&mut ctx, &msg)?;
+        let account = x_auth::get_account(&mut ctx, &to)?.unwrap();
+        let x_auth::Account::ContinuousVesting(grant) = account else {
+            return Err(sdk::error::sdk::invalid_request(
+                "unexpected vesting account",
+            ));
+        };
+        assert_eq!(grant.start_time, 2);
+        assert_eq!(grant.base_vesting_account.unwrap().end_time, 10);
+        assert_eq!(get_balance(&mut ctx, &to, "utia")?, Coin::new("utia", 4));
+        let delayed = [3; 20];
+        msg.to_address = x_auth::bech32(&delayed)?;
+        msg.delayed = true;
+        vesting_msgs::handle_create_vesting_account(&mut ctx, &msg)?;
+        assert!(matches!(
+            x_auth::get_account(&mut ctx, &delayed)?,
+            Some(x_auth::Account::DelayedVesting(_))
+        ));
+        assert_eq!(get_balance(&mut ctx, &from, "utia")?, Coin::new("utia", 2));
+        Ok(())
+    }
+
+    // Mixed balance encodings must stream in order and a failed visit stops iteration.
+    #[test]
+    fn visits_balances_in_store_order_and_propagates_the_first_error() {
+        let mut stores = MultiStore::new();
+        stores.mount(STORE_KEY, Kind::Iavl).unwrap();
+        let ctx = &mut Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+        let account = [8; 20];
+        let first = Coin::new("uatom", 13);
+        let second = Coin::new("utia", 7);
+        ctx.set(
+            STORE_KEY,
+            balance_key(&account, &second.denom),
+            b"7".to_vec(),
+        )
+        .unwrap();
+        ctx.set(
+            STORE_KEY,
+            balance_key(&account, &first.denom),
+            first.to_proto().encode_to_vec(),
+        )
+        .unwrap();
+        ctx.set(STORE_KEY, balance_key(&[9; 20], "uosmo"), b"6".to_vec())
+            .unwrap();
+        let expected = Coins(vec![first, second]);
+        let mut seen = Vec::new();
+        visit_balances(ctx, &account, |denom, value| {
+            seen.push(Coin::with_amount(
+                gostr::from_go_bytes(denom).into_owned(),
+                value,
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(Coins(seen), expected);
+        assert_eq!(get_all_balances(ctx, &account).unwrap(), expected);
+
+        let mut calls = 0;
+        let error = visit_balances(ctx, &account, |_, _| {
+            calls += 1;
+            Err(errs::invalid_request("stop reading balances"))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("stop reading balances"));
+        assert_eq!(calls, 1);
+    }
+
+    // The native Go bank keeper bills full keys and stored values. The
+    // first row is a legacy coin, and its seek is charged twice.
+    #[test]
+    fn native_bank_reads_charge_the_stored_bytes() -> Result<()> {
+        for (size, balance_gas, scan_gas) in [(20, 1084, 519), (32, 1120, 663)] {
+            let owner = vec![7; size];
+            let mut stores = MultiStore::new();
+            stores.mount(STORE_KEY, Kind::Iavl)?;
+            let ctx = &mut Context::new(&mut stores, Header::default(), ExecMode::Finalize);
+            let base = ctx.gas.consumed();
+            assert!(get_all_balances(ctx, &owner)?.0.is_empty());
+            assert_eq!(ctx.gas.consumed() - base, 30);
+            let legacy = Coin::new("uabc", 41);
+            ctx.set(
+                STORE_KEY,
+                balance_key(&owner, "uabc"),
+                legacy.to_proto().encode_to_vec(),
+            )?;
+            let short = Coin::new("utest", 7);
+            let last = Coin::new("uzzzz", 100_000);
+            set_balance(ctx, &owner, &short)?;
+            set_balance(ctx, &owner, &last)?;
+            let supply = Coin::new("utest", 103);
+            set_supply(ctx, &supply)?;
+            let base = ctx.gas.consumed();
+            assert_eq!(get_balance(ctx, &owner, "utest")?, short);
+            assert_eq!(ctx.gas.consumed() - base, balance_gas);
+            let base = ctx.gas.consumed();
+            assert_eq!(get_supply(ctx, "utest")?, supply);
+            assert_eq!(ctx.gas.consumed() - base, 1027);
+            let base = ctx.gas.consumed();
+            assert_eq!(get_all_balances(ctx, &owner)?.0, [legacy, short, last]);
+            assert_eq!(ctx.gas.consumed() - base, scan_gas);
+        }
+        Ok(())
+    }
 
     /// Before cosmos-sdk v0.46 a balance was stored as a whole `Coin`.
     #[test]
@@ -815,8 +1016,15 @@ mod tests {
             "v4 has no forwarding account"
         );
         assert!(x_auth::module_account_perms().all(|(n, _)| *n != "forwarding"));
-        for v in [9, 10] {
+        // Revisit both sides of the fibre upgrade in the same process.
+        for v in [9, 10, 9, 11, 7, 12, 9] {
             sdk::version::set_app_version(v);
+            assert_eq!(
+                is_blocked(&x_auth::module_address("fibre")),
+                v >= 10,
+                "v{v}"
+            );
+            assert!(is_blocked(&x_auth::module_address("forwarding")), "v{v}");
             assert!(is_blocked(&x_auth::module_address("distribution")), "v{v}");
             assert!(!is_blocked(&x_auth::module_address("gov")), "v{v}");
             assert!(!is_blocked(&twice("distribution")), "v{v}");
@@ -857,6 +1065,48 @@ mod tests {
         assert!(is_blocked(&x_auth::module_address("warp")));
     }
 
+    // Compare the failed message cache with the Go bank keeper. Only
+    // the refund reports its debit before loading the delegator account.
+    #[test]
+    fn stake_event_order_on_missing_delegator() -> Result<()> {
+        let module = [1; 20];
+        let delegator = [2; 20];
+        let amount = Coins(vec![Coin::new("utia", 3)]);
+        for refund in [false, true] {
+            let mut ms = MultiStore::new();
+            ms.mount(STORE_KEY, Kind::Iavl)?;
+            ms.mount(x_auth::STORE_KEY, Kind::Iavl)?;
+            let mut ctx = Context::new(&mut ms, Header::default(), ExecMode::Finalize);
+            let account = x_auth::new_account_with_address(&mut ctx, &module)?;
+            x_auth::set_account(&mut ctx, &account)?;
+            let (from, to) = if refund {
+                (module, delegator)
+            } else {
+                (delegator, module)
+            };
+            set_balance(&mut ctx, &from, &Coin::new("utia", 5))?;
+            let result = if refund {
+                undelegate_coins(&mut ctx, &module, &delegator, &amount)
+            } else {
+                delegate_coins(&mut ctx, &delegator, &module, &amount)
+            };
+            assert!(result.is_err());
+            assert_eq!(
+                get_balance(&mut ctx, &from, "utia")?.amount,
+                Amount::from_u64(2)
+            );
+            assert!(get_balance(&mut ctx, &to, "utia")?.is_zero());
+            let events = ctx.events.take();
+            if refund {
+                assert_eq!(events.len(), 1);
+                assert_eq!(events[0].r#type, "coin_spent");
+            } else {
+                assert!(events.is_empty());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn send_creates_account_and_moves_funds() -> Result<()> {
         let mut ms = MultiStore::new();
@@ -873,6 +1123,12 @@ mod tests {
             Amount::from_u64(10)
         );
         assert!(x_auth::has_account(&mut ctx, &b)?);
+        let events = ctx.events.take();
+        let kinds: Vec<_> = events.iter().map(|e| e.r#type.as_str()).collect();
+        assert_eq!(
+            kinds,
+            ["coin_spent", "coin_received", "transfer", "message"]
+        );
         let err = send_coins(&mut ctx, &a, &b, &Coins(vec![Coin::new("utia", 1)])).unwrap_err();
         assert_eq!(err.code, 5);
         Ok(())
@@ -936,6 +1192,10 @@ mod tests {
                 );
                 if let Err(e) = result {
                     assert_eq!((e.codespace, e.code), ("frozen", 2));
+                    // The SDK checks restrictions after debit. The transaction
+                    // cache owns rollback. This test observes it before rollback.
+                    let left = get_balance(&mut ctx, &from, "utia")?;
+                    assert_eq!(left, Coin::new("utia", 9));
                 }
             }
         }
@@ -946,9 +1206,15 @@ mod tests {
     #[test]
     fn key_layout_matches_go() {
         let addr = [0x4fu8; 20];
-        let k = reverse_key(&addr, "utia");
+        let k = bank::reverse_key(&sdk::codec::length_prefixed(&addr), b"utia");
         assert_eq!(&k[..6], b"\x03utia\x00");
         assert_eq!(k[6], 20);
         assert_eq!(&balance_key(&addr, "utia")[..2], &[0x02, 20]);
     }
 }
+
+#[cfg(test)]
+mod send_settings;
+
+#[cfg(test)]
+mod module_supply;

@@ -16,11 +16,12 @@ const ACCOUNTS: ModuleAccounts = ModuleAccounts {
     also_blocked: &["retired"],
 };
 
+/// The bank module uses the blocked addresses of the configured chain.
 #[test]
 fn a_chain_can_set_its_module_accounts() {
     x_auth::set_module_accounts(ACCOUNTS).unwrap();
     x_auth::set_module_accounts(ACCOUNTS).unwrap();
-    let in_force = x_auth::set_module_accounts(ModuleAccounts::CELESTIA).unwrap_err();
+    let in_force = x_auth::set_module_accounts(x_auth::CELESTIA_ACCOUNTS).unwrap_err();
     assert_eq!(in_force, ACCOUNTS);
 
     let is_blocked = |name| x_bank::is_blocked(&x_auth::module_address(name));

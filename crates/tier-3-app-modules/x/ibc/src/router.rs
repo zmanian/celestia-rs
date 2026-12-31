@@ -1,8 +1,10 @@
 //! ICS-26 routing (`core/05-port/types`): the callbacks an IBC application
 //! implements, and the router from module names to applications.
 
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use celestia_proto::capability::v1::Capability;
 use celestia_proto::ibc::core::channel::v1::{Counterparty, Order, Packet};
+use cosmos_sdk_ibc::{IbcGo, acknowledgement};
 use sdk::{Context, Result};
 
 /// An acknowledgement returned by `OnRecvPacket`
@@ -21,7 +23,7 @@ impl Acknowledgement {
     pub fn result(result: &[u8]) -> Self {
         Self {
             success: true,
-            bytes: format!("{{\"result\":\"{}\"}}", base64_std(result)).into_bytes(),
+            bytes: acknowledgement::result(result),
         }
     }
 
@@ -29,46 +31,45 @@ impl Acknowledgement {
     /// kept (codespace and log are non-deterministic).
     #[must_use]
     pub fn error(err: &sdk::SdkError) -> Self {
-        Self::error_string(&format!(
-            "ABCI code: {}: error handling packet: see events for details",
-            err.code
-        ))
-    }
-
-    /// An error acknowledgement with a raw error string.
-    #[must_use]
-    pub fn error_string(s: &str) -> Self {
         Self {
             success: false,
-            bytes: gostr::to_go_bytes(&format!(
-                "{{\"error\":{}}}",
-                crate::gojson::escape_string(s)
-            ))
-            .into_owned(),
+            bytes: acknowledgement::error(err.code),
+        }
+    }
+
+    /// Include the codespace only for callbacks selecting this constructor.
+    #[must_use]
+    pub fn error_with_codespace(version: IbcGo, err: &sdk::SdkError) -> Self {
+        Self {
+            success: false,
+            bytes: acknowledgement::error_with_codespace(
+                version,
+                err.codespace.as_bytes(),
+                err.code,
+            ),
+        }
+    }
+
+    /// An application-defined error in Celestia's ibc-go v8 format.
+    #[must_use]
+    pub fn error_string(s: &str) -> Self {
+        Self::error_string_for(crate::host::DEFAULT_HOST, s)
+    }
+
+    /// Serialize application errors with the active IBC release's JSON rules.
+    #[must_use]
+    pub fn error_string_for(version: IbcGo, s: &str) -> Self {
+        Self {
+            success: false,
+            bytes: acknowledgement::error_text(version, &gostr::to_go_bytes(s)),
         }
     }
 }
 
-/// Standard base64 with padding (Go `encoding/json` for `[]byte`).
+/// Standard base64 with padding for Go byte slices.
 #[must_use]
 pub fn base64_std(b: &[u8]) -> String {
-    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
-    for chunk in b.chunks(3) {
-        let n = match chunk.len() {
-            3 => (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]),
-            2 => (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8),
-            _ => u32::from(chunk[0]) << 16,
-        };
-        for i in 0..4 {
-            if i <= chunk.len() {
-                out.push(char::from(T[((n >> (18 - 6 * i)) & 63) as usize]));
-            } else {
-                out.push('=');
-            }
-        }
-    }
-    out
+    STANDARD.encode(b)
 }
 
 /// The application callbacks (`porttypes.IBCModule`).
@@ -231,6 +232,26 @@ pub trait Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The v8 sort pass replaces invalid Go bytes. The v10 encoder
+    // retains the JSON escape, which produces a different commitment.
+    #[test]
+    fn error_acknowledgement_uses_the_selected_ibc_json_encoder() {
+        let error = gostr::from_go_bytes(b"bad\xff");
+        assert_eq!(
+            Acknowledgement::error_string(&error).bytes,
+            r#"{"error":"bad�"}"#.as_bytes()
+        );
+        assert_eq!(
+            Acknowledgement::error_string_for(IbcGo::V10, &error).bytes,
+            br#"{"error":"bad\ufffd"}"#
+        );
+        let error = sdk::SdkError::new("wasm", 17, "local log");
+        assert_eq!(
+            Acknowledgement::error_with_codespace(IbcGo::V10, &error).bytes,
+            br#"{"error":"ABCI error: wasm/17: error handling packet: see events for details"}"#
+        );
+    }
 
     #[test]
     fn acks() {

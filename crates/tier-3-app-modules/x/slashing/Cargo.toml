@@ -13,6 +13,9 @@ publish = false
 workspace = true
 
 [dependencies]
+cosmos-sdk-coins.workspace = true
+cosmos-sdk-slashing = { workspace = true, features = ["params"] }
+cosmos-sdk-store.workspace = true
 celestia-proto = { path = "../../../tier-1-protocol-types/celestia-proto" }
 encoding = { path = "../../../tier-0-primitives/encoding" }
 math = { path = "../../../tier-0-primitives/math" }

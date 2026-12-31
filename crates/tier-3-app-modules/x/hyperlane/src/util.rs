@@ -222,33 +222,7 @@ pub fn decode_eth_hex(s: &str) -> Result<Vec<u8>, String> {
 /// `encoding/hex: invalid byte: %#U`; a trailing odd digit is
 /// `encoding/hex: odd length hex string`.
 pub fn go_hex_decode(s: &str) -> Result<Vec<u8>, String> {
-    let b = gostr::to_go_bytes(s);
-    let digit = |c: u8| {
-        char::from(c)
-            .to_digit(16)
-            .and_then(|d| u8::try_from(d).ok())
-    };
-    let mut out = Vec::with_capacity(b.len() / 2);
-    for pair in b.chunks(2) {
-        let hi = digit(pair[0]).ok_or_else(|| invalid_hex_byte(pair[0]))?;
-        let Some(&lo) = pair.get(1) else {
-            return Err("encoding/hex: odd length hex string".into());
-        };
-        let lo = digit(lo).ok_or_else(|| invalid_hex_byte(lo))?;
-        out.push(hi << 4 | lo);
-    }
-    Ok(out)
-}
-
-/// `hex.InvalidByteError.Error()`: `%#U` of the byte as a rune (the quoted
-/// character only when `unicode.IsPrint`).
-fn invalid_hex_byte(b: u8) -> String {
-    let printable = (0x20..0x7f).contains(&b) || (0xa1..=0xff).contains(&b) && b != 0xad;
-    if printable {
-        format!("encoding/hex: invalid byte: U+{b:04X} '{}'", char::from(b))
-    } else {
-        format!("encoding/hex: invalid byte: U+{b:04X}")
-    }
+    go_compat_hex::decode(&gostr::to_go_bytes(s)).map_err(|error| error.to_string())
 }
 
 /// `util.EncodeEthHex`.
